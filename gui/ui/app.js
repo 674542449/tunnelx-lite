@@ -162,7 +162,7 @@ function renderTable(active) {
     filter,
     on: connected(),
     nodeId: status.node_id || '',
-    servers: shown.map(s => [s.id, s.name, s.host, s.port, s.family, s.protocol || 'txlite', s.hop || '']),
+    servers: shown.map(s => [s.id, s.name, s.host, s.port, s.family, s.protocol || 'txlite']),
     probes: shown.map(s => { const p = probes.get(s.id); return p ? [p.busy, p.ms, p.error] : null; }),
   });
   if (sig === lastTableSignature) return;
@@ -193,10 +193,10 @@ function renderTable(active) {
     hostTd.title = s.host + ':' + s.port;
 
     const famTd = el('td', undefined, 'col-fam');
-    const isPulse = s.protocol === 'txpulse';
-    const protoEl = el('span', isPulse ? 'TXPulse' : 'Vision', 'proto-pill ' + (isPulse ? 'txpulse' : 'txlite'));
-    protoEl.title = isPulse
-      ? ('自研类 Hy2 UDP 协议 · 自签证书固定' + (s.hop ? ' · 端口跳跃 ' + s.hop : ''))
+    const isWarp = s.protocol === 'txwarp';
+    const protoEl = el('span', isWarp ? 'TXWarp' : 'Vision', 'proto-pill ' + (isWarp ? 'txwarp' : 'txlite'));
+    protoEl.title = isWarp
+      ? '全新自研 TXWarp 二进制多条带加密流 TCP 协议（首包零特征 · 双重 X25519 前向保密）'
       : 'TCP Vision / H2 (TLS 1.3 + ECH)';
     famTd.append(protoEl, el('span', s.family, 'fam-pill'));
 
@@ -241,7 +241,7 @@ function render() {
   const mode = pref.proxy_mode === 'global' ? 'global' : 'bypass_cn';
   const tun = status.tun || {};
 
-  $('brand-version').textContent = status.version || 'v0.6.2';
+  $('brand-version').textContent = status.version || 'v0.8.0';
   $('nav-node-count').textContent = String(servers.length);
   $('header-node-count').textContent = servers.length + ' 个节点';
 
@@ -268,15 +268,13 @@ function render() {
   // Transport chip
   const chip = $('transport-chip');
   if (on) {
-    const actual = status.transport === 'txpulse' ? 'txpulse'
+    const actual = status.transport === 'txwarp' ? 'txwarp'
       : status.transport === 'vision' ? 'vision'
       : status.transport === 'h2' ? 'h2' : 'tcp';
-    chip.textContent = actual === 'txpulse' ? 'TXPULSE' : actual === 'vision' ? 'VISION' : actual === 'tcp' ? 'TCP' : 'H2';
+    chip.textContent = actual === 'txwarp' ? 'TXWARP' : actual === 'vision' ? 'VISION' : actual === 'tcp' ? 'TCP' : 'H2';
     chip.className = 'transport-chip ' + actual;
-    if (actual === 'txpulse') {
-      const ps = status.pulse_stats || {};
-      const detail = ps.srtt_ms ? (' · RTT ' + ps.srtt_ms + 'ms · 丢包 ' + (Number(ps.loss_rate || 0) * 100).toFixed(1) + '% · HyBBR ' + (ps.pacing_mbps || 0) + ' Mbps') : '';
-      chip.title = '当前使用 TXPulse 自研抗丢包 UDP 协议（自签证书指纹固定 + 自适应 HyBBR）' + detail;
+    if (actual === 'txwarp') {
+      chip.title = '当前使用自研 TXWarp 二进制多条带加密流 TCP 协议（首包零特征 · 双重 X25519 前向保密 · 动态长度掩码）';
     } else {
       chip.title = actual === 'vision'
         ? '当前使用 TCP 直连 + Vision 零拷贝直通（TLS 1.3 内层直连，无双重加密）'
@@ -284,10 +282,10 @@ function render() {
         ? '当前使用 TCP 直连多通道（更新服务端可启用 Vision 零拷贝）'
         : '旧版服务端自动兼容模式（更新服务端可启用 Vision 极速直连）';
     }
-  } else if (currentNode && currentNode.protocol === 'txpulse') {
-    chip.textContent = 'TXPULSE';
-    chip.className = 'transport-chip txpulse';
-    chip.title = '所选节点使用 TXPulse 自研类 Hy2 UDP 协议（自签证书指纹固定 + 自适应 HyBBR）';
+  } else if (currentNode && currentNode.protocol === 'txwarp') {
+    chip.textContent = 'TXWARP';
+    chip.className = 'transport-chip txwarp';
+    chip.title = '所选节点使用自研 TXWarp 二进制多条带加密流 TCP 协议（首包零特征 · 双重 X25519 前向保密）';
   } else {
     chip.textContent = 'VISION';
     chip.className = 'transport-chip';
@@ -852,7 +850,7 @@ async function command(cmd, id) {
 
 function openManualImport() {
   const t = el('textarea');
-  t.placeholder = 'txlite://… 或 txpulse://…\n可一次粘贴多个链接，每行一个';
+  t.placeholder = 'txwarp://… 或 txlite://…\n可一次粘贴多个链接，每行一个';
   dialog('添加分享链接', [field('分享链接', t)], () => importText(t.value), '导入');
 }
 
@@ -1070,6 +1068,6 @@ document.addEventListener('keydown', e => {
 });
 
 applyTheme(getStoredTheme());
-log('txlite 已就绪。复制服务器面板的 txlite:// 或 txpulse:// 分享链接后按 Ctrl+V 即可导入。');
+log('txlite 已就绪。复制服务器面板的 txwarp:// 或 txlite:// 分享链接后按 Ctrl+V 即可导入。');
 refresh();
 setInterval(() => { if (!busy) refresh(); }, 1000);

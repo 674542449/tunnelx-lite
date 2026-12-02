@@ -1,10 +1,9 @@
 // Package share encodes a server as a single pasteable link:
 //
 //	txlite://TOKEN@HOST:PORT?sni=INNER&ech=ECHCONFIG&pin=FINGERPRINT#NAME
-//	txpulse://TOKEN@HOST:PORT?obfs=OBFSKEY&pin=FINGERPRINT[&hop=START-END]#NAME
+//	txwarp://TOKEN@HOST:PORT?pbk=PUBLICKEY#NAME
 //
 // HOST is an IPv4 address, a bracketed IPv6 address or a domain.
-// pin is config.CertPin (SPKI SHA-256) of the server's self-signed certificate.
 package share
 
 import (
@@ -19,43 +18,37 @@ import (
 )
 
 const (
-	Scheme      = "txlite"
-	PulseScheme = "txpulse"
+	Scheme     = "txlite"
+	WarpScheme = "txwarp"
 )
 
 type Link struct {
-	Protocol   string `json:"protocol,omitempty"` // "" / "txlite" 或 "txpulse"
-	Name       string `json:"name"`
-	Host       string `json:"host"`
-	Port       int    `json:"port"`
-	Token      string `json:"token"`
-	ServerName string `json:"server_name,omitempty"`
-	ECHConfig  string `json:"ech_config,omitempty"` // standard base64, as in config.Client
-	CertPin    string `json:"cert_pin"`
-	ObfsKey    string `json:"obfs_key,omitempty"` // TXPulse 混淆种子（base64url）
-	HopStart   int    `json:"hop_start,omitempty"`
-	HopEnd     int    `json:"hop_end,omitempty"`
+	Protocol      string `json:"protocol,omitempty"` // "" / "txlite" 或 "txwarp"
+	Name          string `json:"name"`
+	Host          string `json:"host"`
+	Port          int    `json:"port"`
+	Token         string `json:"token"`
+	ServerName    string `json:"server_name,omitempty"`
+	ECHConfig     string `json:"ech_config,omitempty"` // standard base64, as in config.Client
+	CertPin       string `json:"cert_pin,omitempty"`
+	WarpPublicKey string `json:"warp_public_key,omitempty"` // TXWarp 静态 X25519 公钥（base64url）
 }
 
-// IsPulse 报告该链接是否为自研类 Hy2 UDP 协议（TXPulse）。
-func (l Link) IsPulse() bool { return strings.EqualFold(l.Protocol, PulseScheme) }
+// IsWarp 报告该链接是否为全新自研二进制多路流 TCP 协议（TXWarp）。
+func (l Link) IsWarp() bool { return strings.EqualFold(l.Protocol, WarpScheme) }
 
 // HasSupportedScheme 检查字段是否以受支持的分享链接协议头开头。
 func HasSupportedScheme(field string) bool {
 	low := strings.ToLower(strings.TrimSpace(field))
-	return strings.HasPrefix(low, Scheme+"://") || strings.HasPrefix(low, PulseScheme+"://")
+	return strings.HasPrefix(low, Scheme+"://") || strings.HasPrefix(low, WarpScheme+"://")
 }
 
 func (l Link) String() string {
 	q := url.Values{}
 	scheme := Scheme
-	if l.IsPulse() {
-		scheme = PulseScheme
-		q.Set("obfs", l.ObfsKey)
-		q.Set("pin", l.CertPin)
-		if l.HopStart > 0 && l.HopEnd > l.HopStart {
-			q.Set("hop", strconv.Itoa(l.HopStart)+"-"+strconv.Itoa(l.HopEnd))
-		}
+	if l.IsWarp() {
+		scheme = WarpScheme
+		q.Set("pbk", l.WarpPublicKey)
 	} else {
 		ech, _ := base64.StdEncoding.DecodeString(l.ECHConfig)
 		q.Set("sni", l.ServerName)
@@ -69,11 +62,11 @@ func (l Link) String() string {
 func Parse(raw string) (Link, error) {
 	u, e := url.Parse(strings.TrimSpace(raw))
 	if e != nil || u.User == nil || u.Opaque != "" {
-		return Link{}, errors.New("不是有效的 txlite:// 或 txpulse:// 分享链接")
+		return Link{}, errors.New("不是有效的 txlite:// 或 txwarp:// 分享链接")
 	}
 	scheme := strings.ToLower(u.Scheme)
-	if scheme != Scheme && scheme != PulseScheme {
-		return Link{}, errors.New("不是有效的 txlite:// 或 txpulse:// 分享链接")
+	if scheme != Scheme && scheme != WarpScheme {
+		return Link{}, errors.New("不是有效的 txlite:// 或 txwarp:// 分享链接")
 	}
 	port, e := strconv.Atoi(u.Port())
 	if e != nil || port < 1 || port > 65535 {
@@ -81,11 +74,10 @@ func Parse(raw string) (Link, error) {
 	}
 	q := u.Query()
 	l := Link{
-		Name:    u.Fragment,
-		Host:    u.Hostname(),
-		Port:    port,
-		Token:   u.User.Username(),
-		CertPin: q.Get("pin"),
+		Name:  u.Fragment,
+		Host:  u.Hostname(),
+		Port:  port,
+		Token: u.User.Username(),
 	}
 	if l.Host == "" || strings.ContainsAny(l.Host, ` /\@`) {
 		return Link{}, errors.New("分享链接的服务器地址无效")
@@ -93,26 +85,18 @@ func Parse(raw string) (Link, error) {
 	if !config.TokenValid(l.Token) {
 		return Link{}, errors.New("分享链接的密钥无效")
 	}
-	if pin, e := base64.RawURLEncoding.DecodeString(l.CertPin); e != nil || len(pin) != 32 {
-		return Link{}, errors.New("分享链接的自签证书指纹无效")
-	}
-	if scheme == PulseScheme {
-		l.Protocol = PulseScheme
-		l.ObfsKey = q.Get("obfs")
-		ob, err := base64.RawURLEncoding.DecodeString(l.ObfsKey)
-		if err != nil || len(ob) < 16 || len(ob) > 32 {
-			return Link{}, errors.New("TXPulse 分享链接缺少有效的混淆种子（obfs）")
-		}
-		if hop := strings.TrimSpace(q.Get("hop")); hop != "" {
-			a, b, ok := strings.Cut(hop, "-")
-			sPort, e1 := strconv.Atoi(a)
-			ePort, e2 := strconv.Atoi(b)
-			if !ok || e1 != nil || e2 != nil || sPort < 1 || ePort > 65535 || ePort <= sPort {
-				return Link{}, errors.New("TXPulse 分享链接的端口跳跃范围无效")
-			}
-			l.HopStart, l.HopEnd = sPort, ePort
+	if scheme == WarpScheme {
+		l.Protocol = WarpScheme
+		l.WarpPublicKey = strings.TrimRight(strings.TrimSpace(q.Get("pbk")), "=")
+		pk, err := base64.RawURLEncoding.DecodeString(l.WarpPublicKey)
+		if err != nil || len(pk) != 32 {
+			return Link{}, errors.New("TXWarp 分享链接缺少有效的公钥（pbk）")
 		}
 	} else {
+		l.CertPin = q.Get("pin")
+		if pin, e := base64.RawURLEncoding.DecodeString(l.CertPin); e != nil || len(pin) != 32 {
+			return Link{}, errors.New("分享链接的自签证书指纹无效")
+		}
 		ech, e := base64.RawURLEncoding.DecodeString(strings.TrimRight(q.Get("ech"), "="))
 		if e != nil || len(ech) < 8 {
 			return Link{}, errors.New("分享链接缺少有效的 ECH 配置")
@@ -136,17 +120,14 @@ func Parse(raw string) (Link, error) {
 // Client builds the kernel client configuration; ip must be a literal address
 // (callers resolve domain hosts first).
 func (l Link) Client(ip string) config.Client {
-	if l.IsPulse() {
+	if l.IsWarp() {
 		return config.Client{
-			Protocol:       PulseScheme,
+			Protocol:       WarpScheme,
 			ServerIP:       ip,
 			Port:           l.Port,
 			Token:          l.Token,
-			Transport:      "pulse",
-			CertPin:        l.CertPin,
-			ObfsKey:        l.ObfsKey,
-			HopStart:       l.HopStart,
-			HopEnd:         l.HopEnd,
+			Transport:      "warp",
+			WarpPublicKey:  l.WarpPublicKey,
 			ConnectTimeout: 10,
 			MaxConnections: 1024,
 		}

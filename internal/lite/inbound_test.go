@@ -3,18 +3,25 @@ package lite
 import (
 	"strings"
 	"testing"
+
+	"github.com/674542449/tunnelx-lite/internal/warp"
 )
 
 func TestInboundFamilyShapesListenerAndLinks(t *testing.T) {
-	c := Config{Name: "n", Port: 443, PulsePort: 8444, PulseObfs: "AAAAAAAAAAAAAAAAAAAAAA", PanelPort: 8443, PanelPath: "abcdefghij", Token: NewToken(), InnerName: "a.invalid"}
-	id := Identity{ECHConfig: "AAAA", CertPin: "pin", PulseCertPin: "pulsepin"}
+	warpPriv, _, err := warp.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := false
+	c := Config{Name: "n", Port: 443, WarpPrivateKey: warpPriv, RealityEnabled: &f, PanelPort: 8443, PanelPath: "abcdefghij", Token: NewToken(), InnerName: "a.invalid"}
+	id := Identity{ECHConfig: "AAAA", CertPin: "pin"}
 	for inbound, want := range map[string]struct {
 		network string
 		labels  string
 	}{
-		"":     {"", "IPv4 · TCP Vision,IPv6 · TCP Vision,IPv4 · TXPulse UDP,IPv6 · TXPulse UDP,"},
-		"ipv4": {"tcp4", "IPv4 · TCP Vision,IPv4 · TXPulse UDP,"},
-		"ipv6": {"tcp6", "IPv6 · TCP Vision,IPv6 · TXPulse UDP,"},
+		"":     {"", "IPv4 · TXWarp 自研 TCP,IPv6 · TXWarp 自研 TCP,IPv4 · TCP Vision,IPv6 · TCP Vision,"},
+		"ipv4": {"tcp4", "IPv4 · TXWarp 自研 TCP,IPv4 · TCP Vision,"},
+		"ipv6": {"tcp6", "IPv6 · TXWarp 自研 TCP,IPv6 · TCP Vision,"},
 	} {
 		c.Inbound = inbound
 		if e := c.Validate(); e != nil {

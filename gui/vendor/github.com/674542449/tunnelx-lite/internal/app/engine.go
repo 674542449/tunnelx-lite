@@ -21,7 +21,7 @@ import (
 	"github.com/674542449/tunnelx-lite/internal/tunmode"
 )
 
-const Version = "v0.7.1"
+const Version = "v0.8.0"
 
 type Settings struct {
 	SOCKS string `json:"socks_listen"`
@@ -253,9 +253,6 @@ func (e *Engine) Status() map[string]any {
 		s["connected_at"] = e.connectedAt.Unix()
 		s["ech"] = e.mux.LastECH.Load()
 		s["transport"] = e.mux.ActiveTransport()
-		if e.mux.IsPulse() {
-			s["pulse_stats"] = e.mux.PulseStats()
-		}
 		s["logging"] = e.mux.LoggingStatus()
 	}
 	return s

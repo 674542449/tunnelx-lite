@@ -108,26 +108,24 @@ func (e *Engine) clientConfig(ctx context.Context, link share.Link) (config.Clie
 	e.mu.Lock()
 	c := link.Client(ip)
 	c.SOCKSListen, c.HTTPListen, c.WebListen, c.DeviceID = e.settings.SOCKS, e.settings.HTTP, e.settings.Web, e.deviceID
-	if !link.IsPulse() {
+	if !link.IsWarp() {
 		c.Transport = e.preferences.transport()
 	}
 	e.mu.Unlock()
 	return c, nil
 }
 
-// verifyGateway proves identity, self-signed certificate pinning and key authentication.
-// For TXPulse (UDP), it performs a 1-RTT X25519 + ECDSA self-signed cert pin handshake
-// and verifies the server's data plane & private-target guard.
+// verifyGateway proves identity, key authentication and server data-plane readiness.
 func verifyGateway(ctx context.Context, m *client.Mux) error {
-	if m.IsPulse() {
+	if m.IsWarp() {
 		probe, stop := context.WithTimeout(ctx, 12*time.Second)
-		err := m.EnsurePulseSession(probe)
+		err := m.EnsureWarpSession(probe)
 		stop()
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if err != nil {
-			return errors.New("无法建立 TXPulse UDP 安全连接：请确认云服务器安全组已放行 UDP 端口，或重新复制最新分享链接（" + err.Error() + "）")
+			return errors.New("无法建立 TXWarp 安全连接：请确认服务器端口已放行，或重新从面板复制最新分享链接（" + err.Error() + "）")
 		}
 		admit, stopAdmit := context.WithTimeout(ctx, 8*time.Second)
 		defer stopAdmit()
@@ -143,7 +141,7 @@ func verifyGateway(ctx context.Context, m *client.Mux) error {
 		if errors.As(err, &rejected) && rejected.Known {
 			return nil
 		}
-		return errors.New("TXPulse 通道验证超时，请检查 UDP 端口连通性")
+		return errors.New("TXWarp 通道验证超时，请检查服务器网络连通性")
 	}
 	probe, stop := context.WithTimeout(ctx, 15*time.Second)
 	defer stop()
@@ -209,24 +207,14 @@ func (e *Engine) UpdateExternalDNS(dnsServers []string) {
 	}
 }
 
-// MigrateNetwork notifies an active TXPulse UDP session to migrate its socket
-// seamlessly when the mobile device switches between Wi-Fi and cellular networks.
+// MigrateNetwork 在移动设备 Wi-Fi <-> 5G 切换时立即重置 TXWarp / TCP / H2 承载池以走新网卡重连。
 func (e *Engine) MigrateNetwork() {
 	e.mu.Lock()
 	m := e.mux
 	e.mu.Unlock()
-	if m == nil {
-		return
+	if m != nil {
+		m.ResetCarriers()
 	}
-	if m.IsPulse() {
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			_ = m.MigratePulse(ctx)
-		}()
-		return
-	}
-	m.ResetCarriers()
 }
 
 func (e *Engine) connect(id string, systemProxy bool, recovery uint64, externalTUN bool, externalDNS []string) (result error) {
@@ -523,10 +511,10 @@ func (e *Engine) Probe(id string) (int64, error) {
 		uplink := tun.Uplink()
 		m.SetUplinkInterface(uplink.IfIndexV4, uplink.IfIndexV6)
 	}
-	if m.IsPulse() {
-		rtt, err := m.ProbePulse(ctx)
+	if m.IsWarp() {
+		rtt, err := m.ProbeWarp(ctx)
 		if err != nil {
-			return 0, errors.New("UDP 超时或校验失败")
+			return 0, errors.New("超时或校验失败")
 		}
 		return max(1, rtt.Milliseconds()), nil
 	}

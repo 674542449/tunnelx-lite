@@ -9,7 +9,7 @@ import (
 	"errors"
 	"github.com/674542449/tunnelx-lite/internal/config"
 	"github.com/674542449/tunnelx-lite/internal/diagnostics"
-	"github.com/674542449/tunnelx-lite/internal/pulse"
+	"github.com/674542449/tunnelx-lite/internal/warp"
 	"io"
 	"net/http"
 	"os"
@@ -147,19 +147,20 @@ func TestHealthProbeRecoveryDoesNotChangeBusinessCounters(t *testing.T) {
 	}
 }
 
-func TestPulseDiagnosticsAndTLSGuardsDoNotPanic(t *testing.T) {
+func TestWarpDiagnosticsAndTLSGuardsDoNotPanic(t *testing.T) {
 	tokRaw := make([]byte, 32)
 	_, _ = rand.Read(tokRaw)
-	pinRaw := make([]byte, 32)
-	_, _ = rand.Read(pinRaw)
+	_, pub, err := warp.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
 	m, err := New(config.Client{
-		Protocol:       "txpulse",
+		Protocol:       "txwarp",
 		ServerIP:       "127.0.0.1",
 		Port:           19,
 		Token:          base64.RawURLEncoding.EncodeToString(tokRaw),
-		Transport:      "pulse",
-		ObfsKey:        pulse.GenerateObfsKey(),
-		CertPin:        base64.RawURLEncoding.EncodeToString(pinRaw),
+		Transport:      "warp",
+		WarpPublicKey:  pub,
 		ConnectTimeout: 1,
 	})
 	if err != nil {
@@ -170,7 +171,7 @@ func TestPulseDiagnosticsAndTLSGuardsDoNotPanic(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
 	if _, err := m.PublicGET(ctx); err == nil {
-		t.Fatal("expected PublicGET to fail cleanly on TXPulse")
+		t.Fatal("expected PublicGET to fail cleanly on TXWarp")
 	}
 	if _, err := m.dialCarrier(ctx); err == nil {
 		t.Fatal("expected dialCarrier to fail cleanly when tls config is nil")

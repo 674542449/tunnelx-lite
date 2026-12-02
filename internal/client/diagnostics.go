@@ -259,7 +259,7 @@ func (m *Mux) SnapshotDiagnostics() {
 	}
 	m.flowMu.Unlock()
 	s := &m.Stats
-	l.Record("heartbeat", map[string]any{"scope": "client", "active_connections": len(flows), "uploaded_bytes": s.Uploaded.Load(), "downloaded_bytes": s.Downloaded.Load(), "tcp_streams": s.TCPStreams.Load(), "tcp_dials": s.TCPDials.Load(), "h2_streams": s.H2Streams.Load(), "h2_dials": s.H2Dials.Load(), "h2_retired": s.H2Retired.Load(), "h2_retries": s.H2Retries.Load(), "pulse_streams": s.PulseStreams.Load(), "pulse_dials": s.PulseDials.Load(), "udp_dropped": s.UDPDropped.Load(), "logging": l.Status()})
+	l.Record("heartbeat", map[string]any{"scope": "client", "active_connections": len(flows), "uploaded_bytes": s.Uploaded.Load(), "downloaded_bytes": s.Downloaded.Load(), "tcp_streams": s.TCPStreams.Load(), "tcp_dials": s.TCPDials.Load(), "h2_streams": s.H2Streams.Load(), "h2_dials": s.H2Dials.Load(), "h2_retired": s.H2Retired.Load(), "h2_retries": s.H2Retries.Load(), "warp_streams": s.WarpStreams.Load(), "warp_dials": s.WarpDials.Load(), "udp_dropped": s.UDPDropped.Load(), "logging": l.Status()})
 	for _, f := range flows {
 		up, down := f.up.Load(), f.down.Load()
 		f.mu.Lock()
@@ -273,7 +273,7 @@ func (m *Mux) SnapshotDiagnostics() {
 	}
 }
 
-// Health checks use an independent probe (TXPulse 1-RTT UDP probe for pulse,
+// Health checks use an independent probe (TXWarp 1-RTT probe for warp,
 // or an independent H2 carrier for TCP/H2) and do not affect business counters.
 func (m *Mux) RunDiagnostics(ctx context.Context, interval time.Duration) func() {
 	l := m.recorder.Load()
@@ -284,7 +284,7 @@ func (m *Mux) RunDiagnostics(ctx context.Context, interval time.Duration) func()
 	go func() {
 		defer close(done)
 		var wg sync.WaitGroup
-		if m.IsPulse() {
+		if m.IsWarp() {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
@@ -298,21 +298,21 @@ func (m *Mux) RunDiagnostics(ctx context.Context, interval time.Duration) func()
 					}
 					started := time.Now()
 					probeCtx, cancel := context.WithTimeout(context.WithValue(ctx, scopeKey{}, "health_probe"), 5*time.Second)
-					rtt, err := m.ProbePulse(probeCtx)
+					rtt, err := m.ProbeWarp(probeCtx)
 					cancel()
 					if ctx.Err() != nil {
 						return
 					}
 					fields := errorFields(err)
 					fields["scope"] = "health_probe"
-					fields["transport"] = "txpulse"
+					fields["transport"] = "txwarp"
 					fields["latency_ms"] = time.Since(started).Milliseconds()
 					if err == nil {
 						fields["rtt_ms"] = rtt.Milliseconds()
 					}
 					fields["probe_started_at"] = started.UTC().Format(time.RFC3339Nano)
 					if err != nil {
-						fields["failure_stage"] = "txpulse_handshake"
+						fields["failure_stage"] = "txwarp_handshake"
 						if !failed {
 							failureStarted = started
 						}

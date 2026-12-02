@@ -11,8 +11,8 @@ import (
 )
 
 func probeHealth(ctx context.Context, m *client.Mux) string {
-	if m.IsPulse() {
-		if _, err := m.ProbePulse(ctx); err != nil {
+	if m.IsWarp() {
+		if _, err := m.ProbeWarp(ctx); err != nil {
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				return "timeout"
 			}

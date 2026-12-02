@@ -17,8 +17,8 @@ func (m *Mux) OpenTCPFast(ctx context.Context, target string) (*Tunnel, error) {
 	if _, p, e := net.SplitHostPort(target); e != nil || p == "" {
 		return nil, errors.New("invalid target")
 	}
-	if m.IsPulse() {
-		t, e := m.openPulseTCP(ctx, target, false)
+	if m.IsWarp() {
+		t, e := m.openWarpTCP(ctx, target, false)
 		if e != nil {
 			fields := errorFields(e)
 			fields["stage"] = "open_tcp"

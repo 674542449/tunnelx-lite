@@ -26,9 +26,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/674542449/tunnelx-lite/internal/client"
 	"github.com/674542449/tunnelx-lite/internal/config"
 	"github.com/674542449/tunnelx-lite/internal/pki"
 	"github.com/674542449/tunnelx-lite/internal/vless"
+	"github.com/674542449/tunnelx-lite/internal/warp"
 	"github.com/xtls/reality"
 	utls "github.com/xtls/utls"
 )
@@ -133,23 +135,28 @@ func TestSamePortSNIDemuxTxliteAndRealityCoexist(t *testing.T) {
 	}
 	sid := vless.GenerateShortID()
 	tok := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+	warpPriv, warpPub, err := warp.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	srv, err := New(config.Server{
-		Listen:              sharedAddr,
-		CertFile:            certPath,
-		KeyFile:             keyPath,
-		ECHKeyFile:          echPath,
-		InnerName:           innerName,
-		InnerCertFile:       certPath,
-		InnerKeyFile:        keyPath,
-		Tokens:              []string{tok},
+		Listen:                sharedAddr,
+		CertFile:              certPath,
+		KeyFile:               keyPath,
+		ECHKeyFile:            echPath,
+		InnerName:             innerName,
+		InnerCertFile:         certPath,
+		InnerKeyFile:          keyPath,
+		WarpPrivateKey:        warpPriv,
+		Tokens:                []string{tok},
 		OutboundIP:            "ipv4",
 		AllowedPrivateTargets: []string{echoLn.Addr().String()},
 		RealityUUID:           uidStr,
-		RealityPrivateKey:   privB64,
-		RealityShortID:      sid,
-		RealityDest:         destAddr,
-		RealityNames:        []string{realitySNI},
+		RealityPrivateKey:     privB64,
+		RealityShortID:        sid,
+		RealityDest:           destAddr,
+		RealityNames:          []string{realitySNI},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -298,6 +305,90 @@ func TestSamePortSNIDemuxTxliteAndRealityCoexist(t *testing.T) {
 	n, err = fragTLS.Read(pbuf)
 	if err != nil || string(pbuf[:n]) != "FALLBACK_SITE_OK" {
 		t.Fatalf("fragmented fallback read got %q err=%v", string(pbuf[:n]), err)
+	}
+
+	// 验证 E：自研 TXWarp（txwarp://）在同一单端口零魔数并发无损工作（三协议单端口共存）
+	_, sharedPortStr, _ := net.SplitHostPort(sharedAddr)
+	var sharedPort int
+	for _, ch := range sharedPortStr {
+		sharedPort = sharedPort*10 + int(ch-'0')
+	}
+	wm, err := client.New(config.Client{
+		Protocol:       "txwarp",
+		ServerIP:       "127.0.0.1",
+		Port:           sharedPort,
+		Token:          tok,
+		Transport:      "warp",
+		WarpPublicKey:  warpPub,
+		ConnectTimeout: 5,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wm.Close()
+	wctx, wcancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer wcancel()
+	if _, err := wm.ProbeWarp(wctx); err != nil {
+		t.Fatalf("TXWarp ProbeWarp on shared port failed: %v", err)
+	}
+	wst, err := wm.OpenTCP(wctx, echoLn.Addr().String())
+	if err != nil {
+		t.Fatalf("TXWarp OpenTCP on shared port failed: %v", err)
+	}
+	defer wst.Close()
+	wmsg := []byte("TXWARP_SAME_PORT_COEXIST_OK")
+	if _, err := wst.Write(wmsg); err != nil {
+		t.Fatal(err)
+	}
+	wgot := make([]byte, len(wmsg))
+	if _, err := io.ReadFull(wst, wgot); err != nil || !bytes.Equal(wgot, wmsg) {
+		t.Fatalf("TXWarp echo on shared port got %q err=%v", wgot, err)
+	}
+
+	// 验证 F：明文 HTTP 探针、未知版本 TLS 探针（走完 TXWarp 88B 预读鉴权）与随机二进制乱码探针均零破坏回落给 HTTPS 主站，绝不泄露任何 TXWarp 响应
+	httpProbe, err := net.DialTimeout("tcp", sharedAddr, 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer httpProbe.Close()
+	_ = httpProbe.SetDeadline(time.Now().Add(3 * time.Second))
+	_, _ = httpProbe.Write([]byte("GET / HTTP/1.1\r\nHost: example.com\r\nUser-Agent: Probe/1.0\r\n\r\n"))
+	hResp, _ := io.ReadAll(httpProbe)
+	if !bytes.Contains(hResp, []byte("Client sent an HTTP request to an HTTPS server")) {
+		t.Fatalf("cleartext HTTP probe got unexpected response %q", hResp)
+	}
+
+	// 构造不命中快速前缀、强制经过 TXWarp TryHandleConn(88B Peek) 的异常版本 TLS 记录，验证 100% 字节无损回落给 Go TLS 服务并返回标准 TLS Alert (0x15)
+	badTLSProbe, err := net.DialTimeout("tcp", sharedAddr, 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer badTLSProbe.Close()
+	_ = badTLSProbe.SetDeadline(time.Now().Add(3 * time.Second))
+	badTLS := make([]byte, 120)
+	_, _ = rand.Read(badTLS)
+	badTLS[0], badTLS[1], badTLS[2], badTLS[3], badTLS[4] = 0x16, 0x05, 0x01, 0x00, 115
+	_, _ = badTLSProbe.Write(badTLS)
+	alertResp, _ := io.ReadAll(badTLSProbe)
+	if len(alertResp) < 5 || alertResp[0] != 0x15 {
+		t.Fatalf("expected cover HTTPS server TLS alert (0x15) after TXWarp non-destructive fallback, got %x", alertResp)
+	}
+
+	// 纯随机 256B 二进制探针：验证绝不回写任何 TXWarp ServerInit 字节且被主站立即关闭（不挂起）
+	randStart := time.Now()
+	randProbe, err := net.DialTimeout("tcp", sharedAddr, 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer randProbe.Close()
+	_ = randProbe.SetDeadline(time.Now().Add(3 * time.Second))
+	garbage := make([]byte, 256)
+	_, _ = rand.Read(garbage)
+	garbage[0], garbage[1] = 0x9a, 0xbc
+	_, _ = randProbe.Write(garbage)
+	gResp, _ := io.ReadAll(randProbe)
+	if len(gResp) != 0 || time.Since(randStart) > 2*time.Second {
+		t.Fatalf("random binary probe leaked %d bytes or hung (%v)", len(gResp), time.Since(randStart))
 	}
 }
 

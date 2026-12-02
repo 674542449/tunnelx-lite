@@ -13,11 +13,11 @@ github.com/674542449/tunnelx-lite/internal/config
 github.com/674542449/tunnelx-lite/internal/diagnostics
 github.com/674542449/tunnelx-lite/internal/fsutil
 github.com/674542449/tunnelx-lite/internal/processowner
-github.com/674542449/tunnelx-lite/internal/pulse
 github.com/674542449/tunnelx-lite/internal/routing
 github.com/674542449/tunnelx-lite/internal/share
 github.com/674542449/tunnelx-lite/internal/systemproxy
 github.com/674542449/tunnelx-lite/internal/tunmode
+github.com/674542449/tunnelx-lite/internal/warp
 github.com/674542449/tunnelx-lite/internal/wire
 # github.com/bep/debounce v1.2.1
 ## explicit

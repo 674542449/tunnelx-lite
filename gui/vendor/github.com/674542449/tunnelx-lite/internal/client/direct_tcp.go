@@ -44,10 +44,10 @@ func (m *Mux) wantsDirectTCP() bool {
 	return m.Config.Transport == "tcp" && !m.directUnsupported.Load()
 }
 
-// ActiveTransport reports what new TCP flows use right now: "txpulse", "vision", "tcp", or "h2".
+// ActiveTransport reports what new TCP flows use right now: "txwarp", "vision", "tcp", or "h2".
 func (m *Mux) ActiveTransport() string {
-	if m.IsPulse() {
-		return "txpulse"
+	if m.IsWarp() {
+		return "txwarp"
 	}
 	if m.wantsDirectTCP() {
 		if m.visionSupported.Load() {
@@ -58,11 +58,17 @@ func (m *Mux) ActiveTransport() string {
 	return "h2"
 }
 
-// Prewarm opens a few standby TLS 1.3 connections in the background so the
+// Prewarm opens a few standby TLS 1.3 or TXWarp stripe connections in the background so the
 // first web pages, downloads, or video segments after connecting start with
 // zero TCP/TLS handshake latency.
 func (m *Mux) Prewarm() {
-	if m.IsPulse() || !m.wantsDirectTCP() {
+	if m.IsWarp() {
+		if wc, err := m.warpClient(); err == nil {
+			wc.Prewarm()
+		}
+		return
+	}
+	if !m.wantsDirectTCP() {
 		return
 	}
 	m.replenishDirectPool(4)

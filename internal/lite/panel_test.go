@@ -85,16 +85,16 @@ func TestPanelLoginSettingsAndKeyReset(t *testing.T) {
 	res, _ = cl.Get(base + "api/links")
 	json.NewDecoder(res.Body).Decode(&links)
 	res.Body.Close()
-	if len(links) != 6 || links[0].Protocol != "txlite" || links[2].Protocol != "txpulse" || links[4].Protocol != "vless" {
-		t.Fatal("expected IPv4/IPv6 Vision, TXPulse and iOS VLESS/REALITY links", links)
+	if len(links) != 6 || links[0].Protocol != "txwarp" || links[2].Protocol != "txlite" || links[4].Protocol != "vless" {
+		t.Fatal("expected IPv4/IPv6 TXWarp, TCP Vision and iOS VLESS/REALITY links", links)
 	}
-	old, err := share.Parse(links[0].URL)
-	if err != nil || old.Host != "203.0.113.5" || old.Port != 18443 || old.IsPulse() {
-		t.Fatal("Vision link does not describe this server", links[0].URL, err)
+	oldWarp, err := share.Parse(links[0].URL)
+	if err != nil || oldWarp.Host != "203.0.113.5" || oldWarp.Port != 18443 || !oldWarp.IsWarp() || oldWarp.WarpPublicKey == "" {
+		t.Fatal("TXWarp link does not describe this server", links[0].URL, err)
 	}
-	oldPulse, err := share.Parse(links[2].URL)
-	if err != nil || oldPulse.Host != "203.0.113.5" || !oldPulse.IsPulse() || oldPulse.ObfsKey == "" {
-		t.Fatal("TXPulse link does not describe this server", links[2].URL, err)
+	old, err := share.Parse(links[2].URL)
+	if err != nil || old.Host != "203.0.113.5" || old.Port != 18443 || old.IsWarp() {
+		t.Fatal("Vision link does not describe this server", links[2].URL, err)
 	}
 	oldVless, err := url.Parse(links[4].URL)
 	if err != nil || oldVless.Scheme != "vless" || oldVless.Host != "203.0.113.5:18443" {
@@ -109,14 +109,13 @@ func TestPanelLoginSettingsAndKeyReset(t *testing.T) {
 
 	call(t, cl, "POST", base+"api/settings", map[string]any{"name": "bad#name", "port": 18443, "outbound_ip": "ipv4", "bandwidth_mbps": 0, "hosts": []string{}}, 400)
 	call(t, cl, "POST", base+"api/settings", map[string]any{"name": "新名称", "port": 18443, "outbound_ip": "prefer_ipv6", "bandwidth_mbps": 10, "hosts": []string{"vpn.example.com"}}, 400)
-	call(t, cl, "POST", base+"api/settings", map[string]any{"name": "新名称", "port": 18443, "pulse_hop": "20000-20999", "outbound_ip": "ipv4", "bandwidth_mbps": 10, "hosts": []string{"vpn.example.com"}}, 400)
 	call(t, cl, "POST", base+"api/settings", map[string]any{"name": "新名称", "port": 18443, "reality_sni": "1.1.1.1", "outbound_ip": "ipv4", "bandwidth_mbps": 10, "hosts": []string{"vpn.example.com"}}, 400)
-	out := call(t, cl, "POST", base+"api/settings", map[string]any{"name": "新名称", "port": 18443, "pulse_hop": "20000-20015", "reality_enabled": true, "reality_sni": "https://updates.cdn-apple.com/", "outbound_ip": "ipv4", "bandwidth_mbps": 10, "hosts": []string{"vpn.example.com"}}, 200)
+	out := call(t, cl, "POST", base+"api/settings", map[string]any{"name": "新名称", "port": 18443, "reality_enabled": true, "reality_sni": "https://updates.cdn-apple.com/", "outbound_ip": "ipv4", "bandwidth_mbps": 10, "hosts": []string{"vpn.example.com"}}, 200)
 	if out["restart"] != true {
 		t.Fatal("settings changes must restart the proxy")
 	}
 	saved, _ := Load(r.Dir)
-	if saved.OutboundIP != "ipv4" || saved.BandwidthLimit != 1250000 || saved.Hosts[0] != "vpn.example.com" || saved.PulseHopStart != 20000 || saved.PulseHopEnd != 20015 || saved.RealitySNI != "updates.cdn-apple.com" || !saved.IsRealityEnabled() {
+	if saved.OutboundIP != "ipv4" || saved.BandwidthLimit != 1250000 || saved.Hosts[0] != "vpn.example.com" || saved.RealitySNI != "updates.cdn-apple.com" || !saved.IsRealityEnabled() {
 		t.Fatal("settings not persisted or outbound not locked to ipv4", saved)
 	}
 
@@ -126,20 +125,20 @@ func TestPanelLoginSettingsAndKeyReset(t *testing.T) {
 	json.NewDecoder(res.Body).Decode(&links)
 	res.Body.Close()
 	if len(links) != 3 {
-		t.Fatal("expected 3 custom-host links (Vision + TXPulse + VLESS)", links)
+		t.Fatal("expected 3 custom-host links (TXWarp + Vision + VLESS)", links)
 	}
-	fresh, _ := share.Parse(links[0].URL)
-	freshPulse, _ := share.Parse(links[1].URL)
+	freshWarp, _ := share.Parse(links[0].URL)
+	fresh, _ := share.Parse(links[1].URL)
 	freshVless, _ := url.Parse(links[2].URL)
-	if fresh.Host != "vpn.example.com" || fresh.Token == old.Token || !freshPulse.IsPulse() || freshPulse.ObfsKey == oldPulse.ObfsKey || freshPulse.HopStart != 20000 {
-		t.Fatal("key reset or custom host not reflected in Vision + TXPulse links", links)
+	if !freshWarp.IsWarp() || freshWarp.Host != "vpn.example.com" || freshWarp.Token == oldWarp.Token || freshWarp.WarpPublicKey == oldWarp.WarpPublicKey || fresh.Host != "vpn.example.com" || fresh.Token == old.Token {
+		t.Fatal("key reset or custom host not reflected in TXWarp + Vision links", links)
 	}
 	if freshVless.User.Username() == oldVless.User.Username() || freshVless.Query().Get("pbk") == oldVless.Query().Get("pbk") || freshVless.Query().Get("sid") == oldVless.Query().Get("sid") || freshVless.Query().Get("sni") != "updates.cdn-apple.com" {
 		t.Fatal("key reset or custom SNI not reflected in VLESS/REALITY link", links[2].URL)
 	}
 
 	// 关闭 iOS REALITY 后分享链接不再输出 vless://
-	disableOut := call(t, cl, "POST", base+"api/settings", map[string]any{"name": "新名称", "port": 18443, "pulse_hop": "20000-20015", "reality_enabled": false, "reality_sni": "updates.cdn-apple.com", "outbound_ip": "ipv4", "bandwidth_mbps": 10, "hosts": []string{"vpn.example.com"}}, 200)
+	disableOut := call(t, cl, "POST", base+"api/settings", map[string]any{"name": "新名称", "port": 18443, "reality_enabled": false, "reality_sni": "updates.cdn-apple.com", "outbound_ip": "ipv4", "bandwidth_mbps": 10, "hosts": []string{"vpn.example.com"}}, 200)
 	if disableOut["restart"] != true {
 		t.Fatal("toggling REALITY must restart the proxy")
 	}
@@ -160,14 +159,19 @@ func TestPanelLoginSettingsAndKeyReset(t *testing.T) {
 	call(t, cl, "GET", base+"api/status", nil, 401)
 }
 
-func TestLegacyUpgradeAutoProvisionsRealityIdentity(t *testing.T) {
+func TestLegacyUpgradeAutoProvisionsWarpAndRealityIdentity(t *testing.T) {
 	detectIPs = func(context.Context) (string, string) { return "203.0.113.5", "" }
 	d := Dir(t.TempDir())
 	c, _, err := Init(d, "旧版节点", 18543, 18544)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 模拟 v0.6.x 遗留配置（不含任何 REALITY 字段）
+	// 模拟 v0.6.x / v0.7.x 遗留配置（含旧 Pulse 字段且不含 Warp / REALITY 字段）
+	c.WarpPrivateKey = ""
+	c.PulsePort = 19444
+	c.PulseObfs = "legacy-obfs"
+	c.PulseHopStart = 20000
+	c.PulseHopEnd = 20015
 	c.RealityEnabled = nil
 	c.RealityUUID = ""
 	c.RealityPrivateKey = ""
@@ -181,7 +185,7 @@ func TestLegacyUpgradeAutoProvisionsRealityIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := r.config()
-	if !got.IsRealityEnabled() || got.RealityUUID == "" || got.RealityPrivateKey == "" || got.RealityShortID == "" || got.RealitySNI != vless.DefaultRealitySNI {
-		t.Fatalf("Open() did not auto-provision REALITY identity: %+v", got)
+	if got.WarpPrivateKey == "" || got.PulsePort != 0 || got.PulseObfs != "" || !got.IsRealityEnabled() || got.RealityUUID == "" || got.RealityPrivateKey == "" || got.RealityShortID == "" || got.RealitySNI != vless.DefaultRealitySNI {
+		t.Fatalf("Open() did not auto-provision TXWarp/REALITY identity and clean legacy Pulse fields: %+v", got)
 	}
 }

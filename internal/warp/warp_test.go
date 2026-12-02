@@ -1,0 +1,478 @@
+package warp
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/ecdh"
+	"crypto/rand"
+	"encoding/base64"
+	"fmt"
+	"io"
+	"net"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type testPeekConn struct {
+	net.Conn
+	br *bufio.Reader
+}
+
+func newTestPeekConn(c net.Conn) *testPeekConn {
+	return &testPeekConn{Conn: c, br: bufio.NewReaderSize(c, 4096)}
+}
+
+func (p *testPeekConn) Peek(n int) ([]byte, error) { return p.br.Peek(n) }
+func (p *testPeekConn) Read(b []byte) (int, error) { return p.br.Read(b) }
+
+type localTestDialer struct{}
+
+func (localTestDialer) ResolveTarget(_ context.Context, host, _ string) ([]net.IP, int) {
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return nil, 502
+	}
+	return []net.IP{ip}, 0
+}
+
+func (localTestDialer) DialTargetTCP(ctx context.Context, ips []net.IP, port string) (net.Conn, error) {
+	var d net.Dialer
+	return d.DialContext(ctx, "tcp", net.JoinHostPort(ips[0].String(), port))
+}
+
+func (localTestDialer) DialTargetUDP(ip net.IP, port int) (*net.UDPConn, error) {
+	return net.DialUDP("udp", nil, &net.UDPAddr{IP: ip, Port: port})
+}
+
+func randToken(t *testing.T) string {
+	t.Helper()
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatal(err)
+	}
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+func TestClientInitEntropyAndZeroFixedMagic(t *testing.T) {
+	privB64, pubB64, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotPub, err := PublicKeyFromPrivate(privB64)
+	if err != nil || gotPub != pubB64 {
+		t.Fatalf("PublicKeyFromPrivate mismatch: %q vs %q (%v)", gotPub, pubB64, err)
+	}
+	if err := ValidatePublicKey(pubB64); err != nil {
+		t.Fatal(err)
+	}
+	pub, _, err := parsePublicKey(pubB64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokHash := hashToken(randToken(t))
+
+	const samples = 64
+	packets := make([][]byte, samples)
+	lengths := make(map[int]struct{})
+	highBitSet := 0
+
+	for i := 0; i < samples; i++ {
+		cConn, sConn := net.Pipe()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = cConn.SetDeadline(time.Now().Add(500 * time.Millisecond))
+			_, _ = clientHandshake(cConn, pub, tokHash)
+			_ = cConn.Close()
+		}()
+		buf := make([]byte, 1024)
+		n, rerr := sConn.Read(buf)
+		_ = sConn.Close()
+		<-done
+		if rerr != nil {
+			t.Fatalf("sample %d read failed: %v", i, rerr)
+		}
+		pkt := append([]byte(nil), buf[:n]...)
+		if len(pkt) < clientInitFixedLen+minClientPadLen || len(pkt) > clientInitFixedLen+maxClientPadLen {
+			t.Fatalf("ClientInit length %d out of morphing bounds", len(pkt))
+		}
+		if pkt[0] == 0x16 && pkt[1] == 0x03 && pkt[2] <= 0x04 {
+			t.Fatal("ClientInit collided with TLS record header")
+		}
+		lengths[len(pkt)] = struct{}{}
+		// 检查线上的 X25519 公钥第 31 字节最高位（bit 7）已被随机化
+		if pkt[clientSaltLen+31]&0x80 != 0 {
+			highBitSet++
+		}
+		packets[i] = pkt
+	}
+
+	if len(lengths) < 16 {
+		t.Fatalf("ClientInit padding lacked length diversity: only %d distinct lengths across %d handshakes", len(lengths), samples)
+	}
+	if highBitSet == 0 || highBitSet == samples {
+		t.Fatalf("X25519 wire public key MSB randomization broken: highBitSet=%d/%d", highBitSet, samples)
+	}
+
+	// 验证前 88 字节固定头区间没有任何一个字节位置存在固定魔数常量
+	for pos := 0; pos < clientInitFixedLen; pos++ {
+		first := packets[0][pos]
+		allSame := true
+		for i := 1; i < samples; i++ {
+			if packets[i][pos] != first {
+				allSame = false
+				break
+			}
+		}
+		if allSame {
+			t.Fatalf("detected fixed magic byte 0x%02x at offset %d across all %d packets", first, pos, samples)
+		}
+	}
+}
+
+func TestNonDestructiveDemuxAndReplayDefense(t *testing.T) {
+	privB64, pubB64, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, otherPubB64, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok := randToken(t)
+	srv, err := NewServer(ServerConfig{
+		PrivateKey: privB64,
+		Tokens:     []string{tok},
+		Dialer:     localTestDialer{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	assertUntouched := func(name string, payload []byte) {
+		t.Helper()
+		cSide, sSide := net.Pipe()
+		go func() {
+			_, _ = cSide.Write(payload)
+			_ = cSide.Close()
+		}()
+		pc := newTestPeekConn(sSide)
+		if srv.TryHandleConn(ctx, pc) {
+			t.Fatalf("%s: TryHandleConn unexpectedly matched non-TXWarp payload", name)
+		}
+		rest, err := io.ReadAll(pc)
+		_ = sSide.Close()
+		if err != nil || !bytes.Equal(rest, payload) {
+			t.Fatalf("%s: PeekConn bytes were mutated or consumed: got %d bytes, want %d (err=%v)", name, len(rest), len(payload), err)
+		}
+	}
+
+	// 1. 明文 HTTP 请求（超过 88 字节）零字节损耗回落
+	httpReq := []byte("GET /v1/index.html?probe=1 HTTP/1.1\r\nHost: cover.example.com\r\nUser-Agent: Mozilla/5.0 ActiveScanner\r\nAccept: */*\r\n\r\n")
+	assertUntouched("HTTP-GET", httpReq)
+
+	// 2. 随机 256 字节二进制乱码探针零字节损耗回落
+	garbage := make([]byte, 256)
+	_, _ = rand.Read(garbage)
+	assertUntouched("Random-256B", garbage)
+
+	// 3. 错误 Token 的 TXWarp 握手零字节损耗回落
+	pub, _, _ := parsePublicKey(pubB64)
+	captureClientInit := func(targetPub *ecdh.PublicKey, token string) []byte {
+		cConn, sConn := net.Pipe()
+		go func() {
+			_ = cConn.SetDeadline(time.Now().Add(300 * time.Millisecond))
+			_, _ = clientHandshake(cConn, targetPub, hashToken(token))
+			_ = cConn.Close()
+		}()
+		buf := make([]byte, 1024)
+		n, _ := sConn.Read(buf)
+		_ = sConn.Close()
+		return append([]byte(nil), buf[:n]...)
+	}
+	assertUntouched("Wrong-Token", captureClientInit(pub, randToken(t)))
+
+	// 4. 错误服务端公钥的 TXWarp 握手零字节损耗回落
+	otherPub, _, _ := parsePublicKey(otherPubB64)
+	assertUntouched("Wrong-ServerPubKey", captureClientInit(otherPub, tok))
+
+	// 5. 防重放测试：捕获合法 ClientInit，首次握手通过，原样重放第二次立即被无损拒绝
+	var captured []byte
+	c1, s1 := net.Pipe()
+	errCh := make(chan error, 1)
+	go func() {
+		ciphers, err := clientHandshake(c1, pub, hashToken(tok))
+		if err == nil && ciphers != nil {
+			_ = c1.Close()
+		}
+		errCh <- err
+	}()
+	// 拦截并记录真实线上字节后转发给服务端
+	tapC, tapS := net.Pipe()
+	go func() {
+		buf := make([]byte, 1024)
+		n, err := s1.Read(buf)
+		if err == nil {
+			captured = append([]byte(nil), buf[:n]...)
+			_, _ = tapC.Write(captured)
+		}
+		go func() { _, _ = io.Copy(tapC, s1); _ = tapC.Close() }()
+		_, _ = io.Copy(s1, tapC)
+		_ = s1.Close()
+	}()
+	pc1 := newTestPeekConn(tapS)
+	if !srv.TryHandleConn(ctx, pc1) {
+		t.Fatal("legitimate first ClientInit was rejected")
+	}
+	if err := <-errCh; err != nil {
+		t.Fatalf("legitimate clientHandshake failed: %v", err)
+	}
+	if len(captured) < clientInitFixedLen+minClientPadLen {
+		t.Fatalf("captured ClientInit too short: %d", len(captured))
+	}
+	// 原包重放必须返回 false 且不消费任何字节
+	assertUntouched("Replayed-ClientInit", captured)
+}
+
+func TestRecordCipherMaskingAndKeyRatchet(t *testing.T) {
+	key := make([]byte, 32)
+	mask := make([]byte, 32)
+	_, _ = rand.Read(key)
+	_, _ = rand.Read(mask)
+
+	wCip, err := newRecordCipher(key, mask)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rCip, err := newRecordCipher(key, mask)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 将 seq 推至密钥棘轮阈值前 2 条记录，验证跨棘轮边界无缝加解密
+	wCip.seq = rekeyMaxRecords - 2
+	rCip.seq = rekeyMaxRecords - 2
+
+	var cipherScratch, plainScratch []byte
+	for i := 0; i < 6; i++ {
+		msg := []byte(fmt.Sprintf("ratchet-record-%d-payload", i))
+		wire, err := wCip.sealRecord(nil, msg, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// 确认线上前 4 字节不等于明文长度头 [flags, padLen, lenHi, lenLo]
+		if wire[2] == 0 && wire[3] == byte(len(msg)) {
+			t.Fatal("record header length was not masked")
+		}
+		got, err := rCip.readRecord(bytes.NewReader(wire), &cipherScratch, &plainScratch)
+		if err != nil {
+			t.Fatalf("readRecord across ratchet failed at i=%d: %v", i, err)
+		}
+		if !bytes.Equal(got, msg) {
+			t.Fatalf("decrypted mismatch at i=%d: got %q want %q", i, got, msg)
+		}
+	}
+	if wCip.epoch != 1 || rCip.epoch != 1 {
+		t.Fatalf("expected both ciphers to advance to epoch 1, got write=%d read=%d", wCip.epoch, rCip.epoch)
+	}
+}
+
+func TestMultiplexedStripesFastOpenFlowControlAndUDP(t *testing.T) {
+	// 1. 启动本地 TCP Echo 上游
+	tcpEcho, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpEcho.Close()
+	go func() {
+		for {
+			c, err := tcpEcho.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	// 2. 启动本地 UDP Echo 上游（支持大包）
+	udpEcho, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpEcho.Close()
+	go func() {
+		buf := make([]byte, 65535)
+		for {
+			n, addr, err := udpEcho.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			_, _ = udpEcho.WriteToUDP(buf[:n], addr)
+		}
+	}()
+
+	// 3. 启动 TXWarp Server
+	privB64, pubB64, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok := randToken(t)
+	var upBytes, downBytes, activeConns atomic.Int64
+	wsrv, err := NewServer(ServerConfig{
+		PrivateKey:    privB64,
+		Tokens:        []string{tok},
+		Dialer:        localTestDialer{},
+		ActiveCounter: &activeConns,
+		Uploaded:      &upBytes,
+		Downloaded:    &downBytes,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(raw net.Conn) {
+				pc := newTestPeekConn(raw)
+				if !wsrv.TryHandleConn(ctx, pc) {
+					_ = raw.Close()
+				}
+			}(c)
+		}
+	}()
+
+	srvPort := ln.Addr().(*net.TCPAddr).Port
+	cli, err := NewClient(ClientConfig{
+		ServerIP:       "127.0.0.1",
+		Port:           srvPort,
+		Token:          tok,
+		PublicKey:      pubB64,
+		Stripes:        4,
+		ConnectTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	// 4. Probe 独立测速
+	pctx, pcancel := context.WithTimeout(ctx, 5*time.Second)
+	defer pcancel()
+	if rtt, err := cli.Probe(pctx); err != nil || rtt <= 0 {
+		t.Fatalf("Probe failed: rtt=%v err=%v", rtt, err)
+	}
+
+	// 5. 单流 6 MiB 吞吐测试（超过 4 MiB 初始流控窗口，验证 frameWindow 自动回补）
+	bigPayload := make([]byte, 6<<20)
+	_, _ = rand.Read(bigPayload)
+	stBig, err := cli.OpenStream(pctx, tcpEcho.Addr().String(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeErrCh := make(chan error, 1)
+	go func() {
+		_, werr := stBig.Write(bigPayload)
+		_ = stBig.CloseWrite()
+		writeErrCh <- werr
+	}()
+	gotBig, err := io.ReadAll(stBig)
+	_ = stBig.Close()
+	if err != nil || !bytes.Equal(gotBig, bigPayload) {
+		t.Fatalf("6 MiB flow-controlled stream mismatch: got=%d err=%v", len(gotBig), err)
+	}
+	if werr := <-writeErrCh; werr != nil {
+		t.Fatalf("6 MiB write failed: %v", werr)
+	}
+
+	// 6. 12 路并发流（混合标准 OpenStream 与 0-RTT OpenStreamFast），验证多条带自动扩容并发分流
+	const workers = 12
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+	chunk := make([]byte, 256<<10)
+	_, _ = rand.Read(chunk)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			waitAck := idx%2 == 0
+			st, oerr := cli.OpenStream(pctx, tcpEcho.Addr().String(), waitAck)
+			if oerr != nil {
+				errCh <- oerr
+				return
+			}
+			defer st.Close()
+			go func() {
+				_, _ = st.Write(chunk)
+				_ = st.CloseWrite()
+			}()
+			back, rerr := io.ReadAll(st)
+			if rerr != nil || !bytes.Equal(back, chunk) {
+				errCh <- fmt.Errorf("worker %d mismatch len=%d err=%v", idx, len(back), rerr)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		t.Fatal(e)
+	}
+	if cli.DialCount() < 2 {
+		t.Fatalf("expected multi-stripe auto-scaling to dial >=2 carriers under concurrent load, got %d", cli.DialCount())
+	}
+
+	// 7. 原生 UDP 数据报通道（包含 16 KiB 大包原子收发）
+	udpTarget := net.JoinHostPort("127.0.0.1", strconv.Itoa(udpEcho.LocalAddr().(*net.UDPAddr).Port))
+	us, err := cli.OpenUDP(pctx, udpTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer us.Close()
+	for _, sz := range []int{53, 1400, 16384} {
+		pkt := make([]byte, sz)
+		_, _ = rand.Read(pkt)
+		if err := us.Send(pkt); err != nil {
+			t.Fatalf("UDP Send(%d) failed: %v", sz, err)
+		}
+		echoed, err := us.Receive(pctx)
+		if err != nil || !bytes.Equal(echoed, pkt) {
+			t.Fatalf("UDP Receive(%d) mismatch: got=%d err=%v", sz, len(echoed), err)
+		}
+	}
+
+	// 8. 网络切换 ResetCarriers 后无缝重连恢复
+	cli.ResetCarriers()
+	stAfter, err := cli.OpenStream(pctx, tcpEcho.Addr().String(), false)
+	if err != nil {
+		t.Fatalf("OpenStream after ResetCarriers failed: %v", err)
+	}
+	_, _ = stAfter.Write([]byte("recovered"))
+	_ = stAfter.CloseWrite()
+	recBack, err := io.ReadAll(stAfter)
+	_ = stAfter.Close()
+	if err != nil || string(recBack) != "recovered" {
+		t.Fatalf("echo after ResetCarriers failed: %q %v", recBack, err)
+	}
+
+	if upBytes.Load() == 0 || downBytes.Load() == 0 {
+		t.Fatalf("traffic counters not recorded: up=%d down=%d", upBytes.Load(), downBytes.Load())
+	}
+}

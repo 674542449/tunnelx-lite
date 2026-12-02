@@ -70,8 +70,8 @@ func (u *UI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/probe":
 		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 		defer cancel()
-		if u.Mux.IsPulse() {
-			_, e = u.Mux.ProbePulse(ctx)
+		if u.Mux.IsWarp() {
+			_, e = u.Mux.ProbeWarp(ctx)
 		} else {
 			var res *http.Response
 			res, e = u.Mux.PublicGET(ctx)

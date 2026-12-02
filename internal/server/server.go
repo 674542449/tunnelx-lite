@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"github.com/674542449/tunnelx-lite/internal/config"
+	"github.com/674542449/tunnelx-lite/internal/vless"
+	"github.com/674542449/tunnelx-lite/internal/warp"
 	"github.com/674542449/tunnelx-lite/internal/wire"
 	"golang.org/x/net/http2"
 	"io"
@@ -120,13 +122,26 @@ func (s *Server) Serve(ctx context.Context) error {
 	if e != nil {
 		return e
 	}
-	if s.realityConfigured() {
-		vlessSrv, verr := s.NewVLESSServer()
-		if verr != nil {
-			ln.Close()
-			return verr
+	if s.realityConfigured() || s.warpConfigured() {
+		var vlessSrv *vless.Server
+		if s.realityConfigured() {
+			var verr error
+			vlessSrv, verr = s.NewVLESSServer()
+			if verr != nil {
+				ln.Close()
+				return verr
+			}
+			vlessSrv.StartDetect()
 		}
-		vlessSrv.StartDetect()
+		var warpSrv *warp.Server
+		if s.warpConfigured() {
+			var werr error
+			warpSrv, werr = s.NewWarpServer()
+			if werr != nil {
+				ln.Close()
+				return werr
+			}
+		}
 		txLn := newChanListener(ln.Addr())
 		peekSem := make(chan struct{}, 512)
 		go func() { errs <- s.HTTP.ServeTLS(txLn, "", "") }()
@@ -154,16 +169,48 @@ func (s *Server) Serve(ctx context.Context) error {
 					continue
 				}
 				go func(raw net.Conn) {
-					defer func() { <-peekSem }()
-					sni, pc, perr := peekClientHelloSNI(raw, 5*time.Second)
-					if perr != nil {
+					releasePeek := sync.OnceFunc(func() { <-peekSem })
+					defer releasePeek()
+
+					pc := &peekConn{Conn: raw}
+					_ = pc.SetReadDeadline(time.Now().Add(5 * time.Second))
+					hdr, perr := pc.Peek(5)
+					_ = pc.SetReadDeadline(time.Time{})
+					if perr != nil && len(hdr) == 0 {
 						_ = raw.Close()
 						return
 					}
-					if vlessSrv.MatchSNI(sni) {
-						vlessSrv.HandleConn(serveCtx, pc)
+
+					// 分支 1：TLS 握手包（0x16 0x03 0x00..0x04） -> 按 SNI 分流至 VLESS+REALITY 或主站 txlite HTTPS
+					if len(hdr) == 5 && hdr[0] == 0x16 && hdr[1] == 0x03 && hdr[2] <= 0x04 {
+						if vlessSrv != nil {
+							sni, serr := peekClientHelloSNIFromConn(pc, 5*time.Second)
+							if serr != nil {
+								_ = raw.Close()
+								return
+							}
+							if vlessSrv.MatchSNI(sni) {
+								releasePeek()
+								vlessSrv.HandleConn(serveCtx, pc)
+								return
+							}
+						}
+						releasePeek()
+						txLn.Push(wire.NewExactRecordConn(pc))
 						return
 					}
+
+					// 分支 2：非 TLS 且非明文 HTTP 探针 -> 零破坏尝试认证 TXWarp（失败则已读字节原封不动转交主站 HTTPS）
+					if warpSrv != nil && !isCleartextHTTPPrefix(hdr) {
+						releasePeek()
+						if warpSrv.TryHandleConn(serveCtx, pc) {
+							return
+						}
+						txLn.Push(wire.NewExactRecordConn(pc))
+						return
+					}
+
+					releasePeek()
 					txLn.Push(wire.NewExactRecordConn(pc))
 				}(c)
 			}

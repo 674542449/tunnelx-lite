@@ -16,8 +16,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/674542449/tunnelx-lite/internal/pulse"
 	"github.com/674542449/tunnelx-lite/internal/vless"
+	"github.com/674542449/tunnelx-lite/internal/warp"
 	"rsc.io/qr"
 )
 
@@ -241,8 +241,6 @@ type settings struct {
 	Name           string   `json:"name"`
 	Hosts          []string `json:"hosts"`
 	Port           int      `json:"port"`
-	PulsePort      int      `json:"pulse_port,omitempty"`
-	PulseHop       string   `json:"pulse_hop,omitempty"`
 	RealityEnabled *bool    `json:"reality_enabled,omitempty"`
 	RealitySNI     string   `json:"reality_sni,omitempty"`
 	Inbound        string   `json:"inbound"`
@@ -258,7 +256,7 @@ func (r *Runtime) api(w http.ResponseWriter, req *http.Request, api, session, pr
 		ctx, cancel := context.WithTimeout(req.Context(), 10*time.Second)
 		v4, v6 := detectIPs(ctx)
 		cancel()
-		reply(w, 200, map[string]any{"version": Version, "name": c.Name, "uptime": int64(time.Since(r.started).Seconds()), "active": r.srv.Active.Load(), "uploaded": t.Uploaded, "downloaded": t.Downloaded, "port": c.Port, "pulse_port": c.PulsePort, "pulse_hop": c.HopRangeString(), "reality_enabled": c.IsRealityEnabled(), "reality_sni": c.RealitySNI, "panel_port": c.PanelPort, "inbound": c.Inbound, "outbound_ip": c.OutboundIP, "bandwidth_limit": c.BandwidthLimit, "ipv4": v4, "ipv6": v6, "system": systemInfo(), "proxy_error": r.ProxyError()})
+		reply(w, 200, map[string]any{"version": Version, "name": c.Name, "uptime": int64(time.Since(r.started).Seconds()), "active": r.srv.Active.Load(), "uploaded": t.Uploaded, "downloaded": t.Downloaded, "port": c.Port, "warp_enabled": c.WarpPrivateKey != "", "reality_enabled": c.IsRealityEnabled(), "reality_sni": c.RealitySNI, "panel_port": c.PanelPort, "inbound": c.Inbound, "outbound_ip": c.OutboundIP, "bandwidth_limit": c.BandwidthLimit, "ipv4": v4, "ipv6": v6, "system": systemInfo(), "proxy_error": r.ProxyError()})
 	case api == "links" && req.Method == "GET":
 		reply(w, 200, r.links(req.Context()))
 	case api == "qr" && req.Method == "GET":
@@ -278,20 +276,22 @@ func (r *Runtime) api(w http.ResponseWriter, req *http.Request, api, session, pr
 		w.Write(code.PNG())
 	case api == "settings" && req.Method == "GET":
 		c := r.config()
-		reply(w, 200, settings{Name: c.Name, Hosts: append([]string{}, c.Hosts...), Port: c.Port, PulsePort: c.PulsePort, PulseHop: c.HopRangeString(), RealityEnabled: boolPtr(c.IsRealityEnabled()), RealitySNI: c.RealitySNI, Inbound: c.Inbound, OutboundIP: c.OutboundIP, BandwidthMbps: float64(c.BandwidthLimit) / 125000})
+		reply(w, 200, settings{Name: c.Name, Hosts: append([]string{}, c.Hosts...), Port: c.Port, RealityEnabled: boolPtr(c.IsRealityEnabled()), RealitySNI: c.RealitySNI, Inbound: c.Inbound, OutboundIP: c.OutboundIP, BandwidthMbps: float64(c.BandwidthLimit) / 125000})
 	case api == "settings" && req.Method == "POST":
 		r.saveSettings(w, req)
 	case api == "token/reset" && req.Method == "POST":
 		r.update(w, func(c *Config) bool {
 			c.Token = NewToken()
-			c.PulseObfs = pulse.GenerateObfsKey()
+			if wpriv, _, err := warp.GenerateKeyPair(); err == nil {
+				c.WarpPrivateKey = wpriv
+			}
 			c.RealityUUID = vless.GenerateUUID()
 			if priv, _, err := vless.GenerateRealityKeyPair(); err == nil {
 				c.RealityPrivateKey = priv
 			}
 			c.RealityShortID = vless.GenerateShortID()
 			return true
-		}, "全部协议密钥（Vision / TXPulse / iOS REALITY）已重置，旧分享链接已失效")
+		}, "全部协议密钥（TXWarp / Vision / iOS REALITY）已重置，旧分享链接已失效")
 	case api == "password" && req.Method == "POST":
 		var b struct {
 			Current string `json:"current"`
@@ -352,15 +352,6 @@ func (r *Runtime) saveSettings(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	old := r.config()
-	pulsePort := b.PulsePort
-	if pulsePort == 0 {
-		pulsePort = old.PulsePort
-	}
-	hopStart, hopEnd, hopErr := ParseHopRange(b.PulseHop)
-	if hopErr != nil {
-		fail(w, 400, hopErr.Error())
-		return
-	}
 	// A listener the kernel refuses would leave the proxy down after the
 	// restart, so try the new port and address family first.
 	network := map[string]string{"ipv4": "tcp4", "ipv6": "tcp6"}[b.Inbound]
@@ -382,22 +373,6 @@ func (r *Runtime) saveSettings(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 		l.Close()
-	}
-	if pulsePort != old.PulsePort || b.Inbound != old.Inbound {
-		udpNet := map[string]string{"ipv4": "udp4", "ipv6": "udp6"}[b.Inbound]
-		if udpNet == "" {
-			udpNet = "udp"
-		}
-		addr := ":0"
-		if pulsePort != old.PulsePort && pulsePort > 0 {
-			addr = ":" + strconv.Itoa(pulsePort)
-		}
-		pc, e := net.ListenPacket(udpNet, addr)
-		if e != nil {
-			fail(w, 400, "TXPulse UDP 端口 "+strconv.Itoa(pulsePort)+" 已被占用或无权使用")
-			return
-		}
-		pc.Close()
 	}
 	hosts := []string{}
 	for _, h := range b.Hosts {
@@ -438,15 +413,15 @@ func (r *Runtime) saveSettings(w http.ResponseWriter, req *http.Request) {
 		realitySNI = vless.DefaultRealitySNI
 	}
 	limit := int64(math.Round(b.BandwidthMbps * 125000))
-	portsChanged := old.Port != b.Port || old.PulsePort != pulsePort || old.PulseHopStart != hopStart || old.PulseHopEnd != hopEnd
+	portsChanged := old.Port != b.Port
 	msg := "设置已保存"
 	if portsChanged {
 		msg = "设置已保存（本机防火墙将在重启时自动放行新端口；若使用云服务器安全组，请同步放行）"
 	}
 	r.update(w, func(c *Config) bool {
 		wasReality := c.IsRealityEnabled()
-		restart := c.Port != b.Port || c.PulsePort != pulsePort || c.PulseHopStart != hopStart || c.PulseHopEnd != hopEnd || c.Inbound != b.Inbound || c.OutboundIP != b.OutboundIP || c.BandwidthLimit != limit || wasReality != realityOn || c.RealitySNI != realitySNI
-		c.Name, c.Hosts, c.Port, c.PulsePort, c.PulseHopStart, c.PulseHopEnd, c.Inbound, c.OutboundIP, c.BandwidthLimit = b.Name, hosts, b.Port, pulsePort, hopStart, hopEnd, b.Inbound, "ipv4", limit
+		restart := c.Port != b.Port || c.Inbound != b.Inbound || c.OutboundIP != b.OutboundIP || c.BandwidthLimit != limit || wasReality != realityOn || c.RealitySNI != realitySNI
+		c.Name, c.Hosts, c.Port, c.Inbound, c.OutboundIP, c.BandwidthLimit = b.Name, hosts, b.Port, b.Inbound, "ipv4", limit
 		c.RealityEnabled = boolPtr(realityOn)
 		c.RealitySNI = realitySNI
 		return restart

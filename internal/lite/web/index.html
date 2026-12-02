@@ -36,7 +36,7 @@
   </section>
 
   <section class="card">
-    <div class="card-head"><h2>分享链接</h2><span class="muted">支持 TCP Vision（txlite://）、TXPulse UDP（txpulse://）与 iOS 小火箭 VLESS + REALITY（vless://）</span></div>
+    <div class="card-head"><h2>分享链接</h2><span class="muted">单端口同时支持自研 TXWarp（txwarp://）、TCP Vision（txlite://）与 iOS 小火箭（vless://）</span></div>
     <div id="links"><p class="muted">正在探测服务器公网地址…</p></div>
   </section>
 
@@ -49,13 +49,11 @@
       <div class="card-head"><h2>设置</h2></div>
       <form id="settings" class="form">
         <label>名称<input name="name" maxlength="48" required></label>
-        <label>TCP 代理端口（Vision / iOS REALITY 共用）<input name="port" type="number" min="1" max="65535" required></label>
-        <label>TXPulse UDP 端口（自研类 Hy2）<input name="pulse_port" type="number" min="1" max="65535" required></label>
-        <label>TXPulse 端口跳跃（可选，如 20000-20031，留空为单端口）<input name="pulse_hop" type="text" placeholder="留空表示单 UDP 端口"></label>
+        <label>TCP 代理端口（TXWarp / Vision / iOS REALITY 单端口复用）<input name="port" type="number" min="1" max="65535" required></label>
         <label>iOS 小火箭（VLESS + REALITY + Vision）
           <select name="reality_enabled">
             <option value="true">启用（复用 TCP 端口，免开新端口）</option>
-            <option value="false">关闭（仅运行自研 txlite / TXPulse）</option>
+            <option value="false">关闭（仅运行自研 TXWarp / Vision）</option>
           </select>
         </label>
         <label>REALITY 伪装域名（SNI，建议选同区域冷门 TLS 1.3 站）<input name="reality_sni" type="text" placeholder="默认 itunes.apple.com"></label>

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"net/netip"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -30,8 +29,7 @@ type ServerView struct {
 	Host     string `json:"host"`
 	Port     int    `json:"port"`
 	Family   string `json:"family"`
-	Protocol string `json:"protocol"` // "txlite" 或 "txpulse"
-	Hop      string `json:"hop,omitempty"`
+	Protocol string `json:"protocol"` // "txlite" 或 "txwarp"
 }
 
 const serversFile = "servers.dpapi"
@@ -48,7 +46,20 @@ func (e *Engine) loadServers() error {
 	if err != nil {
 		return err
 	}
-	return json.Unmarshal(plain, &e.servers)
+	var loaded []Server
+	if err := json.Unmarshal(plain, &loaded); err != nil {
+		return err
+	}
+	// 自动过滤已下线的旧版 txpulse 节点记录，避免升级后列表残留失效节点
+	kept := loaded[:0]
+	for _, s := range loaded {
+		if strings.EqualFold(s.Link.Protocol, "txpulse") {
+			continue
+		}
+		kept = append(kept, s)
+	}
+	e.servers = kept
+	return nil
 }
 
 func (e *Engine) saveServersLocked(list []Server) error {
@@ -83,14 +94,10 @@ func view(s Server) ServerView {
 		}
 	}
 	proto := share.Scheme
-	hop := ""
-	if s.Link.IsPulse() {
-		proto = share.PulseScheme
-		if s.Link.HopStart > 0 && s.Link.HopEnd > s.Link.HopStart {
-			hop = strconv.Itoa(s.Link.HopStart) + "-" + strconv.Itoa(s.Link.HopEnd)
-		}
+	if s.Link.IsWarp() {
+		proto = share.WarpScheme
 	}
-	return ServerView{ID: s.ID, Name: s.Link.Name, Host: s.Link.Host, Port: s.Link.Port, Family: family, Protocol: proto, Hop: hop}
+	return ServerView{ID: s.ID, Name: s.Link.Name, Host: s.Link.Host, Port: s.Link.Port, Family: family, Protocol: proto}
 }
 
 func (e *Engine) Servers() []ServerView {
@@ -103,7 +110,7 @@ func (e *Engine) Servers() []ServerView {
 	return out
 }
 
-// Import accepts one or more links separated by whitespace (txlite:// or txpulse://).
+// Import accepts one or more links separated by whitespace (txlite:// or txwarp://).
 // A link for a server already in the list (same protocol, host, port and key) updates its name.
 func (e *Engine) Import(text string) (added int, updated int, err error) {
 	var links []share.Link
@@ -118,7 +125,7 @@ func (e *Engine) Import(text string) (added int, updated int, err error) {
 		links = append(links, l)
 	}
 	if len(links) == 0 {
-		return 0, 0, errors.New("没有找到 txlite:// 或 txpulse:// 分享链接，请从服务器面板复制完整链接后再粘贴")
+		return 0, 0, errors.New("没有找到 txlite:// 或 txwarp:// 分享链接，请从服务器面板复制完整链接后再粘贴")
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -126,7 +133,7 @@ func (e *Engine) Import(text string) (added int, updated int, err error) {
 	for _, l := range links {
 		found := false
 		for i := range list {
-			if list[i].Link.IsPulse() == l.IsPulse() && list[i].Link.Host == l.Host && list[i].Link.Port == l.Port && list[i].Link.Token == l.Token {
+			if list[i].Link.IsWarp() == l.IsWarp() && list[i].Link.Host == l.Host && list[i].Link.Port == l.Port && list[i].Link.Token == l.Token {
 				list[i].Link = l
 				found = true
 				updated++

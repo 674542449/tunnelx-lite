@@ -22,7 +22,7 @@ import (
 const Version = "1"
 
 type Client struct {
-	Protocol       string `json:"protocol,omitempty"` // "" / "txlite" 或 "txpulse"
+	Protocol       string `json:"protocol,omitempty"` // "" / "txlite" 或 "txwarp"
 	ServerName     string `json:"server_name"`
 	ServerIP       string `json:"server_ip"`
 	Port           int    `json:"port"`
@@ -32,11 +32,7 @@ type Client struct {
 	ECHConfig      string `json:"ech_config,omitempty"`
 	CAFile         string `json:"ca_file,omitempty"`
 	CertPin        string `json:"cert_pin,omitempty"`
-	ObfsKey        string `json:"obfs_key,omitempty"`
-	HopStart       int    `json:"hop_start,omitempty"`
-	HopEnd         int    `json:"hop_end,omitempty"`
-	PulseDownBPS   uint64 `json:"pulse_down_bps,omitempty"`
-	PulseUpBPS     uint64 `json:"pulse_up_bps,omitempty"`
+	WarpPublicKey  string `json:"warp_public_key,omitempty"`
 	SOCKSListen    string `json:"socks_listen"`
 	HTTPListen     string `json:"http_listen"`
 	WebListen      string `json:"web_listen"`
@@ -58,12 +54,7 @@ type Server struct {
 	InnerName             string              `json:"inner_name,omitempty"`
 	InnerCertFile         string              `json:"inner_cert_file,omitempty"`
 	InnerKeyFile          string              `json:"inner_key_file,omitempty"`
-	PulseListen           string              `json:"pulse_listen,omitempty"`
-	PulseCertFile         string              `json:"pulse_cert_file,omitempty"`
-	PulseKeyFile          string              `json:"pulse_key_file,omitempty"`
-	PulseObfs             string              `json:"pulse_obfs,omitempty"`
-	PulseHopStart         int                 `json:"pulse_hop_start,omitempty"`
-	PulseHopEnd           int                 `json:"pulse_hop_end,omitempty"`
+	WarpPrivateKey        string              `json:"warp_private_key,omitempty"`
 	RealityUUID           string              `json:"reality_uuid,omitempty"`
 	RealityPrivateKey     string              `json:"reality_private_key,omitempty"`
 	RealityShortID        string              `json:"reality_short_id,omitempty"`
@@ -121,17 +112,17 @@ func (c *Client) Validate() error {
 			return errors.New("device_id must be 16-byte hex")
 		}
 	}
-	if c.Protocol == "txpulse" {
-		c.Transport = "pulse"
+	if c.Protocol == "txwarp" {
+		c.Transport = "warp"
 	}
 	if c.Transport == "" {
 		c.Transport = "h2"
 	}
-	// "pulse" uses the custom TXPulse UDP tunnel (self-signed ECDSA CertPin + X25519 + HyBBR);
+	// "warp" uses the custom TXWarp binary encrypted multi-stripe TCP protocol;
 	// "tcp" opens a dedicated TLS 1.3 TCP tunnel per flow (Vision zero-copy);
 	// "h2" multiplexes streams over pooled HTTP/2 over TCP connections.
-	if c.Transport != "tcp" && c.Transport != "h2" && c.Transport != "pulse" {
-		return errors.New("transport must be tcp, h2 or pulse")
+	if c.Transport != "tcp" && c.Transport != "h2" && c.Transport != "warp" {
+		return errors.New("transport must be tcp, h2 or warp")
 	}
 	if net.ParseIP(c.ServerIP) == nil {
 		return errors.New("server_ip must be a literal bootstrap IP; no local DNS lookup")
@@ -139,19 +130,10 @@ func (c *Client) Validate() error {
 	if c.Port < 1 || c.Port > 65535 || !TokenValid(c.Token) {
 		return errors.New("invalid server port or token")
 	}
-	if c.Transport == "pulse" {
-		ob, err := base64.RawURLEncoding.DecodeString(c.ObfsKey)
-		if err != nil || len(ob) < 16 || len(ob) > 32 {
-			return errors.New("pulse transport requires a valid obfs_key")
-		}
-		pin, err := base64.RawURLEncoding.DecodeString(c.CertPin)
-		if err != nil || len(pin) != 32 {
-			return errors.New("pulse transport requires a valid self-signed cert_pin")
-		}
-		if c.HopStart != 0 || c.HopEnd != 0 {
-			if c.HopStart < 1 || c.HopEnd > 65535 || c.HopEnd <= c.HopStart {
-				return errors.New("invalid pulse port hopping range")
-			}
+	if c.Transport == "warp" {
+		pk, err := base64.RawURLEncoding.DecodeString(c.WarpPublicKey)
+		if err != nil || len(pk) != 32 {
+			return errors.New("warp transport requires a valid 32-byte warp_public_key")
 		}
 	} else {
 		if c.ServerName == "" || strings.ContainsAny(c.ServerName, " /\\:@") {
@@ -293,7 +275,7 @@ type CertPinError struct {
 func (e *CertPinError) Error() string { return e.Msg }
 
 func (c Client) TLS() (*tls.Config, error) {
-	if c.Transport == "pulse" {
+	if c.Transport == "warp" {
 		return nil, nil
 	}
 	roots, e := x509.SystemCertPool()

@@ -11,17 +11,18 @@ import (
 
 	"github.com/674542449/tunnelx-lite/internal/share"
 	"github.com/674542449/tunnelx-lite/internal/vless"
+	"github.com/674542449/tunnelx-lite/internal/warp"
 )
 
 type ShareLink struct {
 	Label    string `json:"label"`
-	Protocol string `json:"protocol"` // "txlite"、"txpulse" 或 "vless"
+	Protocol string `json:"protocol"` // "txlite"、"txwarp" 或 "vless"
 	Host     string `json:"host"`
 	URL      string `json:"url"`
 }
 
-// Links lists TCP Vision (txlite://) and TXPulse UDP (txpulse://) share links
-// per custom host, or per detected public IPv4/IPv6.
+// Links lists TXWarp (txwarp://), TCP Vision (txlite://) and iOS REALITY (vless://)
+// share links per custom host, or per detected public IPv4/IPv6.
 func Links(c Config, id Identity, v4, v6 string) []ShareLink {
 	type entry struct{ label, host string }
 	var hosts []entry
@@ -38,7 +39,27 @@ func Links(c Config, id Identity, v4, v6 string) []ShareLink {
 		}
 	}
 	out := []ShareLink{}
-	// 1. 原有 TCP Vision / H2 链接（txlite://）
+	// 1. 全新自研二进制多路流 TCP 协议（txwarp://，首包零特征与主端口无损分流）
+	if c.WarpPrivateKey != "" {
+		if warpPub, err := warp.PublicKeyFromPrivate(c.WarpPrivateKey); err == nil && warpPub != "" {
+			for _, h := range hosts {
+				name := c.Name + " TXWarp"
+				if len(hosts) > 1 && len(c.Hosts) == 0 {
+					name = c.Name + " " + h.label + " TXWarp"
+				}
+				l := share.Link{
+					Protocol:      share.WarpScheme,
+					Name:          name,
+					Host:          h.host,
+					Port:          c.Port,
+					Token:         c.Token,
+					WarpPublicKey: warpPub,
+				}
+				out = append(out, ShareLink{Label: h.label + " · TXWarp 自研 TCP", Protocol: share.WarpScheme, Host: h.host, URL: l.String()})
+			}
+		}
+	}
+	// 2. TCP Vision / ECH 链接（txlite://）
 	for _, h := range hosts {
 		name := c.Name
 		if len(hosts) > 1 && len(c.Hosts) == 0 {
@@ -55,27 +76,6 @@ func Links(c Config, id Identity, v4, v6 string) []ShareLink {
 			CertPin:    id.CertPin,
 		}
 		out = append(out, ShareLink{Label: h.label + " · TCP Vision", Protocol: share.Scheme, Host: h.host, URL: l.String()})
-	}
-	// 2. 自研类 Hy2 UDP 协议链接（txpulse://，独立自签证书指纹 + 混淆 + 可选端口跳跃）
-	if c.PulsePort > 0 && c.PulseObfs != "" && id.PulseCertPin != "" {
-		for _, h := range hosts {
-			name := c.Name + " TXPulse"
-			if len(hosts) > 1 && len(c.Hosts) == 0 {
-				name = c.Name + " " + h.label + " TXPulse"
-			}
-			l := share.Link{
-				Protocol: share.PulseScheme,
-				Name:     name,
-				Host:     h.host,
-				Port:     c.PulsePort,
-				Token:    c.Token,
-				CertPin:  id.PulseCertPin,
-				ObfsKey:  c.PulseObfs,
-				HopStart: c.PulseHopStart,
-				HopEnd:   c.PulseHopEnd,
-			}
-			out = append(out, ShareLink{Label: h.label + " · TXPulse UDP", Protocol: share.PulseScheme, Host: h.host, URL: l.String()})
-		}
 	}
 	// 3. iOS 小火箭兼容链接（vless:// 标准 VLESS + REALITY + xtls-rprx-vision，复用 TCP 端口）
 	if c.IsRealityEnabled() {

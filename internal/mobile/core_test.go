@@ -18,9 +18,9 @@ import (
 
 	"github.com/674542449/tunnelx-lite/internal/config"
 	"github.com/674542449/tunnelx-lite/internal/pki"
-	"github.com/674542449/tunnelx-lite/internal/pulse"
 	"github.com/674542449/tunnelx-lite/internal/server"
 	"github.com/674542449/tunnelx-lite/internal/share"
+	"github.com/674542449/tunnelx-lite/internal/warp"
 )
 
 func makeTestLink(t *testing.T, name string) string {
@@ -126,29 +126,24 @@ func TestMobileCoreRPCFlow(t *testing.T) {
 		t.Fatal("empty share link")
 	}
 
-	// Import TXPulse link alongside existing server (same host/port allowed with distinct protocol).
-	certPEM, _, err := pki.SelfSigned([]string{"pulse-mobile.local"}, 1)
+	// Import TXWarp link alongside existing server (same host/port allowed with distinct protocol).
+	_, warpPub, err := warp.GenerateKeyPair()
 	if err != nil {
 		t.Fatal(err)
 	}
-	blk, _ := pem.Decode(certPEM)
-	pCert, _ := x509.ParseCertificate(blk.Bytes)
 	tok := make([]byte, 32)
 	_, _ = rand.Read(tok)
-	pLink := share.Link{
-		Protocol: share.PulseScheme,
-		Name:     "🚀 新加坡 TXPulse",
-		Host:     "203.0.113.10",
-		Port:     28443,
-		Token:    base64.RawURLEncoding.EncodeToString(tok),
-		CertPin:  config.CertPin(pCert),
-		ObfsKey:  pulse.GenerateObfsKey(),
-		HopStart: 29000,
-		HopEnd:   29031,
+	wLink := share.Link{
+		Protocol:      share.WarpScheme,
+		Name:          "🚀 新加坡 TXWarp",
+		Host:          "203.0.113.10",
+		Port:          443,
+		Token:         base64.RawURLEncoding.EncodeToString(tok),
+		WarpPublicKey: warpPub,
 	}
-	impP := mustCall(t, &svc, "import", map[string]string{"text": pLink.String()})
-	if int(impP["added"].(float64)) != 1 {
-		t.Fatalf("expected txpulse added=1, got %v", impP)
+	impW := mustCall(t, &svc, "import", map[string]string{"text": wLink.String()})
+	if int(impW["added"].(float64)) != 1 {
+		t.Fatalf("expected txwarp added=1, got %v", impW)
 	}
 	rawServers2 := svc.Call("servers", nil)
 	var srvResp2 struct {
@@ -157,27 +152,26 @@ func TestMobileCoreRPCFlow(t *testing.T) {
 			ID       string `json:"id"`
 			Name     string `json:"name"`
 			Protocol string `json:"protocol"`
-			Hop      string `json:"hop"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(rawServers2, &srvResp2); err != nil || !srvResp2.OK || len(srvResp2.Data) != 2 {
-		t.Fatalf("servers after txpulse import failed: %s", string(rawServers2))
+		t.Fatalf("servers after txwarp import failed: %s", string(rawServers2))
 	}
-	if srvResp2.Data[1].Protocol != "txpulse" || srvResp2.Data[1].Hop != "29000-29031" {
-		t.Fatalf("unexpected txpulse server view: %+v", srvResp2.Data[1])
+	if srvResp2.Data[1].Protocol != "txwarp" {
+		t.Fatalf("unexpected txwarp server view: %+v", srvResp2.Data[1])
 	}
 
 	mustCall(t, &svc, "remove", map[string]string{"id": id})
 }
 
-func TestMobileCoreTXPulseConnectAndDiagnosticsNoCrash(t *testing.T) {
+func TestMobileCoreTXWarpConnectAndDiagnosticsNoCrash(t *testing.T) {
 	dir := t.TempDir()
-	certPEM, keyPEM, err := pki.SelfSigned([]string{"pulse-mobile-e2e.local"}, 10)
+	certPEM, keyPEM, err := pki.SelfSigned([]string{"warp-mobile-e2e.local"}, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
-	certFile := filepath.Join(dir, "pulse-cert.pem")
-	keyFile := filepath.Join(dir, "pulse-key.pem")
+	certFile := filepath.Join(dir, "warp-cert.pem")
+	keyFile := filepath.Join(dir, "warp-key.pem")
 	if err := os.WriteFile(certFile, certPEM, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -185,52 +179,52 @@ func TestMobileCoreTXPulseConnectAndDiagnosticsNoCrash(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	uc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	probeLn, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	udpPort := uc.LocalAddr().(*net.UDPAddr).Port
-	_ = uc.Close()
+	tcpPort := probeLn.Addr().(*net.TCPAddr).Port
+	_ = probeLn.Close()
 
 	tokRaw := make([]byte, 32)
 	_, _ = rand.Read(tokRaw)
 	tok := base64.RawURLEncoding.EncodeToString(tokRaw)
-	obfs := pulse.GenerateObfsKey()
-
-	srv, err := server.New(config.Server{
-		Listen:        "127.0.0.1:0",
-		CertFile:      certFile,
-		KeyFile:       keyFile,
-		PulseListen:   net.JoinHostPort("127.0.0.1", strconv.Itoa(udpPort)),
-		PulseCertFile: certFile,
-		PulseKeyFile:  keyFile,
-		PulseObfs:     obfs,
-		Tokens:        []string{tok},
-		Network:       "tcp4",
-		OutboundIP:    "ipv4",
-	})
+	warpPriv, warpPub, err := warp.GenerateKeyPair()
 	if err != nil {
 		t.Fatal(err)
 	}
-	ps, err := srv.NewPulseServer()
+
+	listenAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(tcpPort))
+	srv, err := server.New(config.Server{
+		Listen:         listenAddr,
+		CertFile:       certFile,
+		KeyFile:        keyFile,
+		WarpPrivateKey: warpPriv,
+		Tokens:         []string{tok},
+		Network:        "tcp4",
+		OutboundIP:     "ipv4",
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	go ps.Serve(ctx)
-	time.Sleep(50 * time.Millisecond)
+	go func() { _ = srv.Serve(ctx) }()
+	for i := 0; i < 50; i++ {
+		if c, e := net.DialTimeout("tcp4", listenAddr, 50*time.Millisecond); e == nil {
+			_ = c.Close()
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 
-	blk, _ := pem.Decode(certPEM)
-	pCert, _ := x509.ParseCertificate(blk.Bytes)
-	pLink := share.Link{
-		Protocol: share.PulseScheme,
-		Name:     "Android TXPulse 测试",
-		Host:     "127.0.0.1",
-		Port:     udpPort,
-		Token:    tok,
-		CertPin:  config.CertPin(pCert),
-		ObfsKey:  obfs,
+	wLink := share.Link{
+		Protocol:      share.WarpScheme,
+		Name:          "Android TXWarp 测试",
+		Host:          "127.0.0.1",
+		Port:          tcpPort,
+		Token:         tok,
+		WarpPublicKey: warpPub,
 	}
 
 	// Find two free loopback TCP ports for SOCKS5 and HTTP listeners.
@@ -253,7 +247,7 @@ func TestMobileCoreTXPulseConnectAndDiagnosticsNoCrash(t *testing.T) {
 	}
 	defer svc.Close()
 
-	mustCall(t, &svc, "import", map[string]string{"text": pLink.String()})
+	mustCall(t, &svc, "import", map[string]string{"text": wLink.String()})
 	rawServers := svc.Call("servers", nil)
 	var srvResp struct {
 		OK   bool `json:"ok"`
@@ -275,7 +269,7 @@ func TestMobileCoreTXPulseConnectAndDiagnosticsNoCrash(t *testing.T) {
 	time.Sleep(350 * time.Millisecond)
 
 	st := mustCall(t, &svc, "status", nil)
-	if st["connected"] != true || st["transport"] != "txpulse" {
+	if st["connected"] != true || st["transport"] != "txwarp" {
 		t.Fatalf("unexpected connected status: %+v", st)
 	}
 	mustCall(t, &svc, "migrate_network", nil)

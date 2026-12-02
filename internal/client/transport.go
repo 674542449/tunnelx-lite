@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"github.com/674542449/tunnelx-lite/internal/config"
 	"github.com/674542449/tunnelx-lite/internal/diagnostics"
-	"github.com/674542449/tunnelx-lite/internal/pulse"
+	"github.com/674542449/tunnelx-lite/internal/warp"
 	"github.com/674542449/tunnelx-lite/internal/wire"
 	"golang.org/x/net/http2"
 	"io"
@@ -34,8 +34,8 @@ type Stats struct {
 	H2Dials       atomic.Int64
 	H2Retired     atomic.Int64
 	H2Retries     atomic.Int64
-	PulseStreams  atomic.Int64
-	PulseDials    atomic.Int64
+	WarpStreams   atomic.Int64
+	WarpDials     atomic.Int64
 }
 type Mux struct {
 	Config            config.Client
@@ -44,8 +44,8 @@ type Mux struct {
 	h2Mu              sync.Mutex
 	h2Pool            []*h2Carrier
 	h2Cursor          uint64
-	pulseMu           sync.Mutex
-	pulse             *pulse.Client
+	warpMu            sync.Mutex
+	warp              *warp.Client
 	closed            bool
 	Stats             Stats
 	LastECH           atomic.Bool
@@ -70,8 +70,9 @@ func (m *Mux) SetUplinkInterface(ifV4, ifV6 uint32) {
 	m.uplinkIfV4, m.uplinkIfV6 = ifV4, ifV6
 }
 
-// ResetCarriers 在物理网络切换（如 Wi-Fi <-> 5G）后立即清空空闲直连池并将现有 HTTP/2 承载连接标记为排空。
+// ResetCarriers 在物理网络切换（如 Wi-Fi <-> 5G）后立即清空空闲直连池并将现有承载连接标记为排空。
 func (m *Mux) ResetCarriers() {
+	m.resetWarpCarriers()
 	m.closeDirectPool()
 	m.h2Mu.Lock()
 	for _, entry := range m.h2Pool {
@@ -107,8 +108,8 @@ func (m *Mux) authority() string {
 	return net.JoinHostPort(m.Config.ServerName, strconv.Itoa(m.Config.Port))
 }
 func (m *Mux) Mode() string {
-	if m.IsPulse() {
-		return "txpulse"
+	if m.IsWarp() {
+		return "txwarp"
 	}
 	if m.Config.Transport == "tcp" {
 		return "tcp"
@@ -496,8 +497,8 @@ func (m *Mux) OpenTCP(ctx context.Context, target string) (*Tunnel, error) {
 	if _, p, e := net.SplitHostPort(target); e != nil || p == "" {
 		return nil, errors.New("invalid target")
 	}
-	if m.IsPulse() {
-		t, e := m.openPulseTCP(ctx, target, true)
+	if m.IsWarp() {
+		t, e := m.openWarpTCP(ctx, target, true)
 		if e != nil {
 			fields := errorFields(e)
 			fields["stage"] = "open_tcp"
@@ -534,8 +535,8 @@ func (m *Mux) OpenTCP(ctx context.Context, target string) (*Tunnel, error) {
 	return t, e
 }
 func (m *Mux) OpenUDP(ctx context.Context, target string) (PacketTransport, error) {
-	if m.IsPulse() {
-		u, e := m.openPulseUDP(ctx, target)
+	if m.IsWarp() {
+		u, e := m.openWarpUDP(ctx, target)
 		if e != nil {
 			fields := errorFields(e)
 			fields["stage"] = "open_udp"
@@ -560,7 +561,7 @@ func (m *Mux) Close() error {
 	m.mu.Lock()
 	m.closed = true
 	m.mu.Unlock()
-	m.closePulse()
+	m.closeWarp()
 	m.closeDirectPool()
 	m.h2Mu.Lock()
 	defer m.h2Mu.Unlock()
@@ -572,8 +573,8 @@ func (m *Mux) Close() error {
 	return nil
 }
 func (m *Mux) PublicGET(ctx context.Context) (*http.Response, error) {
-	if m.IsPulse() {
-		return nil, errors.New("PublicGET is not supported on TXPulse UDP transport")
+	if m.IsWarp() {
+		return nil, errors.New("PublicGET is not supported on TXWarp binary transport")
 	}
 	// Connection checks use their own carriers. Closing or canceling a diagnostic
 	// response must not disturb long-lived application connections.

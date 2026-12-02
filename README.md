@@ -2,13 +2,14 @@
 
 一个可以单独使用的代理服务：服务器一键安装，复制分享链接，粘贴进 Windows 客户端就能用。没有账号、没有订阅后台。
 
-- **双协议同机自动部署**：
-  1. **TCP Vision（`txlite://`）**：纯 TCP（TLS 1.3 + ECH 加密 SNI），自签证书公钥指纹固定，无需域名；默认采用 **TCP 直连 + Vision 零拷贝直通**（握手随机填充消除 TLS 套 TLS 特征，内层 TLS 1.3 建连后剥离外层加密并启用 Linux `splice(2)` 零拷贝）。
-  2. **TXPulse（`txpulse://`）**：借鉴 Hysteria 2 优缺点全新纯 Go 重写的自研抗丢包 UDP 协议（零 `quic-go` 依赖）：
-     - 独立 20 年**自签 ECDSA P-256 证书 + 公钥指纹固定（`CertPin`）+ X25519 前向保密**，无需域名且彻底杜绝 `insecure=1` 中间人风险；
-     - 彻底脱离 QUIC / HTTP/3 与 `233` 特征，结构化伪装前缀 + 每包独立掩码头 + 动态长度填充 + 防重放时间窗，未授权主动探测静默丢弃（0 字节响应）；
-     - 自研自适应 **HyBBR** 拥塞控制（免填带宽区分随机丢包与真实拥塞，杜绝原版 Brutal 盲目发包导致的 Bufferbloat 与运营商封杀）；
-     - 单连接独立多流复用（按流 SACK / 快速重传 / 流控，无队头阻塞）、原生 UDP 自动分片重组、移动网络无缝连接迁移与可选原生无 iptables UDP 端口跳跃。
+- **单端口三协议无损分流部署（零额外防火墙端口）**：
+  1. **TXWarp 自研 TCP（`txwarp://`）**：全新原创设计的二进制加密多路流 TCP 协议（零模仿 TLS / HTTP / VLESS / VMess / Trojan / SS 报文格式）：
+     - **首包零固定魔数**：`ClientInit` 由 24B 随机盐、高位随机化 X25519 临时公钥、AEAD 认证头与 `64..511B` 随机填充组成，线上字节呈纯均匀分布，主动探测与明文 HTTP 请求零字节损耗回落给主站；
+     - **1-RTT 双重 X25519 前向保密双向认证**（`Static-Ephemeral` + `Ephemeral-Ephemeral` + `Token` PSK），静态公钥锁定于分享链接 `pbk` 参数，无需域名与证书且具备完整前向保密（PFS）；
+     - **动态记录长度掩码 + 密钥棘轮**：每条记录的 4 字节头经独立 `AES-256-CTR` 密钥流掩码消除长度指纹，小帧自动形态填充，每 `1 GiB` 或 `2^24` 条记录自动单向 `HKDF-SHA256` 密钥棘轮轮换；
+     - **自适应多条带多路流复用（Striped Multi-Carrier）**：多条并发加密 TCP 条带自动分摊独立逻辑流，配备 `4 MiB` 按流信用窗口、0-RTT 首包建流合并与原生无分片 UDP 数据报通道，兼顾高吞吐与零队头阻塞。
+  2. **TCP Vision（`txlite://`）**：纯 TCP（TLS 1.3 + ECH 加密 SNI），自签证书公钥指纹固定，无需域名；默认采用 **TCP 直连 + Vision 零拷贝直通**（握手随机填充消除 TLS 套 TLS 特征，内层 TLS 1.3 建连后剥离外层加密并启用 Linux `splice(2)` 零拷贝）。
+  3. **iOS 小火箭兼容（`vless://`）**：在同一 TCP 端口按 SNI 无损分流支持标准 `VLESS + REALITY + xtls-rprx-vision`，方便 iOS Shadowrocket 直接扫码使用（可在面板随时一键开关）。
 - **服务端**：Ubuntu / Debian，**入口可选双栈 / 仅 IPv4 / 仅 IPv6，出站落地固定仅 IPv4**；自带 HTTPS 管理面板和 `txlite` 命令行菜单；安装/更新时自动开启 BBR + fq 与 32 MB 网络缓冲调优。
 - **客户端**：Windows 图形界面 + Android 原生免 Root 客户端（~7 MB 精简包），支持绕过大陆、全局代理、TUN 模式、防污染 DNS 覆写与常见网站分流 IP 检查。
 
@@ -23,14 +24,14 @@ bash <(curl -fsSL https://raw.githubusercontent.com/674542449/tunnelx-lite/main/
 安装完成后会打印：
 
 - 面板地址（`https://服务器IP:面板端口/随机路径/`）和面板密码
-- IPv4 / IPv6 分享链接（同时生成 `txlite://…` TCP Vision 与 `txpulse://…` 自研类 Hy2 UDP 链接）
+- IPv4 / IPv6 分享链接（自动生成同一 TCP 端口的 `txwarp://…` 自研 TCP、`txlite://…` TCP Vision 与 `vless://…` iOS 小火箭链接）
 
-云服务器请在安全组放行代理端口的 **TCP**（Vision）、**UDP**（TXPulse，以及可选端口跳跃段）和面板端口的 **TCP**。
+云服务器只需在安全组放行**代理端口（TCP）**和**面板端口（TCP）**两个端口即可。
 
-端口默认随机。想指定端口或开启 UDP 端口跳跃：
+端口默认随机。想指定端口：
 
 ```bash
-PORT=443 PULSE_PORT=8444 PULSE_HOP=20000-20031 PANEL_PORT=8443 bash <(curl -fsSL https://raw.githubusercontent.com/674542449/tunnelx-lite/main/scripts/install.sh)
+PORT=443 PANEL_PORT=8443 bash <(curl -fsSL https://raw.githubusercontent.com/674542449/tunnelx-lite/main/scripts/install.sh)
 ```
 
 入站 / 出站的 IP 版本也可以在安装时指定（之后也能在面板「设置」里改）：
@@ -80,21 +81,20 @@ INBOUND=ipv6 OUTBOUND=ipv6 bash <(curl -fsSL https://raw.githubusercontent.com/6
 - 客户端默认以管理员权限启动，可直接开启 TUN 模式接管所有应用的 TCP / UDP，无需重新启动。
 - 不认系统代理的程序，可手动把它的代理设为 SOCKS5 `127.0.0.1:1080` 或 HTTP `127.0.0.1:8088`。
 - 右键或悬浮节点操作：测试延迟、复制分享链接、重命名、删除。
-- 设置里可以填写直连例外域名、配置防污染 DNS 覆写、更新分流规则、恢复系统代理 / TUN、导出脱敏诊断报告。侧边栏实时显示当前节点所使用的协议（`VISION` / `TXPULSE`）。
+- 设置里可以填写直连例外域名、配置防污染 DNS 覆写、更新分流规则、恢复系统代理 / TUN、导出脱敏诊断报告。侧边栏实时显示当前节点所使用的协议（`TXWARP` / `VISION`）。
 - 导入的服务器（含密钥）用 Windows DPAPI 加密保存在 `%LOCALAPPDATA%\txlite`。在程序目录新建 `portable` 文件夹即可改为便携模式。
 
 ## 分享链接格式
 
 ```
+txwarp://密钥@地址:端口?pbk=服务端X25519公钥#名称
 txlite://密钥@地址:端口?sni=内层名称&ech=ECH配置&pin=证书指纹#名称
-txpulse://密钥@地址:UDP端口?obfs=混淆种子&pin=自签证书指纹[&hop=起始-结束]#名称
 ```
 
 - `地址`：IPv4、`[IPv6]` 或域名（域名由客户端在连接时解析）
+- `pbk`：TXWarp 服务端静态 X25519 公钥，43 字符无填充 base64url 编码（`txwarp://` 使用）
 - `ech`：ECHConfigList，base64url 编码（`txlite://` 使用）
-- `obfs`：TXPulse 每节点独立混淆种子，base64url 编码（`txpulse://` 使用）
-- `hop`：可选原生 UDP 端口跳跃区间，如 `20000-20031`（`txpulse://` 使用）
-- `pin`：服务器自签证书公钥 SHA-256 指纹，base64url 编码；客户端只信任这个指纹（杜绝 `insecure=1` 中间人攻击）
+- `pin`：服务器自签证书公钥 SHA-256 指纹，base64url 编码；客户端只信任这个指纹（`txlite://` 使用，杜绝 `insecure=1` 中间人攻击）
 
 分享链接里包含密钥，等同于账号密码，请只发给信任的人。泄露后在面板「重置密钥」即可让旧链接失效。
 

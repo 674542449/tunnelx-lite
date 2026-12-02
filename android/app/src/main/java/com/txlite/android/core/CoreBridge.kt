@@ -66,7 +66,7 @@ object CoreBridge {
             }
         }
         return EngineStatus(
-            version = d.optString("version", "v0.7.1"),
+            version = d.optString("version", "v0.8.0"),
             connected = d.optBoolean("connected", false),
             connectionState = d.optString("connection_state", "disconnected"),
             connectionStage = d.optString("connection_stage", "disconnected"),
@@ -109,7 +109,6 @@ object CoreBridge {
                     port = o.optInt("port"),
                     family = o.optString("family"),
                     protocol = o.optString("protocol", "txlite"),
-                    hop = o.optString("hop", ""),
                 )
             )
         }

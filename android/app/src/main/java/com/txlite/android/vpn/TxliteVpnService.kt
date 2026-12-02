@@ -306,7 +306,7 @@ class TxliteVpnService : VpnService() {
                 if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) return
                 val handle = network.networkHandle
                 if (lastNetHandle != null && lastNetHandle != handle) {
-                    // Wi-Fi <-> 5G 切换时主动触发 TXPulse 无缝连接迁移或重置 TCP/H2 连接池
+                    // Wi-Fi <-> 5G 切换时主动重置 TXWarp / TCP / H2 承载池以走新网络重连
                     CoreBridge.migrateNetwork()
                 }
                 lastNetHandle = handle

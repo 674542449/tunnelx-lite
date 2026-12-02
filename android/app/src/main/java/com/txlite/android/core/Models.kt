@@ -7,7 +7,6 @@ data class ServerItem(
     val port: Int,
     val family: String,
     val protocol: String = "txlite",
-    val hop: String = "",
 )
 
 data class ProbeResultItem(
@@ -31,7 +30,7 @@ data class DirectPresetItem(
 )
 
 data class EngineStatus(
-    val version: String = "v0.7.1",
+    val version: String = "v0.8.0",
     val connected: Boolean = false,
     val connectionState: String = "disconnected",
     val connectionStage: String = "disconnected",
