@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/674542449/tunnelx-lite/internal/config"
@@ -366,8 +367,11 @@ func (m *Mux) openDirectTCP(ctx context.Context, target string) (*Tunnel, error)
 			extra, visionOK, rerr = readDirectResponse(entry.conn)
 		}
 		stopCancel()
+		var knownReqErr *RequestError
 		if visionOK {
 			m.visionSupported.Store(true)
+		} else if rerr == nil || (errors.As(rerr, &knownReqErr) && knownReqErr.Known) {
+			m.visionSupported.Store(false)
 		}
 		err = werr
 		if err == nil {
@@ -525,12 +529,13 @@ type directVisionFastReader struct {
 	mux      *Mux
 	timeout  time.Duration
 	fromPool bool
-	vr       *wire.VisionReader
+	vr       atomic.Pointer[wire.VisionReader]
 	ready    bool
 }
 
 func (r *directVisionFastReader) IsDirect() bool {
-	return r.vr != nil && r.vr.IsDirect()
+	vr := r.vr.Load()
+	return vr != nil && vr.IsDirect()
 }
 
 func (r *directVisionFastReader) Read(p []byte) (int, error) {
@@ -542,13 +547,14 @@ func (r *directVisionFastReader) Read(p []byte) (int, error) {
 			if errors.Is(err, errDirectUnsupported) {
 				r.mux.directUnsupported.Store(true)
 				r.mux.closeDirectPool()
-			} else if r.fromPool && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+			} else if r.fromPool {
 				r.mux.closeDirectPool()
 			}
 			_ = r.exact.Raw().Close()
 			return 0, err
 		}
 		if !visionOK {
+			r.mux.visionSupported.Store(false)
 			_ = r.exact.Raw().Close()
 			return 0, errors.New("server did not confirm Vision")
 		}
@@ -556,10 +562,10 @@ func (r *directVisionFastReader) Read(p []byte) (int, error) {
 		if len(extra) > 0 {
 			outer = io.MultiReader(bytes.NewReader(extra), r.conn)
 		}
-		r.vr = wire.NewVisionReader(outer, r.exact, r.state, true)
+		r.vr.Store(wire.NewVisionReader(outer, r.exact, r.state, true))
 		r.ready = true
 	}
-	return r.vr.Read(p)
+	return r.vr.Load().Read(p)
 }
 
 // directFastReader parses the HTTP/1.1 200 CONNECT header on the first Read,
@@ -577,17 +583,20 @@ type directFastReader struct {
 func (r *directFastReader) Read(p []byte) (int, error) {
 	if !r.ready {
 		_ = r.conn.SetReadDeadline(time.Now().Add(r.timeout))
-		extra, _, err := readDirectResponse(r.conn)
+		extra, visionOK, err := readDirectResponse(r.conn)
 		_ = r.conn.SetReadDeadline(time.Time{})
 		if err != nil {
 			if errors.Is(err, errDirectUnsupported) {
 				r.mux.directUnsupported.Store(true)
 				r.mux.closeDirectPool()
-			} else if r.fromPool && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+			} else if r.fromPool {
 				r.mux.closeDirectPool()
 			}
 			_ = r.conn.Close()
 			return 0, err
+		}
+		if visionOK {
+			r.mux.visionSupported.Store(true)
 		}
 		r.ready = true
 		r.extra = extra

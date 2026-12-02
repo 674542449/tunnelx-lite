@@ -33,6 +33,14 @@ var (
 	tlsServerHandshakeStart = []byte{0x16, 0x03, 0x03}
 	tlsApplicationDataStart = []byte{0x17, 0x03, 0x03}
 
+	// RFC 8446 §4.1.3 SHA-256("HelloRetryRequest") 固定随机值
+	vlessHRRRandom = [32]byte{
+		0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11,
+		0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+		0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e,
+		0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+	}
+
 	tls13CipherSuites = map[uint16]bool{
 		0x1301: true, // TLS_AES_128_GCM_SHA256
 		0x1302: true, // TLS_AES_256_GCM_SHA384
@@ -127,6 +135,7 @@ type VisionConn struct {
 	enableXTLS             bool
 	cipher                 uint16
 	remainingServerHello   int32
+	serverHelloBuf         []byte
 
 	// 读侧解填充状态（仅由 Read 协程访问）
 	withinPaddingBuffers bool
@@ -143,6 +152,7 @@ type VisionConn struct {
 	writeMu     sync.Mutex
 	isPadding   bool
 	writeUUID   bool
+	remAppBytes int // 正在跨 Write 传输的一条未完结内层 0x17 TLS 记录剩余字节数
 	writeDirect atomic.Bool
 
 	// 一旦任一方向切入裸 TCP 直通，关闭时直接关底层 rawConn，禁止发外层 TLS close_notify 破坏内层 TLS
@@ -431,7 +441,26 @@ func (c *VisionConn) Write(p []byte) (int, error) {
 	numFilter := c.numberOfPacketToFilter
 	c.stateMu.Unlock()
 
-	isComplete := isCompleteTLSAppData(p)
+	totalLen := len(p)
+	var directTail []byte
+
+	// 针对 64KiB 大缓冲粘包读取：找到本批数据内最后一条完整内层 0x17 TLS 记录的精确结束边界，
+	// 使前半段在外层 TLS 发完 visionCmdDirect (0x02) 后，尾部剩余字节无缝走裸 TCP 发出，确保必入 spliceTCP。
+	if isTLS {
+		if splitAt, nextRem := findTLSAppDataSplit(p, c.remAppBytes); splitAt > 0 {
+			if enableXTLS {
+				directTail = p[splitAt:]
+				p = p[:splitAt]
+				c.remAppBytes = 0
+			} else {
+				c.remAppBytes = nextRem
+			}
+		} else {
+			c.remAppBytes = nextRem
+		}
+	}
+
+	isComplete := isCompleteTLSAppData(p) || len(directTail) > 0
 	chunks := reshapeVisionChunks(p)
 
 	longPadding := isTLS
@@ -442,7 +471,7 @@ func (c *VisionConn) Write(p []byte) (int, error) {
 
 	for i, chunk := range chunks {
 		last := i == len(chunks)-1
-		if isTLS && len(chunk) >= 6 && bytes.Equal(tlsApplicationDataStart, chunk[:3]) && isComplete {
+		if isTLS && (isComplete && ((len(chunk) >= 6 && bytes.Equal(tlsApplicationDataStart, chunk[:3])) || len(directTail) > 0)) {
 			if enableXTLS {
 				switchDirectAfterWrite = true
 			}
@@ -483,8 +512,13 @@ func (c *VisionConn) Write(p []byte) (int, error) {
 	if switchDirectAfterWrite {
 		c.writeDirect.Store(true)
 		c.suppressCloseNotify.Store(true)
+		if len(directTail) > 0 {
+			if _, err := c.rawConn.Write(directTail); err != nil {
+				return 0, err
+			}
+		}
 	}
-	return len(p), nil
+	return totalLen, nil
 }
 
 func (c *VisionConn) appendPaddedBlock(dst *bytes.Buffer, content []byte, cmd byte, longPadding bool) {
@@ -533,40 +567,94 @@ func (c *VisionConn) filterTLS(buf []byte) {
 	}
 	c.numberOfPacketToFilter--
 
-	if len(buf) >= 6 {
-		if bytes.Equal(tlsServerHandshakeStart, buf[:3]) && buf[5] == 0x02 {
-			c.remainingServerHello = (int32(buf[3])<<8 | int32(buf[4])) + 5
-			c.isTLS12orAbove = true
-			c.isTLS = true
-			if len(buf) >= 79 && c.remainingServerHello >= 79 {
-				sidLen := int(buf[43])
-				if len(buf) >= 43+sidLen+3 {
-					c.cipher = uint16(buf[43+sidLen+1])<<8 | uint16(buf[43+sidLen+2])
-				}
+	// 兼容 Dummy CCS (0x14 0x03 0x03 0x00 0x01 0x01) 与 ServerHello 同包或前置到达的场景
+	inspect := buf
+	for len(inspect) >= 6 && inspect[0] == 0x14 && inspect[1] == 0x03 && inspect[3] == 0x00 && inspect[4] == 0x01 && inspect[5] == 0x01 {
+		inspect = inspect[6:]
+	}
+
+	if c.remainingServerHello <= 0 && len(inspect) >= 6 {
+		if bytes.Equal(tlsServerHandshakeStart, inspect[:3]) && inspect[5] == 0x02 {
+			totalSH := (int32(inspect[3])<<8 | int32(inspect[4])) + 5
+			if totalSH <= 16389 {
+				c.remainingServerHello = totalSH
+				c.serverHelloBuf = c.serverHelloBuf[:0]
+				c.isTLS12orAbove = true
+				c.isTLS = true
 			}
-		} else if bytes.Equal(tlsClientHandshakeStart, buf[:2]) && buf[5] == 0x01 {
+		} else if bytes.Equal(tlsClientHandshakeStart, inspect[:2]) && inspect[5] == 0x01 {
 			c.isTLS = true
 		}
 	}
 
-	if c.remainingServerHello > 0 {
-		end := int(c.remainingServerHello)
-		if end > len(buf) {
-			end = len(buf)
+	if c.remainingServerHello > 0 && len(inspect) > 0 {
+		take := int(c.remainingServerHello)
+		if take > len(inspect) {
+			take = len(inspect)
 		}
-		c.remainingServerHello -= int32(len(buf))
-		if bytes.Contains(buf[:end], tls13SupportedVersions) {
-			if tls13CipherSuites[c.cipher] {
+		c.serverHelloBuf = append(c.serverHelloBuf, inspect[:take]...)
+		c.remainingServerHello -= int32(take)
+
+		if c.remainingServerHello <= 0 {
+			sh := c.serverHelloBuf
+			c.serverHelloBuf = nil
+			// 识别 TLS 1.3 HelloRetryRequest：不终止过滤，继续等待真正的 ServerHello
+			if len(sh) >= 43 && bytes.Equal(sh[11:43], vlessHRRRandom[:]) {
+				c.remainingServerHello = -1
+				if c.numberOfPacketToFilter < 6 {
+					c.numberOfPacketToFilter = 6
+				}
+				return
+			}
+			if len(sh) >= 44 {
+				sidLen := int(sh[43])
+				if len(sh) >= 43+sidLen+3 {
+					c.cipher = uint16(sh[43+sidLen+1])<<8 | uint16(sh[43+sidLen+2])
+				}
+			}
+			if bytes.Contains(sh, tls13SupportedVersions) && tls13CipherSuites[c.cipher] {
 				c.enableXTLS = true
 			}
 			c.numberOfPacketToFilter = 0
 			return
 		}
-		if c.remainingServerHello <= 0 {
-			c.numberOfPacketToFilter = 0
-			return
+	}
+}
+
+// findTLSAppDataSplit 追踪跨 Write 的内层 0x17 TLS 记录边界：
+//   - 若 p 以 0x17 0x03 0x03（或前次未完结 0x17 记录的剩余字节 remIn）开头，返回最后一条完整 0x17 记录的结束下标 splitAt；
+//   - 若整包尚未凑满首条 0x17 记录，返回 splitAt=0 与新的剩余待读字节数 nextRem。
+func findTLSAppDataSplit(p []byte, remIn int) (splitAt int, nextRem int) {
+	i := 0
+	if remIn > 0 {
+		if len(p) < remIn {
+			return 0, remIn - len(p)
+		}
+		i = remIn
+		splitAt = i
+	} else {
+		if len(p) < 5 || p[0] != 0x17 || p[1] != 0x03 || p[2] != 0x03 {
+			return 0, 0
 		}
 	}
+	for i < len(p) {
+		if i+5 > len(p) {
+			return splitAt, 0
+		}
+		if p[i] != 0x17 || p[i+1] != 0x03 || p[i+2] != 0x03 {
+			return splitAt, 0
+		}
+		recLen := int(binary.BigEndian.Uint16(p[i+3 : i+5]))
+		if recLen > 16384+256 {
+			return splitAt, 0
+		}
+		if i+5+recLen > len(p) {
+			return splitAt, (i + 5 + recLen) - len(p)
+		}
+		i += 5 + recLen
+		splitAt = i
+	}
+	return splitAt, 0
 }
 
 // isCompleteTLSAppData 检查 p 是否完全由一个或多个完整的 TLS 1.3 ApplicationData 记录（0x17 0x03 0x03）组成。

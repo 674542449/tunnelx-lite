@@ -2,8 +2,11 @@ package server
 
 import (
 	"context"
+	"errors"
 	"io"
 )
+
+var errQuotaExceeded = errors.New("managed account quota exceeded")
 
 // AccessController optionally admits managed accounts. Static owner tokens retain their existing behavior.
 type AccessController interface {
@@ -63,7 +66,7 @@ func (r accountReader) Read(b []byte) (int, error) {
 		allowed := charge(r.access, r.upload, n)
 		if allowed < n {
 			n = allowed
-			e = io.EOF
+			e = errQuotaExceeded
 		}
 	}
 	return n, e

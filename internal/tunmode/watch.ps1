@@ -72,10 +72,13 @@ function Restore-State {
     $old = $raw | ConvertFrom-Json
     if ($old.Alias -notmatch '^tunnelX-[a-f0-9]{12}$' -or $old.GUID -notmatch '^\{[a-fA-F0-9-]{36}\}$') { throw 'TUN 恢复记录无效' }
     # Remove only our marked DNS policy first so DNS recovers immediately. Never clear another VPN's NRPT table.
-    $dnsRules = @(Get-DnsClientNrptRule -ErrorAction Stop | Where-Object { $_.Comment -eq $old.Alias -and $_.DisplayName -eq $old.Alias })
-    if ($dnsRules.Count -gt 0) {
-        $dnsRules | Remove-DnsClientNrptRule -Force -ErrorAction Stop
-    }
+    $dnsRules = @()
+    try {
+        $dnsRules = @(Get-DnsClientNrptRule -ErrorAction Stop | Where-Object { $_.Comment -eq $old.Alias -and $_.DisplayName -eq $old.Alias })
+        if ($dnsRules.Count -gt 0) {
+            $dnsRules | Remove-DnsClientNrptRule -Force -ErrorAction Stop
+        }
+    } catch { }
     foreach ($r in $old.Routes) {
         $ip = $null
         if (-not [Net.IPAddress]::TryParse(($r.Prefix -split '/')[0],[ref]$ip) -or $r.Metric -ne 4276 -or $r.Prefix -notmatch '/(32|128)$') { throw 'TUN 路由恢复记录无效' }
@@ -209,12 +212,12 @@ try {
     $lastTick = $lastPoll
     $changedCount = 0
     while (-not $read.Wait(250)) {
-        if ($child.HasExited) { throw 'TUN 网络栈意外退出' }
         $now = [DateTime]::UtcNow
         if (($now - $lastTick).TotalSeconds -gt 25) {
             [Console]::Out.WriteLine('TUN_NETWORK_CHANGED:resume'); [Console]::Out.Flush(); break
         }
         $lastTick = $now
+        if ($child.HasExited) { throw 'TUN 网络栈意外退出' }
         if (($now - $lastPoll).TotalSeconds -ge 3) {
             $lastPoll = $now
             try {

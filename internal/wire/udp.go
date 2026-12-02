@@ -104,8 +104,8 @@ func (s *PacketStream) readCapsules() {
 			}
 			continue
 		}
-		if n > MaxUDP+8 {
-			s.fail(errors.New("oversized DATAGRAM capsule"))
+		if n == 0 || n > MaxUDP+8 {
+			s.fail(errors.New("invalid DATAGRAM capsule length"))
 			return
 		}
 		b := make([]byte, int(n))
@@ -150,9 +150,19 @@ func (s *PacketStream) Receive(ctx context.Context) ([]byte, error) {
 	select {
 	case b := <-s.packets:
 		return b, nil
+	default:
+	}
+	select {
+	case b := <-s.packets:
+		return b, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-s.ctx.Done():
+		select {
+		case b := <-s.packets:
+			return b, nil
+		default:
+		}
 		s.errMu.Lock()
 		e := s.err
 		s.errMu.Unlock()

@@ -50,13 +50,17 @@ class TxliteTileService : TileService() {
             }
             return
         }
-        val st = runCatching { CoreBridge.status() }.getOrNull()
-        val id = st?.selectedId?.ifBlank {
-            runCatching { CoreBridge.servers().firstOrNull()?.id }.getOrNull().orEmpty()
-        }.orEmpty()
-        if (id.isNotEmpty()) {
-            TxliteVpnService.start(applicationContext, id)
-        }
+        val appCtx = applicationContext
+        Thread {
+            val st = runCatching { CoreBridge.status() }.getOrNull()
+            val id = st?.selectedId?.ifBlank {
+                runCatching { CoreBridge.servers().firstOrNull()?.id }.getOrNull().orEmpty()
+            }.orEmpty()
+            if (id.isNotEmpty()) {
+                TxliteVpnService.start(appCtx, id)
+            }
+            requestRefresh(appCtx)
+        }.start()
         syncTile()
     }
 

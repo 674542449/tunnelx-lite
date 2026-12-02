@@ -67,7 +67,7 @@ func (p *Proxy) RouteDecision(ctx context.Context, target string) routing.Decisi
 // ISP UDP/53 hijacking cannot redirect or break direct connections.
 func (p *Proxy) dialDirectContext(ctx context.Context, network, addr string, timeout time.Duration) (net.Conn, error) {
 	dialer := p.directDialer(timeout)
-	if !p.TUN && p.getDNSConfig().Enabled {
+	if p.getDNSConfig().Enabled {
 		if host, port, err := net.SplitHostPort(addr); err == nil {
 			if _, ipErr := netip.ParseAddr(host); ipErr != nil {
 				r := p.getRouter()
@@ -81,11 +81,14 @@ func (p *Proxy) dialDirectContext(ctx context.Context, network, addr string, tim
 							}
 							lastErr = derr
 						}
-						if lastErr != nil {
-							// Fall back to system resolver if DoH IPs failed.
+						if lastErr != nil && !p.TUN {
+							// Fall back to system resolver if DoH IPs failed in non-TUN mode.
 							if c, derr := dialer.DialContext(ctx, network, addr); derr == nil {
 								return c, nil
 							}
+							return nil, lastErr
+						}
+						if lastErr != nil {
 							return nil, lastErr
 						}
 					}
@@ -94,6 +97,15 @@ func (p *Proxy) dialDirectContext(ctx context.Context, network, addr string, tim
 		}
 	}
 	return dialer.DialContext(ctx, network, addr)
+}
+
+func isIPv6LiteralTarget(target string) bool {
+	host, _, err := net.SplitHostPort(target)
+	if err != nil {
+		return false
+	}
+	a, err := netip.ParseAddr(host)
+	return err == nil && a.Unmap().Is6()
 }
 
 func (p *Proxy) openTCP(ctx context.Context, target string) (*Tunnel, error) {
@@ -108,16 +120,21 @@ func (p *Proxy) openTCPWithHint(ctx context.Context, target, routeTarget string)
 		if _, port, _ := net.SplitHostPort(target); port == "53" {
 			return p.dnsTCP(ctx), nil
 		}
-		if p.unsupportedIPv6(target) {
-			flowFrom(ctx).failure("tun_ipv6_unavailable", errTUNIPv6Unavailable)
-			return nil, errTUNIPv6Unavailable
-		}
 	}
 	d := p.route(ctx, routeTarget)
 	if !d.Direct {
 		proxyTarget := target
 		if routeTarget != "" && routeTarget != target {
 			proxyTarget = routeTarget
+		}
+		if p.TUN && p.unsupportedIPv6(proxyTarget) {
+			flowFrom(ctx).failure("tun_ipv6_unavailable", errTUNIPv6Unavailable)
+			return nil, errTUNIPv6Unavailable
+		}
+		if !p.TUN && isIPv6LiteralTarget(proxyTarget) {
+			// Bare IPv6 proxy connections check server reachability synchronously
+			// before replying 200/0x00 so Happy Eyeballs falls back cleanly to IPv4.
+			return p.Mux.OpenTCP(ctx, proxyTarget)
 		}
 		return p.Mux.OpenTCPFast(ctx, proxyTarget)
 	}
@@ -175,10 +192,6 @@ func (p *Proxy) openUDP(ctx context.Context, target string) (PacketTransport, er
 		if _, port, _ := net.SplitHostPort(target); port == "53" {
 			return p.dnsUDP(ctx), nil
 		}
-		if p.unsupportedIPv6(target) {
-			flowFrom(ctx).failure("tun_ipv6_unavailable", errTUNIPv6Unavailable)
-			return nil, errTUNIPv6Unavailable
-		}
 	}
 	routeTarget := target
 	if p.TUN {
@@ -192,7 +205,15 @@ func (p *Proxy) openUDP(ctx context.Context, target string) (PacketTransport, er
 	}
 	d := p.route(ctx, routeTarget)
 	if !d.Direct {
-		return p.Mux.OpenUDP(ctx, target)
+		proxyTarget := target
+		if routeTarget != "" && routeTarget != target {
+			proxyTarget = routeTarget
+		}
+		if p.TUN && p.unsupportedIPv6(proxyTarget) {
+			flowFrom(ctx).failure("tun_ipv6_unavailable", errTUNIPv6Unavailable)
+			return nil, errTUNIPv6Unavailable
+		}
+		return p.Mux.OpenUDP(ctx, proxyTarget)
 	}
 	dialAddr := d.Address
 	if p.TUN {

@@ -22,7 +22,7 @@ import (
 	"github.com/674542449/tunnelx-lite/internal/vless"
 )
 
-const Version = "v0.7.0"
+const Version = "v0.7.1"
 
 type Config struct {
 	Name              string   `json:"name"`

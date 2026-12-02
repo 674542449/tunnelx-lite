@@ -215,13 +215,18 @@ func (e *Engine) MigrateNetwork() {
 	e.mu.Lock()
 	m := e.mux
 	e.mu.Unlock()
-	if m != nil && m.IsPulse() {
+	if m == nil {
+		return
+	}
+	if m.IsPulse() {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			_ = m.MigratePulse(ctx)
 		}()
+		return
 	}
+	m.ResetCarriers()
 }
 
 func (e *Engine) connect(id string, systemProxy bool, recovery uint64, externalTUN bool, externalDNS []string) (result error) {
@@ -377,6 +382,7 @@ func (e *Engine) connect(id string, systemProxy bool, recovery uint64, externalT
 		}
 		enabled = true
 		uplink := tun.Uplink()
+		m.SetUplinkInterface(uplink.IfIndexV4, uplink.IfIndexV6)
 		p.SetUplink(uplink.IfIndexV4, uplink.IfIndexV6, uplink.DNSServers)
 	}
 	e.mu.Lock()

@@ -293,7 +293,9 @@ func (m *Manager) CloseTimeout(timeout time.Duration) error {
 	err := m.err
 	m.mu.Unlock()
 	if err != nil {
-		return errors.Join(err, Recover(state))
+		if recErr := Recover(state); recErr != nil {
+			return errors.Join(err, recErr)
+		}
 	}
 	return nil
 }

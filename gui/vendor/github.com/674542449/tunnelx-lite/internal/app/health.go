@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/674542449/tunnelx-lite/internal/client"
-	"github.com/674542449/tunnelx-lite/internal/tunmode"
 	"io"
 	"runtime"
 	"time"
@@ -154,23 +153,6 @@ func (e *Engine) startHealth(ctx context.Context, m *client.Mux) <-chan struct{}
 						ticker.Reset(degradedInterval)
 					} else {
 						ticker.Reset(interval)
-					}
-				}
-				if p.TUN && kinds[0] == "" {
-					available := m.ProbeTUNIPv6(ctx)
-					if ctx.Err() != nil {
-						return
-					}
-					if p.ObserveIPv6(available) {
-						next := p.TUNIPv6.Load()
-						flush, stop := context.WithTimeout(ctx, 5*time.Second)
-						err := tunmode.FlushDNS(flush)
-						stop()
-						e.mu.Lock()
-						if e.mux == m && e.logger != nil {
-							e.logger.Record("tun_ipv6_policy_changed", map[string]any{"scope": "client", "ipv6_available": next, "dns_cache_flushed": err == nil})
-						}
-						e.mu.Unlock()
 					}
 				}
 				continue

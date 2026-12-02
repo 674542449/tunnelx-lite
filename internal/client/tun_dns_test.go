@@ -472,3 +472,65 @@ func TestResetConnectionsAndFlushReverseDNS(t *testing.T) {
 		t.Fatal("expected peer pipe read to fail after ResetConnections")
 	}
 }
+
+func TestTUNDNSBurstQueueAndMalformedNeverKillsUDPFlow(t *testing.T) {
+	cfg := poolServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Tunnelx-Version", config.Version)
+		w.WriteHeader(200)
+		http.NewResponseController(w).Flush()
+		length := make([]byte, 2)
+		if _, e := io.ReadFull(r.Body, length); e != nil {
+			return
+		}
+		q := make([]byte, binary.BigEndian.Uint16(length))
+		if _, e := io.ReadFull(r.Body, q); e != nil {
+			return
+		}
+		h, question, _ := dnsQuestion(q)
+		answer := makeAReply(h.ID, question.Name.String(), [4]byte{8, 8, 4, 4})
+		w.Write(binary.BigEndian.AppendUint16(nil, uint16(len(answer))))
+		w.Write(answer)
+		http.NewResponseController(w).Flush()
+		<-r.Context().Done()
+	})
+	m, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := NewProxy(m)
+	p.TUN = true
+	p.EnableDNSCache()
+	defer p.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	stream, err := p.openUDP(ctx, "1.1.1.1:53")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+
+	// 畸形包仅计入丢包，绝不能返回 error 导致整个 1.1.1.1:53 UDP 关联流断开
+	if err := stream.Send([]byte{0x01, 0x02, 0x03}); err != nil {
+		t.Fatalf("malformed DNS packet returned error %v (would tear down UDP flow)", err)
+	}
+
+	// 连续突发 40 个不同域名的并发 DNS 查询（超过旧版 16 队列上限）均应正常返回
+	const burst = 40
+	for i := 0; i < burst; i++ {
+		q := makeQuery(t, uint16(6000+i), "burst-"+string(rune('a'+(i%20)))+"-"+string(rune('0'+(i/20)))+".example.com.", dnsmessage.TypeA)
+		if err := stream.Send(q); err != nil {
+			t.Fatalf("Send #%d failed: %v", i, err)
+		}
+	}
+	for i := 0; i < burst; i++ {
+		ans, err := stream.Receive(ctx)
+		if err != nil {
+			t.Fatalf("Receive #%d failed: %v", i, err)
+		}
+		var msg dnsmessage.Message
+		if err := msg.Unpack(ans); err != nil || msg.RCode != dnsmessage.RCodeSuccess {
+			t.Fatalf("burst reply #%d invalid: %+v %v", i, msg, err)
+		}
+	}
+}

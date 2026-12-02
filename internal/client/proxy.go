@@ -318,11 +318,6 @@ func (p *Proxy) shouldSniffTUN(target string) bool {
 // tun2socks by peeking the initial TLS ClientHello SNI or HTTP Host header
 // (falling back to the reverse-DNS cache) so domain rules work in TUN mode.
 func (p *Proxy) socksConnectTUNSniff(ctx context.Context, c net.Conn, target string, flow *flowLog) {
-	if p.unsupportedIPv6(target) {
-		flow.failure("tun_ipv6_unavailable", errTUNIPv6Unavailable)
-		socksReply(c, 1, "0.0.0.0:0")
-		return
-	}
 	socksReply(c, 0, "0.0.0.0:0")
 	peek := make([]byte, 4096)
 	c.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
@@ -551,6 +546,41 @@ func (p *Proxy) forwardHTTP(w http.ResponseWriter, r *http.Request) {
 	defer p.Mux.Stats.Active.Add(-1)
 	stopCancel := context.AfterFunc(r.Context(), func() { t.Close() })
 	defer stopCancel()
+	if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "Hijack unavailable", 500)
+			return
+		}
+		c, rw, hjErr := hj.Hijack()
+		if hjErr != nil {
+			return
+		}
+		tuneLocalTCP(c)
+		p.track(c, true)
+		defer p.track(c, false)
+		defer c.Close()
+		out := r.Clone(r.Context())
+		out.RequestURI = ""
+		out.Header = out.Header.Clone()
+		for _, k := range []string{"Proxy-Connection", "Proxy-Authenticate", "Proxy-Authorization"} {
+			out.Header.Del(k)
+		}
+		if e = out.Write(flow.wrap(meterWriter{t, &p.Mux.Stats.Uploaded}, true)); e != nil {
+			flow.failure("http_request_write", e)
+			return
+		}
+		var upReader io.Reader = c
+		if n := rw.Reader.Buffered(); n > 0 {
+			if peeked, pe := rw.Reader.Peek(n); pe == nil && len(peeked) > 0 {
+				early := append([]byte(nil), peeked...)
+				upReader = io.MultiReader(bytes.NewReader(early), c)
+			}
+		}
+		p.relayFlow(c, upReader, t, flow)
+		return
+	}
+	_ = t.SetDeadline(time.Now().Add(relayIdle))
 	out := r.Clone(r.Context())
 	out.RequestURI = ""
 	out.Header = out.Header.Clone()
@@ -625,7 +655,7 @@ func (p *Proxy) udpAssociate(parent context.Context, control net.Conn, requested
 	defer cancel()
 	go func() { io.Copy(io.Discard, control); cancel(); u.Close() }()
 	var peer *net.UDPAddr
-	requestedPort, _ := strconv.Atoi(port)
+	_ = port
 	flows := map[string]*udpFlow{}
 	defer func() {
 		for _, f := range flows {
@@ -639,7 +669,7 @@ func (p *Proxy) udpAssociate(parent context.Context, control net.Conn, requested
 		if e != nil {
 			return
 		}
-		if !src.IP.IsLoopback() || requestedPort != 0 && src.Port != requestedPort {
+		if !src.IP.IsLoopback() {
 			continue
 		}
 		if peer != nil && (!src.IP.Equal(peer.IP) || src.Port != peer.Port) {

@@ -174,13 +174,36 @@ func (p *Proxy) directHTTPClient() *http.Client {
 	tr := &http.Transport{
 		Proxy: nil,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			dialer := p.directDialer(3 * time.Second)
 			host, port, err := net.SplitHostPort(addr)
 			if err == nil {
 				if wk, ok := wellKnownDoH[strings.ToLower(host)]; ok && len(wk.ips) > 0 {
-					addr = net.JoinHostPort(wk.ips[0], port)
+					var lastErr error
+					for _, ip := range wk.ips {
+						c, derr := dialer.DialContext(ctx, network, net.JoinHostPort(ip, port))
+						if derr == nil {
+							return c, nil
+						}
+						lastErr = derr
+					}
+					return nil, lastErr
+				}
+				if _, ipErr := netip.ParseAddr(host); ipErr != nil && p.TUN {
+					// 自定义非内置 DoH 域名在 TUN 模式下先经物理网卡 UDP DNS 引导解析，避免 DnsQuery_W 回调 NRPT 死锁。
+					if ips := p.bootstrapHostUDP(ctx, host); len(ips) > 0 {
+						var lastErr error
+						for _, ip := range ips {
+							c, derr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+							if derr == nil {
+								return c, nil
+							}
+							lastErr = derr
+						}
+						return nil, lastErr
+					}
 				}
 			}
-			return p.directDialer(3*time.Second).DialContext(ctx, network, addr)
+			return dialer.DialContext(ctx, network, addr)
 		},
 		ForceAttemptHTTP2:   true,
 		MaxIdleConns:        16,
@@ -230,6 +253,32 @@ func (p *Proxy) queryDirectDoH(ctx context.Context, rawURL string, query []byte)
 	return data, err
 }
 
+func (p *Proxy) bootstrapHostUDP(ctx context.Context, host string) []netip.Addr {
+	fqdn := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".") + "."
+	name, err := dnsmessage.NewName(fqdn)
+	if err != nil {
+		return nil
+	}
+	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 0x5459, RecursionDesired: true})
+	b.StartQuestions()
+	q := dnsmessage.Question{Name: name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}
+	if b.Question(q) != nil {
+		return nil
+	}
+	query, err := b.Finish()
+	if err != nil {
+		return nil
+	}
+	h := dnsmessage.Header{ID: 0x5459, RecursionDesired: true}
+	servers := append([]string(nil), p.getUplink().dnsServers...)
+	servers = append(servers, "223.5.5.5", "119.29.29.29")
+	ans := p.tryPlainDNSList(ctx, h, q, query, servers)
+	if len(ans) == 0 {
+		return nil
+	}
+	return extractAnswerIPs(ans)
+}
+
 func (p *Proxy) queryRemoteUpstream(ctx context.Context, upstream string, query []byte) ([]byte, error) {
 	if strings.HasPrefix(strings.ToLower(upstream), "https://") {
 		u, err := url.Parse(upstream)
@@ -237,17 +286,22 @@ func (p *Proxy) queryRemoteUpstream(ctx context.Context, upstream string, query 
 			return nil, err
 		}
 		host := strings.ToLower(u.Hostname())
-		ip := host
-		sni := host
-		if wk, ok := wellKnownDoH[host]; ok {
-			ip = wk.ips[0]
-			sni = wk.sni
-		}
 		path := u.RequestURI()
 		if path == "" {
 			path = "/dns-query"
 		}
-		return p.tunnelHTTPS(ctx, ip, sni, path, query)
+		if wk, ok := wellKnownDoH[host]; ok && len(wk.ips) > 0 {
+			var lastErr error
+			for _, ip := range wk.ips {
+				ans, qerr := p.tunnelHTTPS(ctx, ip, wk.sni, path, query)
+				if qerr == nil {
+					return ans, nil
+				}
+				lastErr = qerr
+			}
+			return nil, lastErr
+		}
+		return p.tunnelHTTPS(ctx, host, host, path, query)
 	}
 	return p.queryDNS(ctx, upstream, query)
 }
@@ -277,6 +331,12 @@ func (p *Proxy) LookupDomesticIPs(ctx context.Context, host string) ([]netip.Add
 	h := dnsmessage.Header{ID: 0x5458, RecursionDesired: true}
 	ans := p.queryDomesticUpstreams(ctx, h, q, query)
 	if len(ans) == 0 {
+		if p.TUN {
+			if ips := p.bootstrapHostUDP(ctx, host); len(ips) > 0 {
+				return ips, nil
+			}
+			return nil, errors.New("domestic DNS lookup failed in TUN mode")
+		}
 		return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
 	}
 	ips := extractAnswerIPs(ans)

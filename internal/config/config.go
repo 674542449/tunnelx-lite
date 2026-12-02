@@ -157,6 +157,12 @@ func (c *Client) Validate() error {
 		if c.ServerName == "" || strings.ContainsAny(c.ServerName, " /\\:@") {
 			return errors.New("server_name must be a DNS name")
 		}
+		if c.CertPin != "" {
+			pin, err := base64.RawURLEncoding.DecodeString(c.CertPin)
+			if err != nil || len(pin) != 32 {
+				return errors.New("invalid cert_pin fingerprint")
+			}
+		}
 		if c.Privacy == "" {
 			c.Privacy = "normal"
 		}
@@ -223,6 +229,9 @@ func (s *Server) Validate() error {
 	if s.CertFile == "" || s.KeyFile == "" || !s.ManagedOnly && len(s.Tokens) == 0 || len(s.Tokens) > 32 || s.ManagedOnly && len(s.Tokens) > 0 {
 		return errors.New("server requires certificate, key and 1..32 tokens")
 	}
+	if s.InnerName != "" && (s.InnerCertFile == "" || s.InnerKeyFile == "") {
+		return errors.New("inner_name requires inner_cert_file and inner_key_file")
+	}
 	for _, t := range s.Tokens {
 		if !TokenValid(t) {
 			return errors.New("invalid server token")
@@ -276,6 +285,13 @@ func (s *Server) Validate() error {
 	}
 	return nil
 }
+// CertPinError 标识服务端公钥指纹校验或有效期校验失败，供客户端归类为安全阻断错误而非普通网络抖动。
+type CertPinError struct {
+	Msg string
+}
+
+func (e *CertPinError) Error() string { return e.Msg }
+
 func (c Client) TLS() (*tls.Config, error) {
 	if c.Transport == "pulse" {
 		return nil, nil
@@ -293,23 +309,31 @@ func (c Client) TLS() (*tls.Config, error) {
 			return nil, errors.New("invalid CA PEM")
 		}
 	}
-	t := &tls.Config{MinVersion: tls.VersionTLS13, ServerName: c.ServerName, RootCAs: roots, CurvePreferences: []tls.CurveID{tls.X25519}, ClientSessionCache: tls.NewLRUClientSessionCache(64)}
+	t := &tls.Config{MinVersion: tls.VersionTLS13, ServerName: c.ServerName, RootCAs: roots, ClientSessionCache: tls.NewLRUClientSessionCache(64)}
 	if c.CertPin != "" {
 		// A pinned self-signed server: trust exactly this public key, nothing from the system store.
 		pin := c.CertPin
 		check := func(cs tls.ConnectionState) error {
 			if len(cs.PeerCertificates) == 0 || CertPin(cs.PeerCertificates[0]) != pin {
-				return errors.New("server certificate does not match the pinned fingerprint")
+				return &CertPinError{Msg: "server certificate does not match the pinned fingerprint"}
 			}
 			now := time.Now()
 			if leaf := cs.PeerCertificates[0]; now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
-				return errors.New("pinned server certificate is not currently valid")
+				return &CertPinError{Msg: "pinned server certificate is not currently valid"}
 			}
 			return nil
 		}
 		t.InsecureSkipVerify = true
 		t.VerifyConnection = check
-		t.EncryptedClientHelloRejectionVerify = check
+		// Go 1.27 在填充 cs.PeerCertificates 之前调用 EncryptedClientHelloRejectionVerify，
+		// 且无论回调返回 nil 与否都会发送 ech_required 告警终止握手而绝不发送业务数据；
+		// 仅当 PeerCertificates 非空时校验公钥，避免空证书切片掩盖真实的 ECHRejectionError。
+		t.EncryptedClientHelloRejectionVerify = func(cs tls.ConnectionState) error {
+			if len(cs.PeerCertificates) > 0 {
+				return check(cs)
+			}
+			return nil
+		}
 	}
 	if c.Privacy == "strict" {
 		b, e := base64.StdEncoding.DecodeString(c.ECHConfig)
@@ -333,7 +357,7 @@ func (s Server) TLS() (*tls.Config, error) {
 	if e != nil {
 		return nil, e
 	}
-	t := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}, CurvePreferences: []tls.CurveID{tls.X25519}}
+	t := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}}
 	// Cache parsed certificates in memory and only reload when file mtime/size
 	// changes, avoiding disk I/O + PEM/X.509 parsing on every TLS 1.3 handshake.
 	var cacheMu sync.RWMutex
@@ -378,7 +402,8 @@ func (s Server) TLS() (*tls.Config, error) {
 		if e := Read(s.ECHKeyFile, &key); e != nil {
 			return nil, e
 		}
-		t.EncryptedClientHelloKeys = []tls.EncryptedClientHelloKey{{Config: key.Config, PrivateKey: key.PrivateKey, SendAsRetry: true}}
+		// SendAsRetry 置为 false：主动探测者发送 ECH GREASE 时绝不回传真实的 ECHConfig 公钥结构，消除主动探测指纹泄露。
+		t.EncryptedClientHelloKeys = []tls.EncryptedClientHelloKey{{Config: key.Config, PrivateKey: key.PrivateKey, SendAsRetry: false}}
 	}
 	return t, nil
 }

@@ -405,7 +405,7 @@ func Server(ctx context.Context, conn net.Conn, config *Config) (*Conn, error) {
 			if err != nil {
 				break
 			}
-			for {
+			for waitIter := 0; ; waitIter++ {
 				key := config.Dest + " " + hs.clientHello.serverName
 				if len(hs.clientHello.alpnProtocols) == 0 {
 					key += " 0"
@@ -434,9 +434,15 @@ func Server(ctx context.Context, conn net.Conn, config *Config) (*Conn, error) {
 						break
 					}
 				}
-				time.Sleep(5 * time.Second)
 				if maxUseless, ok := GlobalMaxCSSMsgCount.Load(key); ok {
 					hs.c.MaxUselessRecords = maxUseless.(int)
+				}
+				if waitIter >= 15 || ctx.Err() != nil {
+					break
+				}
+				select {
+				case <-ctx.Done():
+				case <-time.After(200 * time.Millisecond):
 				}
 			}
 			hs.c.isHandshakeComplete.Store(true)

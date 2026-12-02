@@ -28,7 +28,12 @@ func unwrapTCP(c net.Conn) net.Conn {
 	return c
 }
 
-func copyDirectTCP(dst, src net.Conn, idle time.Duration, counter, total *atomic.Int64, limit *Limiter, p Permit, upload bool, ctx context.Context) error {
+func isNetTimeout(err error) bool {
+	ne, ok := err.(net.Error)
+	return ok && ne.Timeout()
+}
+
+func copyDirectTCP(dst, src net.Conn, idle time.Duration, counter, total *atomic.Int64, limit *Limiter, p Permit, upload bool, ctx context.Context, lastActive *atomic.Int64) error {
 	dst = unwrapTCP(dst)
 	src = unwrapTCP(src)
 	if limit == nil && p == nil {
@@ -49,12 +54,23 @@ func copyDirectTCP(dst, src net.Conn, idle time.Duration, counter, total *atomic
 				}
 				n, err := dstTCP.ReadFrom(io.LimitReader(srcTCP, spliceChunk))
 				if n > 0 {
+					if lastActive != nil {
+						lastActive.Store(time.Now().UnixNano())
+					}
 					counter.Add(n)
 					if total != nil {
 						total.Add(n)
 					}
 				}
 				if err != nil {
+					if idle > 0 && lastActive != nil && ctx.Err() == nil && isNetTimeout(err) {
+						if rem := idle - time.Since(time.Unix(0, lastActive.Load())); rem > 0 {
+							lastDeadline = time.Now()
+							_ = srcTCP.SetReadDeadline(lastDeadline.Add(rem))
+							_ = dstTCP.SetWriteDeadline(lastDeadline.Add(idle))
+							continue
+						}
+					}
 					return err
 				}
 				if n == 0 {
@@ -63,8 +79,8 @@ func copyDirectTCP(dst, src net.Conn, idle time.Duration, counter, total *atomic
 			}
 		}
 	}
-	icSrc := newIdleConn(src, idle)
-	icDst := newIdleConn(dst, idle)
+	icSrc := newIdleConn(src, idle, lastActive)
+	icDst := newIdleConn(dst, idle, lastActive)
 	var reader io.Reader = icSrc
 	if limit != nil {
 		reader = throttledReader{r: reader, l: limit, ctx: ctx}

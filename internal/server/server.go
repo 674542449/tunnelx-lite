@@ -128,6 +128,7 @@ func (s *Server) Serve(ctx context.Context) error {
 		}
 		vlessSrv.StartDetect()
 		txLn := newChanListener(ln.Addr())
+		peekSem := make(chan struct{}, 512)
 		go func() { errs <- s.HTTP.ServeTLS(txLn, "", "") }()
 		go func() {
 			for {
@@ -146,7 +147,14 @@ func (s *Server) Serve(ctx context.Context) error {
 					_ = tcp.SetKeepAlive(true)
 					_ = tcp.SetKeepAlivePeriod(30 * time.Second)
 				}
+				select {
+				case peekSem <- struct{}{}:
+				default:
+					_ = c.Close()
+					continue
+				}
 				go func(raw net.Conn) {
+					defer func() { <-peekSem }()
 					sni, pc, perr := peekClientHelloSNI(raw, 5*time.Second)
 					if perr != nil {
 						_ = raw.Close()
@@ -322,14 +330,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	http.NewResponseController(w).Flush()
 	cleanup := joinCancellation(r.Context(), func() {
 		conn.Close()
-		if permit(r.Context()) != nil {
-			r.Body.Close()
-			http.NewResponseController(w).SetWriteDeadline(time.Now())
-		}
+		r.Body.Close()
+		http.NewResponseController(w).SetWriteDeadline(time.Now())
 	})
 	defer cleanup()
 	idle := time.Duration(s.Config.IdleTimeout) * time.Second
-	ic := newIdleConn(conn, idle)
+	var lastActive atomic.Int64
+	lastActive.Store(time.Now().UnixNano())
+	ic := newIdleConn(conn, idle, &lastActive)
 	upLimit, downLimit := s.limiters(r.Context())
 	var upBytes, downBytes atomic.Int64
 	proxyStart := time.Now()
@@ -384,6 +392,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // the client's upload before ending the response.
 var h2EOFGrace = 2 * time.Second
 
+// tcpHalfCloseGrace allows asymmetric TCP half-close uploads on dedicated direct TCP tunnels.
+var tcpHalfCloseGrace = 30 * time.Second
+
 // serveDirectTCP hijacks an HTTP/1.1 CONNECT over TLS 1.3 into a raw bidirectional
 // stream: one dedicated TCP socket + kernel BBR congestion window per flow, with
 // zero HTTP/2 framing, flow-control window, or head-of-line blocking overhead.
@@ -432,8 +443,10 @@ func (s *Server) serveDirectTCP(w http.ResponseWriter, r *http.Request, target s
 	defer stopSrv()
 
 	idle := time.Duration(s.Config.IdleTimeout) * time.Second
-	icUp := newIdleConn(conn, idle)
-	icClient := newIdleConn(clientConn, idle)
+	var lastActive atomic.Int64
+	lastActive.Store(time.Now().UnixNano())
+	icUp := newIdleConn(conn, idle, &lastActive)
+	icClient := newIdleConn(clientConn, idle, &lastActive)
 	var clientReader io.Reader = icClient
 	if n := rw.Reader.Buffered(); n > 0 {
 		if peeked, pe := rw.Reader.Peek(n); pe == nil && len(peeked) > 0 {
@@ -443,7 +456,7 @@ func (s *Server) serveDirectTCP(w http.ResponseWriter, r *http.Request, target s
 	}
 
 	if useVision {
-		s.relayVisionTCP(r, target, conn, icUp, clientConn, icClient, clientReader, ec, idle)
+		s.relayVisionTCP(r, target, conn, icUp, clientConn, icClient, clientReader, ec, idle, &lastActive)
 		return
 	}
 
@@ -496,14 +509,14 @@ func (s *Server) serveDirectTCP(w http.ResponseWriter, r *http.Request, target s
 	select {
 	case <-up:
 	case <-r.Context().Done():
-	case <-time.After(h2EOFGrace):
+	case <-time.After(tcpHalfCloseGrace):
 	}
 	if s.accessLog != nil {
 		s.accessLog.Info("proxy", "target", target, "proto", "tcp/direct", "upload", upBytes.Load(), "download", downBytes.Load(), "duration_ms", time.Since(proxyStart).Milliseconds())
 	}
 }
 
-func (s *Server) relayVisionTCP(r *http.Request, target string, upstream net.Conn, icUp *idleConn, clientConn net.Conn, icClient *idleConn, clientReader io.Reader, ec *wire.ExactRecordConn, idle time.Duration) {
+func (s *Server) relayVisionTCP(r *http.Request, target string, upstream net.Conn, icUp *idleConn, clientConn net.Conn, icClient *idleConn, clientReader io.Reader, ec *wire.ExactRecordConn, idle time.Duration, lastActive *atomic.Int64) {
 	vs := wire.NewVisionState()
 	vr := wire.NewVisionReader(clientReader, ec, vs, false)
 	vw := wire.NewVisionWriter(icClient, ec.Raw(), vs, false, nil)
@@ -549,7 +562,7 @@ func (s *Server) relayVisionTCP(r *http.Request, target string, upstream net.Con
 			}
 		}
 		if upErr == nil && vr.IsDirect() {
-			upErr = copyDirectTCP(upstream, rawClient, idle, &upBytes, &s.Uploaded, upLimit, p, true, r.Context())
+			upErr = copyDirectTCP(upstream, rawClient, idle, &upBytes, &s.Uploaded, upLimit, p, true, r.Context(), lastActive)
 		} else if upErr == nil && vr.IsOuterTLS() {
 			var reader io.Reader = vr
 			if upLimit != nil {
@@ -606,7 +619,7 @@ func (s *Server) relayVisionTCP(r *http.Request, target string, upstream net.Con
 	if downErr == nil && vw.IsDirect() {
 		putRelayBuf(downBuf)
 		downBuf = nil
-		downErr = copyDirectTCP(rawClient, upstream, idle, &downBytes, &s.Downloaded, downLimit, p, false, r.Context())
+		downErr = copyDirectTCP(rawClient, upstream, idle, &downBytes, &s.Downloaded, downLimit, p, false, r.Context(), lastActive)
 	} else if downErr == nil && vw.IsOuterTLS() {
 		var reader io.Reader = icUp
 		if downLimit != nil {
@@ -630,7 +643,7 @@ func (s *Server) relayVisionTCP(r *http.Request, target string, upstream net.Con
 	select {
 	case <-up:
 	case <-r.Context().Done():
-	case <-time.After(h2EOFGrace):
+	case <-time.After(tcpHalfCloseGrace):
 	}
 	if s.accessLog != nil {
 		proto := "tcp/vision"
@@ -739,32 +752,55 @@ func putRelayBuf(b *[]byte) { relayBufPool.Put(b) }
 
 type idleConn struct {
 	net.Conn
-	idle      time.Duration
-	lastRead  atomic.Int64
-	lastWrite atomic.Int64
+	idle       time.Duration
+	lastRead   atomic.Int64
+	lastWrite  atomic.Int64
+	lastActive *atomic.Int64
 }
 
-func newIdleConn(c net.Conn, idle time.Duration) *idleConn {
-	return &idleConn{Conn: c, idle: idle}
+func newIdleConn(c net.Conn, idle time.Duration, lastActive *atomic.Int64) *idleConn {
+	return &idleConn{Conn: c, idle: idle, lastActive: lastActive}
 }
 
 func (c *idleConn) Read(b []byte) (int, error) {
-	now := time.Now()
-	ns := now.UnixNano()
-	if prev := c.lastRead.Load(); ns-prev >= int64(5*time.Second) || prev == 0 {
-		c.lastRead.Store(ns)
-		c.Conn.SetReadDeadline(now.Add(c.idle))
+	for {
+		if c.idle > 0 {
+			now := time.Now()
+			ns := now.UnixNano()
+			if prev := c.lastRead.Load(); ns-prev >= int64(5*time.Second) || prev == 0 {
+				c.lastRead.Store(ns)
+				c.Conn.SetReadDeadline(now.Add(c.idle))
+			}
+		}
+		n, err := c.Conn.Read(b)
+		if n > 0 && c.lastActive != nil {
+			c.lastActive.Store(time.Now().UnixNano())
+		}
+		if err != nil && n == 0 && c.idle > 0 && c.lastActive != nil && isNetTimeout(err) {
+			if rem := c.idle - time.Since(time.Unix(0, c.lastActive.Load())); rem > 0 {
+				now := time.Now()
+				c.lastRead.Store(now.UnixNano())
+				c.Conn.SetReadDeadline(now.Add(rem))
+				continue
+			}
+		}
+		return n, err
 	}
-	return c.Conn.Read(b)
 }
 func (c *idleConn) Write(b []byte) (int, error) {
-	now := time.Now()
-	ns := now.UnixNano()
-	if prev := c.lastWrite.Load(); ns-prev >= int64(5*time.Second) || prev == 0 {
-		c.lastWrite.Store(ns)
-		c.Conn.SetWriteDeadline(now.Add(c.idle))
+	if c.idle > 0 {
+		now := time.Now()
+		ns := now.UnixNano()
+		if prev := c.lastWrite.Load(); ns-prev >= int64(5*time.Second) || prev == 0 {
+			c.lastWrite.Store(ns)
+			c.Conn.SetWriteDeadline(now.Add(c.idle))
+		}
 	}
-	return c.Conn.Write(b)
+	n, err := c.Conn.Write(b)
+	if n > 0 && c.lastActive != nil {
+		c.lastActive.Store(time.Now().UnixNano())
+	}
+	return n, err
 }
 func (c *idleConn) CloseWrite() error {
 	type closeWriter interface{ CloseWrite() error }
@@ -808,10 +844,11 @@ func (s *Server) udp(w http.ResponseWriter, r *http.Request, ip net.IP, port int
 	defer closeAll()
 	stop := context.AfterFunc(ctx, closeAll)
 	defer stop()
-	if permit(r.Context()) != nil {
-		stopWrite := joinCancellation(ctx, func() { http.NewResponseController(w).SetWriteDeadline(time.Now()) })
-		defer stopWrite()
-	}
+	stopWrite := joinCancellation(ctx, func() { http.NewResponseController(w).SetWriteDeadline(time.Now()) })
+	defer stopWrite()
+	idle := time.Duration(s.Config.IdleTimeout) * time.Second
+	var lastActive atomic.Int64
+	lastActive.Store(time.Now().UnixNano())
 	upLimit, downLimit := s.limiters(r.Context())
 	go func() {
 		for {
@@ -820,6 +857,7 @@ func (s *Server) udp(w http.ResponseWriter, r *http.Request, ip net.IP, port int
 				closeAll()
 				return
 			}
+			lastActive.Store(time.Now().UnixNano())
 			conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 			if p := permit(ctx); p != nil {
 				if !p.Allowed() {
@@ -844,11 +882,17 @@ func (s *Server) udp(w http.ResponseWriter, r *http.Request, ip net.IP, port int
 	}()
 	b := make([]byte, 65535)
 	for {
-		conn.SetReadDeadline(time.Now().Add(time.Duration(s.Config.IdleTimeout) * time.Second))
+		conn.SetReadDeadline(time.Now().Add(idle))
 		n, e := conn.Read(b)
 		if e != nil {
+			if idle > 0 && ctx.Err() == nil && isNetTimeout(e) {
+				if rem := idle - time.Since(time.Unix(0, lastActive.Load())); rem > 0 {
+					continue
+				}
+			}
 			return
 		}
+		lastActive.Store(time.Now().UnixNano())
 		if p := permit(ctx); p != nil {
 			if !p.Allowed() {
 				return

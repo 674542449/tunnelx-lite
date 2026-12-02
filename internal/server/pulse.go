@@ -36,6 +36,17 @@ func (s *Server) DialTargetUDP(ip net.IP, port int) (*net.UDPConn, error) {
 	return net.DialUDP(udpNet, nil, &net.UDPAddr{IP: ip, Port: port})
 }
 
+// ListenTargetUDP 创建未绑定远端地址的出站 UDP Socket（供 VLESS XUDP Full-Cone 多目标收发使用）。
+func (s *Server) ListenTargetUDP() (*net.UDPConn, error) {
+	udpNet := "udp"
+	if s.Config.OutboundIP == "ipv4" {
+		udpNet = "udp4"
+	} else if s.Config.OutboundIP == "ipv6" {
+		udpNet = "udp6"
+	}
+	return net.ListenUDP(udpNet, nil)
+}
+
 // NewPulseServer 构建与当前 Server 共享流量统计、并发计数、整机限速及仅 IPv4 落地出站的 TXPulse UDP 服务端。
 func (s *Server) NewPulseServer() (*pulse.Server, error) {
 	if s.Config.PulseListen == "" {
@@ -63,6 +74,7 @@ func (s *Server) NewPulseServer() (*pulse.Server, error) {
 		CertFile:    s.Config.PulseCertFile,
 		KeyFile:     s.Config.PulseKeyFile,
 		Token:       s.Config.Tokens[0],
+		Tokens:      append([]string(nil), s.Config.Tokens...),
 		ObfsKey:     s.Config.PulseObfs,
 		DialTimeout: time.Duration(s.Config.DialTimeout) * time.Second,
 		IdleTimeout: time.Duration(s.Config.IdleTimeout) * time.Second,

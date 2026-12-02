@@ -562,8 +562,25 @@ func TestEndToEndRealityVisionTCPUDPAndFallback(t *testing.T) {
 		}
 	})
 
-	// 6. 测试 VLESS XUDP / Mux (cmd=3，含 8 字节 GlobalID)
+	// 6. 测试 VLESS XUDP / Mux (cmd=3，含 8 字节 GlobalID + Full-Cone 同 sid 动态切换目标地址)
 	t.Run("REALITY_XUDP_cmd3", func(t *testing.T) {
+		upUDP2, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer upUDP2.Close()
+		go func() {
+			buf := make([]byte, 4096)
+			for {
+				n, raddr, err := upUDP2.ReadFromUDP(buf)
+				if err != nil {
+					return
+				}
+				_, _ = upUDP2.WriteToUDP(append([]byte("UDP2:"), buf[:n]...), raddr)
+			}
+		}()
+		upUDP2Port := uint16(upUDP2.LocalAddr().(*net.UDPAddr).Port)
+
 		rc, err := dialRealityTestClient(t, ln.Addr().String(), sni, pub, sid, utls.HelloIOS_Auto)
 		if err != nil {
 			t.Fatal(err)
@@ -592,24 +609,47 @@ func TestEndToEndRealityVisionTCPUDPAndFallback(t *testing.T) {
 		if err := ReadResponse(rc); err != nil {
 			t.Fatal(err)
 		}
-		var mlen uint16
-		if err := binary.Read(rc, binary.BigEndian, &mlen); err != nil {
+		readMuxReply := func() string {
+			t.Helper()
+			var mlen uint16
+			if err := binary.Read(rc, binary.BigEndian, &mlen); err != nil {
+				t.Fatal(err)
+			}
+			meta := make([]byte, mlen)
+			if _, err := io.ReadFull(rc, meta); err != nil {
+				t.Fatal(err)
+			}
+			var plen uint16
+			if err := binary.Read(rc, binary.BigEndian, &plen); err != nil {
+				t.Fatal(err)
+			}
+			got := make([]byte, plen)
+			if _, err := io.ReadFull(rc, got); err != nil {
+				t.Fatal(err)
+			}
+			return string(got)
+		}
+		if got := readMuxReply(); got != "UDP:PING_XUDP" {
+			t.Fatalf("xudp echo #1 got %q", got)
+		}
+
+		// 在同一 sid=1 上发送 muxStatusKeep (2) 且携带第 2 个 UDP 目标地址（模拟 QUIC/STUN 多目标 Full-Cone XUDP）
+		addr2Bytes, _ := appendPortThenAddress(nil, "127.0.0.1", upUDP2Port)
+		keepMeta := make([]byte, 0, 2+1+1+1+len(addr2Bytes))
+		keepMeta = binary.BigEndian.AppendUint16(keepMeta, 1) // sid=1
+		keepMeta = append(keepMeta, 2, 1, 2)                  // status=Keep, opt=Data, net=UDP
+		keepMeta = append(keepMeta, addr2Bytes...)
+		payload2 := []byte("SECOND_TARGET")
+		var keepFrame bytes.Buffer
+		_ = binary.Write(&keepFrame, binary.BigEndian, uint16(len(keepMeta)))
+		keepFrame.Write(keepMeta)
+		_ = binary.Write(&keepFrame, binary.BigEndian, uint16(len(payload2)))
+		keepFrame.Write(payload2)
+		if _, err := rc.Write(keepFrame.Bytes()); err != nil {
 			t.Fatal(err)
 		}
-		meta := make([]byte, mlen)
-		if _, err := io.ReadFull(rc, meta); err != nil {
-			t.Fatal(err)
-		}
-		var plen uint16
-		if err := binary.Read(rc, binary.BigEndian, &plen); err != nil {
-			t.Fatal(err)
-		}
-		got := make([]byte, plen)
-		if _, err := io.ReadFull(rc, got); err != nil {
-			t.Fatal(err)
-		}
-		if string(got) != "UDP:PING_XUDP" {
-			t.Fatalf("xudp echo got %q", got)
+		if got := readMuxReply(); got != "UDP2:SECOND_TARGET" {
+			t.Fatalf("xudp Full-Cone second target got %q, want UDP2:SECOND_TARGET", got)
 		}
 	})
 

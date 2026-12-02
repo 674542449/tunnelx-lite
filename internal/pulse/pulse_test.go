@@ -649,3 +649,300 @@ func TestConnectionMigrationAndPortHopping(t *testing.T) {
 	cli.SwitchTargetPort(ports[2])
 	roundTrip("after-hop-2", 64*1024)
 }
+
+// TestPktDataReplayWindowBlocksOracleAndDuplicates 验证服务端 2048 包防重放滑窗静默丢弃重放的 PktData 包（零 ACK/Pong 探测回显）。
+func TestPktDataReplayWindowBlocksOracleAndDuplicates(t *testing.T) {
+	env := startTestServer(t, 0)
+
+	relayConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relayConn.Close()
+	toServer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer toServer.Close()
+
+	srvAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: env.port}
+	var cliAddr atomic.Pointer[net.UDPAddr]
+	var c2sCount, s2cCount atomic.Int64
+	var capturedPkt atomic.Value // []byte
+
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, src, err := relayConn.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			cliAddr.Store(src)
+			cp := append([]byte(nil), buf[:n]...)
+			if c2sCount.Add(1) >= 2 && capturedPkt.Load() == nil {
+				capturedPkt.Store(cp)
+			}
+			_, _ = toServer.WriteToUDP(cp, srvAddr)
+		}
+	}()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, _, err := toServer.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			s2cCount.Add(1)
+			if dst := cliAddr.Load(); dst != nil {
+				_, _ = relayConn.WriteToUDP(buf[:n], dst)
+			}
+		}
+	}()
+
+	cli, err := NewClient(ClientConfig{
+		ServerIP:       "127.0.0.1",
+		Port:           relayConn.LocalAddr().(*net.UDPAddr).Port,
+		Token:          env.token,
+		ObfsKey:        env.obfsKey,
+		CertPin:        env.certPin,
+		ConnectTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := cli.Probe(ctx); err != nil {
+		t.Fatalf("first Probe: %v", err)
+	}
+	if _, err := cli.Probe(ctx); err != nil {
+		t.Fatalf("second Probe: %v", err)
+	}
+	replayed, _ := capturedPkt.Load().([]byte)
+	if len(replayed) == 0 {
+		t.Fatal("failed to capture encrypted PktData packet")
+	}
+
+	// 等待正常延迟 ACK 清空，再连续重放同一加密 PktData 包 10 次
+	time.Sleep(60 * time.Millisecond)
+	beforeS2C := s2cCount.Load()
+	for i := 0; i < 10; i++ {
+		if _, err := toServer.WriteToUDP(replayed, srvAddr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(120 * time.Millisecond)
+	if got := s2cCount.Load() - beforeS2C; got != 0 {
+		t.Fatalf("expected 0 server packets in response to replayed PktData, got %d (replay oracle!)", got)
+	}
+	// 合法新包依然正常通信
+	if _, err := cli.Probe(ctx); err != nil {
+		t.Fatalf("Probe after replay test failed: %v", err)
+	}
+}
+
+// TestConnFlowWindowNeverStarvesWhenStreamsCloseUnread 验证流提前关闭且残留大量未读字节超过 16 MiB 会话窗口时，窗口额度完整归还不死锁。
+func TestConnFlowWindowNeverStarvesWhenStreamsCloseUnread(t *testing.T) {
+	env := startTestServer(t, 0)
+
+	const perStreamBytes = 2 << 20 // 2 MiB per stream
+	blob := make([]byte, perStreamBytes)
+	_, _ = rand.Read(blob)
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = conn.Write(blob)
+			}(c)
+		}
+	}()
+
+	echoLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, err := echoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	cli, err := NewClient(ClientConfig{
+		ServerIP:       "127.0.0.1",
+		Port:           env.port,
+		Token:          env.token,
+		ObfsKey:        env.obfsKey,
+		CertPin:        env.certPin,
+		ConnectTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	// 连续打开 12 条 2 MiB 下载流（总计 24 MiB > 16 MiB 会话级窗口），每条仅读 16 KiB 即提前关闭
+	small := make([]byte, 16<<10)
+	for i := 0; i < 12; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		st, err := cli.OpenStream(ctx, ln.Addr().String(), true)
+		cancel()
+		if err != nil {
+			t.Fatalf("OpenStream #%d: %v", i, err)
+		}
+		if _, err := io.ReadFull(st, small); err != nil {
+			_ = st.Close()
+			t.Fatalf("short read #%d: %v", i, err)
+		}
+		_ = st.Close()
+	}
+
+	// 验证第 13 条流仍可顺畅完成 1 MiB 全双工回显，证明会话窗口未泄漏
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	st, err := cli.OpenStream(ctx, echoLn.Addr().String(), true)
+	if err != nil {
+		t.Fatalf("final OpenStream: %v", err)
+	}
+	defer st.Close()
+	want := make([]byte, 1<<20)
+	_, _ = rand.Read(want)
+	go func() {
+		_, _ = st.Write(want)
+		_ = st.CloseWrite()
+	}()
+	got, err := io.ReadAll(st)
+	if err != nil {
+		t.Fatalf("final ReadAll: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("final 1 MiB echo mismatch: got %d bytes", len(got))
+	}
+}
+
+// TestPTORecoversFromTotalBurstBlackhole 验证整窗突发丢包导致 inFlight >= cwnd 时，PTO 超时探测能突破 cwnd 限制自动恢复传输。
+func TestPTORecoversFromTotalBurstBlackhole(t *testing.T) {
+	env := startTestServer(t, 0)
+
+	const totalBytes = 256 << 10
+	payload := make([]byte, totalBytes)
+	_, _ = rand.Read(payload)
+	wantHash := sha256.Sum256(payload)
+
+	var blackhole atomic.Bool
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				req := make([]byte, 4)
+				if _, err := io.ReadFull(conn, req); err != nil {
+					return
+				}
+				// 在服务端开始下发 256 KiB 数据前开启 300ms 全丢包黑洞，使整批 cwnd 包全部丢失
+				blackhole.Store(true)
+				time.AfterFunc(300*time.Millisecond, func() { blackhole.Store(false) })
+				_, _ = conn.Write(payload)
+			}(c)
+		}
+	}()
+
+	relayConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer relayConn.Close()
+	toServer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer toServer.Close()
+
+	srvAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: env.port}
+	var cliAddr atomic.Pointer[net.UDPAddr]
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, src, err := relayConn.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			cliAddr.Store(src)
+			_, _ = toServer.WriteToUDP(buf[:n], srvAddr)
+		}
+	}()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, _, err := toServer.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			if blackhole.Load() {
+				continue
+			}
+			if dst := cliAddr.Load(); dst != nil {
+				_, _ = relayConn.WriteToUDP(buf[:n], dst)
+			}
+		}
+	}()
+
+	cli, err := NewClient(ClientConfig{
+		ServerIP:       "127.0.0.1",
+		Port:           relayConn.LocalAddr().(*net.UDPAddr).Port,
+		Token:          env.token,
+		ObfsKey:        env.obfsKey,
+		CertPin:        env.certPin,
+		ConnectTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	st, err := cli.OpenStream(ctx, ln.Addr().String(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	_ = st.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := st.Write([]byte("GO!!")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(st)
+	if err != nil {
+		t.Fatalf("PTO recovery read failed: %v", err)
+	}
+	if sha256.Sum256(got) != wantHash {
+		t.Fatalf("PTO recovery hash mismatch: got %d bytes", len(got))
+	}
+}

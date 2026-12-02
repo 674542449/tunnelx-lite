@@ -36,10 +36,11 @@ type ServerConfig struct {
 	Network       string // "", "udp4" 或 "udp6"（入口入站协议栈）
 	HopStart      int    // 可选原生端口跳跃起始端口（0 表示不开启跳跃）
 	HopEnd        int    // 可选原生端口跳跃结束端口
-	CertFile      string // 自签 ECDSA P-256 证书路径
-	KeyFile       string // 自签 ECDSA P-256 私钥路径
-	Token         string // 32-64 字节 base64url 认证密钥
-	ObfsKey       string // 16-32 字节 base64url 混淆种子
+	CertFile      string   // 自签 ECDSA P-256 证书路径
+	KeyFile       string   // 自签 ECDSA P-256 私钥路径
+	Token         string   // 32-64 字节 base64url 认证密钥（单 Token 兼容）
+	Tokens        []string // 多 Token 列表（可选，支持全部服务端 Token 鉴权）
+	ObfsKey       string   // 16-32 字节 base64url 混淆种子
 	DialTimeout   time.Duration
 	IdleTimeout   time.Duration
 	MaxSessions   int
@@ -53,19 +54,25 @@ type ServerConfig struct {
 	Downloaded    *atomic.Int64 // 与主服务端共享的累计下载字节
 }
 
+type tokenAuthEntry struct {
+	token    []byte
+	hsCipher *handshakeCipher
+}
+
 // Server 为 TXPulse 协议 UDP 服务端，支持单端口与原生无 iptables 多端口跳跃。
 type Server struct {
-	cfg      ServerConfig
-	token    []byte
-	obfsKey  []byte
-	hsCipher *handshakeCipher
-	certDER  []byte
-	privKey  *ecdsa.PrivateKey
-	replay   *replayFilter
+	cfg        ServerConfig
+	authTokens []tokenAuthEntry
+	obfsKey    []byte
+	certDER    []byte
+	privKey    *ecdsa.PrivateKey
+	replay     *replayFilter
 
-	mu       sync.RWMutex
-	sessions map[uint64]*Session
-	slots    chan struct{}
+	mu         sync.RWMutex
+	sessions   map[uint64]*Session
+	slots      chan struct{}
+	hsSem      chan struct{}
+	udpDialSem chan struct{}
 
 	// 若未外部传入计数器，使用内置原子计数
 	localActive     atomic.Int64
@@ -117,13 +124,26 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.Dialer == nil {
 		return nil, errors.New("txpulse: target dialer required")
 	}
-	token, obfs, err := DecodeKeyMaterial(cfg.Token, cfg.ObfsKey)
-	if err != nil {
-		return nil, err
+	rawTokens := append([]string(nil), cfg.Tokens...)
+	if len(rawTokens) == 0 && cfg.Token != "" {
+		rawTokens = []string{cfg.Token}
 	}
-	hs, err := newHandshakeCipher(token, obfs)
-	if err != nil {
-		return nil, err
+	if len(rawTokens) == 0 {
+		return nil, errors.New("txpulse: token required")
+	}
+	var obfs []byte
+	authEntries := make([]tokenAuthEntry, 0, len(rawTokens))
+	for _, rt := range rawTokens {
+		tokBytes, ob, err := DecodeKeyMaterial(rt, cfg.ObfsKey)
+		if err != nil {
+			return nil, err
+		}
+		obfs = ob
+		hs, err := newHandshakeCipher(tokBytes, ob)
+		if err != nil {
+			return nil, err
+		}
+		authEntries = append(authEntries, tokenAuthEntry{token: tokBytes, hsCipher: hs})
 	}
 	certDER, priv, err := LoadSelfSignedECDSA(cfg.CertFile, cfg.KeyFile)
 	if err != nil {
@@ -147,15 +167,16 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		}
 	}
 	s := &Server{
-		cfg:      cfg,
-		token:    token,
-		obfsKey:  obfs,
-		hsCipher: hs,
-		certDER:  certDER,
-		privKey:  priv,
-		replay:   newReplayFilter(),
-		sessions: make(map[uint64]*Session, 64),
-		slots:    make(chan struct{}, cfg.MaxStreams),
+		cfg:        cfg,
+		authTokens: authEntries,
+		obfsKey:    obfs,
+		certDER:    certDER,
+		privKey:    priv,
+		replay:     newReplayFilter(),
+		sessions:   make(map[uint64]*Session, 64),
+		slots:      make(chan struct{}, cfg.MaxStreams),
+		hsSem:      make(chan struct{}, 64),
+		udpDialSem: make(chan struct{}, 64),
 	}
 	if s.cfg.Active == nil {
 		s.cfg.Active = &s.localActive
@@ -297,10 +318,17 @@ func (s *Server) readLoop(ctx context.Context, conn *net.UDPConn) {
 		}
 		switch hdr.Type {
 		case PktClientHello:
-			// 复制握手包并异步处理，避免 ECDSA 签名短暂阻塞数据转发循环
-			cp := make([]byte, n)
-			copy(cp, pkt)
-			go s.handleClientHello(ctx, cp, hdr, aad, src, conn)
+			// 有界信号量控制并发握手数（防随机前缀命中或洪泛创建无界协程）
+			select {
+			case s.hsSem <- struct{}{}:
+				cp := make([]byte, n)
+				copy(cp, pkt)
+				go func(p []byte, h PacketHeader, a [16]byte, raddr *net.UDPAddr) {
+					defer func() { <-s.hsSem }()
+					s.handleClientHello(ctx, p, h, a, raddr, conn)
+				}(cp, hdr, aad, src)
+			default:
+			}
 		case PktData:
 			s.mu.RLock()
 			sess := s.sessions[hdr.SessionID]
@@ -320,8 +348,20 @@ func (s *Server) handleClientHello(ctx context.Context, pkt []byte, hdr PacketHe
 	if hdr.Flags != 0 || hdr.SessionID != 0 {
 		return
 	}
-	plain, err := s.hsCipher.open(pkt, hdr, aad)
-	if err != nil {
+	var plain []byte
+	var matchedAuth tokenAuthEntry
+	var openErr error
+	for _, ae := range s.authTokens {
+		p, err := ae.hsCipher.open(pkt, hdr, aad)
+		if err == nil {
+			plain = p
+			matchedAuth = ae
+			openErr = nil
+			break
+		}
+		openErr = err
+	}
+	if openErr != nil || plain == nil {
 		return // Token / AEAD 校验失败：静默丢弃
 	}
 	ch, err := decodeClientHello(plain)
@@ -344,10 +384,21 @@ func (s *Server) handleClientHello(ctx context.Context, pkt []byte, hdr PacketHe
 		return
 	}
 
+	var evicted *Session
 	s.mu.Lock()
 	if len(s.sessions) >= s.cfg.MaxSessions {
-		s.mu.Unlock()
-		return
+		// 优先淘汰尚未收到任何客户端数据确认的半开会话，防止伪造源 IP 或弱网重试占满会话表
+		for id, cur := range s.sessions {
+			if cur.IsUnconfirmed() {
+				delete(s.sessions, id)
+				evicted = cur
+				break
+			}
+		}
+		if len(s.sessions) >= s.cfg.MaxSessions {
+			s.mu.Unlock()
+			return
+		}
 	}
 	var sid uint64
 	for {
@@ -357,12 +408,15 @@ func (s *Server) handleClientHello(ctx context.Context, pkt []byte, hdr PacketHe
 		}
 	}
 	s.mu.Unlock()
+	if evicted != nil {
+		_ = evicted.Close()
+	}
 
 	var sPubArr [32]byte
 	copy(sPubArr[:], sPriv.PublicKey().Bytes())
 	serverCaps := CapHyBBR | CapUDPFrag
 	transcript := computeTranscriptHash(ch.ClientPub[:], ch.ClientNonce[:], sPubArr[:], sid, serverCaps, s.cfg.MaxBPS)
-	sk, err := deriveSessionKeys(dhSecret, s.token, transcript)
+	sk, err := deriveSessionKeys(dhSecret, matchedAuth.token, transcript)
 	if err != nil {
 		return
 	}
@@ -445,7 +499,7 @@ func (s *Server) handleClientHello(ctx context.Context, pkt []byte, hdr PacketHe
 		SessionID: sid,
 		PktNum:    hdr.PktNum, // 回显客户端握手序号便于匹配
 	}
-	shWire := s.hsCipher.seal(s.obfsKey, shHdr, shPlain)
+	shWire := matchedAuth.hsCipher.seal(s.obfsKey, shHdr, shPlain)
 	_, _ = sock.WriteToUDP(shWire, src)
 }
 
@@ -500,13 +554,18 @@ func (s *Server) serveStream(ctx context.Context, sess *Session, st *Stream, tar
 	})
 	defer stop()
 
+	var lastActive atomic.Int64
+	lastActive.Store(time.Now().UnixNano())
+
 	upDone := make(chan struct{})
 	go func() {
 		defer close(upDone)
 		buf := make([]byte, 64<<10)
 		for {
+			_ = st.SetReadDeadline(time.Now().Add(s.cfg.IdleTimeout))
 			n, rerr := st.Read(buf)
 			if n > 0 {
+				lastActive.Store(time.Now().UnixNano())
 				if s.cfg.UpLimit != nil {
 					if err := s.cfg.UpLimit.Wait(ctx, n); err != nil {
 						_ = upstream.Close()
@@ -518,9 +577,14 @@ func (s *Server) serveStream(ctx context.Context, sess *Session, st *Stream, tar
 					_ = st.Close()
 					return
 				}
+				lastActive.Store(time.Now().UnixNano())
 				s.cfg.Uploaded.Add(int64(n))
 			}
 			if rerr != nil {
+				var ne net.Error
+				if errors.As(rerr, &ne) && ne.Timeout() && ctx.Err() == nil && time.Since(time.Unix(0, lastActive.Load())) < s.cfg.IdleTimeout {
+					continue
+				}
 				if tcp, ok := upstream.(*net.TCPConn); ok && rerr == io.EOF {
 					_ = tcp.CloseWrite()
 				} else {
@@ -536,6 +600,7 @@ func (s *Server) serveStream(ctx context.Context, sess *Session, st *Stream, tar
 		_ = upstream.SetReadDeadline(time.Now().Add(s.cfg.IdleTimeout))
 		n, rerr := upstream.Read(downBuf)
 		if n > 0 {
+			lastActive.Store(time.Now().UnixNano())
 			if s.cfg.DownLimit != nil {
 				if err := s.cfg.DownLimit.Wait(ctx, n); err != nil {
 					break
@@ -544,9 +609,14 @@ func (s *Server) serveStream(ctx context.Context, sess *Session, st *Stream, tar
 			if _, werr := st.Write(downBuf[:n]); werr != nil {
 				break
 			}
+			lastActive.Store(time.Now().UnixNano())
 			s.cfg.Downloaded.Add(int64(n))
 		}
 		if rerr != nil {
+			var ne net.Error
+			if errors.As(rerr, &ne) && ne.Timeout() && ctx.Err() == nil && time.Since(time.Unix(0, lastActive.Load())) < s.cfg.IdleTimeout {
+				continue
+			}
 			if rerr == io.EOF {
 				_ = st.CloseWrite()
 			}
@@ -556,108 +626,161 @@ func (s *Server) serveStream(ctx context.Context, sess *Session, st *Stream, tar
 
 	select {
 	case <-upDone:
-	case <-time.After(3 * time.Second):
+	case <-time.After(30 * time.Second):
 		_ = upstream.Close()
 	case <-ctx.Done():
 	}
 }
 
 type serverUDPFlow struct {
-	conn   *net.UDPConn
+	sendCh chan []byte
 	cancel context.CancelFunc
+	connMu sync.Mutex
+	conn   *net.UDPConn
 	once   sync.Once
 }
 
 func (f *serverUDPFlow) close() {
 	f.once.Do(func() {
 		f.cancel()
-		_ = f.conn.Close()
+		f.connMu.Lock()
+		c := f.conn
+		f.connMu.Unlock()
+		if c != nil {
+			_ = c.Close()
+		}
 	})
 }
 
+// serveUDP 非阻塞地将 UDP 负载投递至对应关联流的异步工作协程，
+// 绝不在 Server.readLoop 收包主循环中同步阻塞 DNS 解析或带宽限速休眠。
 func (s *Server) serveUDP(ctx context.Context, sess *Session, mu *sync.Mutex, flows map[uint32]*serverUDPFlow, udpSessID uint32, target string, payload []byte) {
+	cp := make([]byte, len(payload))
+	copy(cp, payload)
+
 	mu.Lock()
 	flow := flows[udpSessID]
-	mu.Unlock()
-
 	if flow == nil {
-		if target == "" {
+		if target == "" || len(flows) >= 256 {
+			mu.Unlock()
 			return
 		}
 		host, portStr, err := net.SplitHostPort(target)
 		port, pe := strconv.Atoi(portStr)
 		if err != nil || pe != nil || port < 1 || port > 65535 || host == "" {
-			return
-		}
-		rctx, rcancel := context.WithTimeout(ctx, s.cfg.DialTimeout)
-		ips, status := s.cfg.Dialer.ResolveTarget(rctx, host, target)
-		rcancel()
-		if status != 0 || len(ips) == 0 {
-			return
-		}
-		uc, err := s.cfg.Dialer.DialTargetUDP(ips[0], port)
-		if err != nil {
+			mu.Unlock()
 			return
 		}
 		fctx, fcancel := context.WithCancel(ctx)
-		nf := &serverUDPFlow{conn: uc, cancel: fcancel}
+		nf := &serverUDPFlow{
+			sendCh: make(chan []byte, 128),
+			cancel: fcancel,
+		}
+		nf.sendCh <- cp
+		flows[udpSessID] = nf
+		mu.Unlock()
 
+		go s.runServerUDPFlow(fctx, sess, mu, flows, udpSessID, host, target, port, nf)
+		return
+	}
+	mu.Unlock()
+
+	select {
+	case flow.sendCh <- cp:
+	default:
+	}
+}
+
+func (s *Server) runServerUDPFlow(fctx context.Context, sess *Session, mu *sync.Mutex, flows map[uint32]*serverUDPFlow, udpSessID uint32, host, target string, port int, nf *serverUDPFlow) {
+	cleanup := func() {
 		mu.Lock()
-		if existing, ok := flows[udpSessID]; ok {
-			mu.Unlock()
-			nf.close()
-			flow = existing
-		} else {
-			if len(flows) >= 256 {
-				mu.Unlock()
-				nf.close()
+		if flows[udpSessID] == nf {
+			delete(flows, udpSessID)
+		}
+		mu.Unlock()
+		sess.ClearUDPTarget(udpSessID)
+		nf.close()
+	}
+
+	select {
+	case s.udpDialSem <- struct{}{}:
+	case <-fctx.Done():
+		cleanup()
+		return
+	}
+	rctx, rcancel := context.WithTimeout(fctx, s.cfg.DialTimeout)
+	ips, status := s.cfg.Dialer.ResolveTarget(rctx, host, target)
+	rcancel()
+	<-s.udpDialSem
+	if status != 0 || len(ips) == 0 || fctx.Err() != nil {
+		cleanup()
+		return
+	}
+	uc, err := s.cfg.Dialer.DialTargetUDP(ips[0], port)
+	if err != nil {
+		cleanup()
+		return
+	}
+	nf.connMu.Lock()
+	nf.conn = uc
+	nf.connMu.Unlock()
+	if fctx.Err() != nil {
+		cleanup()
+		return
+	}
+
+	s.cfg.Active.Add(1)
+	defer s.cfg.Active.Add(-1)
+	defer cleanup()
+
+	var lastActive atomic.Int64
+	lastActive.Store(time.Now().UnixNano())
+
+	// 异步上行发送协程
+	go func() {
+		for {
+			select {
+			case pkt := <-nf.sendCh:
+				lastActive.Store(time.Now().UnixNano())
+				if s.cfg.UpLimit != nil {
+					if err := s.cfg.UpLimit.Wait(fctx, len(pkt)); err != nil {
+						nf.close()
+						return
+					}
+				}
+				_ = uc.SetWriteDeadline(time.Now().Add(10 * time.Second))
+				if _, err := uc.Write(pkt); err == nil {
+					s.cfg.Uploaded.Add(int64(len(pkt)))
+				}
+			case <-fctx.Done():
 				return
 			}
-			flows[udpSessID] = nf
-			mu.Unlock()
-			flow = nf
-			go func() {
-				s.cfg.Active.Add(1)
-				defer s.cfg.Active.Add(-1)
-				defer func() {
-					mu.Lock()
-					if flows[udpSessID] == nf {
-						delete(flows, udpSessID)
-					}
-					mu.Unlock()
-					nf.close()
-				}()
-				buf := make([]byte, maxUDPDatagramSize)
-				for {
-					_ = uc.SetReadDeadline(time.Now().Add(s.cfg.IdleTimeout))
-					n, err := uc.Read(buf)
-					if err != nil {
-						return
-					}
-					if fctx.Err() != nil || !sess.Alive() {
-						return
-					}
-					if s.cfg.DownLimit != nil {
-						if err := s.cfg.DownLimit.Wait(fctx, n); err != nil {
-							return
-						}
-					}
-					if err := sess.SendUDPFromServer(udpSessID, buf[:n]); err != nil {
-						return
-					}
-					s.cfg.Downloaded.Add(int64(n))
-				}
-			}()
 		}
-	}
+	}()
 
-	if s.cfg.UpLimit != nil {
-		if err := s.cfg.UpLimit.Wait(ctx, len(payload)); err != nil {
+	buf := make([]byte, maxUDPDatagramSize)
+	for {
+		_ = uc.SetReadDeadline(time.Now().Add(s.cfg.IdleTimeout))
+		n, err := uc.Read(buf)
+		if err != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() && fctx.Err() == nil && time.Since(time.Unix(0, lastActive.Load())) < s.cfg.IdleTimeout {
+				continue
+			}
 			return
 		}
-	}
-	_ = flow.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-	if _, err := flow.conn.Write(payload); err == nil {
-		s.cfg.Uploaded.Add(int64(len(payload)))
+		if fctx.Err() != nil || !sess.Alive() {
+			return
+		}
+		lastActive.Store(time.Now().UnixNano())
+		if s.cfg.DownLimit != nil {
+			if err := s.cfg.DownLimit.Wait(fctx, n); err != nil {
+				return
+			}
+		}
+		if err := sess.SendUDPFromServer(udpSessID, buf[:n]); err != nil {
+			return
+		}
+		s.cfg.Downloaded.Add(int64(n))
 	}
 }

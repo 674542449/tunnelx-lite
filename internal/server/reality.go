@@ -90,39 +90,59 @@ func (c *peekConn) Unwrap() net.Conn {
 	return nil
 }
 
-// peekClientHelloSNI 零破坏地预读首条 TLS ClientHello 记录并提取小写 SNI（用于同端口分流）。
-// 若非 TLS 握手包，立刻返回空 SNI 与包含已读字节的 peekConn，交由主 HTTP/TLS 处理器处理。
+// peekClientHelloSNI 零破坏地预读 TLS ClientHello（支持跨多条 TLS Handshake 记录重组）并提取小写 SNI。
+// 若非 TLS 握手包，立刻返回空 SNI 与包含已读字节的 peekConn，交由主 HTTP/TLS 处理器处理；
+// 若在预读完整 ClientHello 前发生超时或半开断开，直接返回错误关闭连接，防止慢速连接或分片探测绕过 REALITY 伪装暴露主节点证书。
 func peekClientHelloSNI(c net.Conn, timeout time.Duration) (string, *peekConn, error) {
 	_ = c.SetReadDeadline(time.Now().Add(timeout))
 	defer c.SetReadDeadline(time.Time{})
 
 	var hdr [5]byte
-	n, err := io.ReadFull(c, hdr[:])
-	if err != nil {
-		if n > 0 {
-			return "", &peekConn{Conn: c, buf: append([]byte(nil), hdr[:n]...)}, nil
-		}
+	if _, err := io.ReadFull(c, hdr[:]); err != nil {
 		return "", nil, err
 	}
-	// 非 TLS 握手记录（0x16 0x03 ...）或长度异常，直接交主服务器处理
+	// 非 TLS 握手记录（0x16 0x03 ...），直接交主服务器处理（如明文 HTTP 探针）
 	if hdr[0] != 0x16 || hdr[1] != 0x03 || hdr[2] > 0x04 {
 		return "", &peekConn{Conn: c, buf: append([]byte(nil), hdr[:]...)}, nil
 	}
 	recLen := int(binary.BigEndian.Uint16(hdr[3:5]))
-	if recLen < 42 || recLen > 16384 {
+	if recLen == 0 || recLen > 16384 {
 		return "", &peekConn{Conn: c, buf: append([]byte(nil), hdr[:]...)}, nil
 	}
-	full := make([]byte, 5+recLen)
-	copy(full[:5], hdr[:])
-	m, err := io.ReadFull(c, full[5:])
-	if err != nil {
-		if m > 0 {
-			return "", &peekConn{Conn: c, buf: full[:5+m]}, nil
+
+	rawBuf := make([]byte, 0, 5+recLen)
+	hsBuf := make([]byte, 0, recLen)
+	for records := 0; records < 8; records++ {
+		off := len(rawBuf)
+		rawBuf = append(rawBuf, hdr[:]...)
+		rawBuf = append(rawBuf, make([]byte, recLen)...)
+		body := rawBuf[off+5:]
+		if _, err := io.ReadFull(c, body); err != nil {
+			return "", nil, err
 		}
-		return "", nil, err
+		hsBuf = append(hsBuf, body...)
+		if len(hsBuf) >= 4 {
+			if hsBuf[0] != 0x01 {
+				return "", &peekConn{Conn: c, buf: rawBuf}, nil
+			}
+			hsLen := int(hsBuf[1])<<16 | int(hsBuf[2])<<8 | int(hsBuf[3])
+			if hsLen <= 0 || hsLen > 16384 {
+				return "", &peekConn{Conn: c, buf: rawBuf}, nil
+			}
+			if len(hsBuf) >= 4+hsLen {
+				return extractClientHelloSNI(hsBuf[:4+hsLen]), &peekConn{Conn: c, buf: rawBuf}, nil
+			}
+		}
+		if _, err := io.ReadFull(c, hdr[:]); err != nil {
+			return "", nil, err
+		}
+		recLen = int(binary.BigEndian.Uint16(hdr[3:5]))
+		if hdr[0] != 0x16 || hdr[1] != 0x03 || hdr[2] > 0x04 || recLen == 0 || recLen > 16384 || len(hsBuf)+recLen > 16384 {
+			rawBuf = append(rawBuf, hdr[:]...)
+			return "", &peekConn{Conn: c, buf: rawBuf}, nil
+		}
 	}
-	sni := extractClientHelloSNI(full[5:])
-	return sni, &peekConn{Conn: c, buf: full}, nil
+	return "", &peekConn{Conn: c, buf: rawBuf}, nil
 }
 
 func extractClientHelloSNI(hs []byte) string {
@@ -202,7 +222,7 @@ type chanListener struct {
 func newChanListener(addr net.Addr) *chanListener {
 	return &chanListener{
 		addr:   addr,
-		conns:  make(chan net.Conn, 128),
+		conns:  make(chan net.Conn, 512),
 		closed: make(chan struct{}),
 	}
 }
@@ -211,6 +231,9 @@ func (l *chanListener) Push(c net.Conn) {
 	select {
 	case l.conns <- c:
 	case <-l.closed:
+		_ = c.Close()
+	default:
+		// 极端洪泛时丢弃超额待握手连接，防止嗅探协程无限阻塞堆积
 		_ = c.Close()
 	}
 }

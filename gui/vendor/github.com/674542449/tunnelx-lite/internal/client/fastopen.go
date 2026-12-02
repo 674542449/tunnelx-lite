@@ -51,10 +51,11 @@ func (m *Mux) OpenTCPFast(ctx context.Context, target string) (*Tunnel, error) {
 	reader, writer := io.Pipe()
 	r.Body = reader
 	r.ContentLength = -1
-	live, cancelLive := context.WithCancel(ctx)
+	live, cancelLive := context.WithCancel(context.Background())
 	r = r.WithContext(live)
 	body := &pendingBody{ready: make(chan struct{})}
 	cleanup := func() { cancelLive(); writer.Close(); reader.Close() }
+	stopCaller := context.AfterFunc(ctx, cleanup)
 	carrier := m.h2CarrierID(h)
 	go func() {
 		timeout := time.AfterFunc(m.Config.Timeout(), func() {
@@ -63,6 +64,7 @@ func (m *Mux) OpenTCPFast(ctx context.Context, target string) (*Tunnel, error) {
 		})
 		res, e := h.RoundTrip(r)
 		timeout.Stop()
+		stopCaller()
 		if e == nil {
 			if e = checkResponse(res, false); e != nil {
 				res.Body.Close()

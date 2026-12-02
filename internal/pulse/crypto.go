@@ -61,7 +61,7 @@ const (
 	// 时间戳允许偏差（±120 秒），兼顾移动设备时钟漂移与防重放。
 	maxClockSkew = 120
 	replayTTL    = 240 * time.Second
-	maxReplayCap = 16384
+	maxReplayCap = 65536
 )
 
 // PacketHeader 为解掩码后的 16 字节报文头。
@@ -399,7 +399,7 @@ func decodeClientHello(b []byte) (clientHelloPayload, error) {
 	p.DesiredDownBPS = binary.BigEndian.Uint64(b[62:70])
 	p.DesiredUpBPS = binary.BigEndian.Uint64(b[70:78])
 	padLen := int(binary.BigEndian.Uint16(b[78:80]))
-	if 80+padLen != len(b) {
+	if padLen < 32 || 80+padLen != len(b) {
 		return p, errors.New("txpulse: invalid ClientHello padding")
 	}
 	return p, nil
@@ -580,8 +580,9 @@ func (f *replayFilter) CheckAndAdd(nonce [16]byte, ts int64) bool {
 		}
 		f.lastGC = now
 		if len(f.seen) >= maxReplayCap {
-			// 极端 DoS 场景下淘汰最旧一批，防止内存无界增长
-			clear(f.seen)
+			// 绝不清空仍在 ±120s 有效窗内的已见 Nonce（否则审查者可趁全清瞬间重放握手包）；
+			// 超出 65536/240s 的异常握手洪泛直接拒绝，保障防重放窗口 100% 严密。
+			return false
 		}
 	}
 	if _, dup := f.seen[nonce]; dup {

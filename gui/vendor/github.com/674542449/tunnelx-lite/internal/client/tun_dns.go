@@ -119,6 +119,7 @@ func (p *Proxy) storeDNSCache(q dnsmessage.Question, answer []byte) {
 	if !p.dnsCacheEnabled.Load() || len(answer) < 12 {
 		return
 	}
+	answer = capDNSTTL(answer, 240)
 	ttl := extractMinTTL(answer)
 	if ttl <= 0 {
 		return
@@ -163,7 +164,38 @@ func extractMinTTL(answer []byte) time.Duration {
 	if minTTL < 15 {
 		minTTL = 15
 	}
+	if minTTL > 240 {
+		minTTL = 240
+	}
 	return time.Duration(minTTL) * time.Second
+}
+
+func capDNSTTL(answer []byte, maxTTL uint32) []byte {
+	var msg dnsmessage.Message
+	if msg.Unpack(answer) != nil {
+		return answer
+	}
+	changed := false
+	for i := range msg.Answers {
+		if msg.Answers[i].Header.TTL > maxTTL {
+			msg.Answers[i].Header.TTL = maxTTL
+			changed = true
+		}
+	}
+	for i := range msg.Authorities {
+		if msg.Authorities[i].Header.TTL > maxTTL {
+			msg.Authorities[i].Header.TTL = maxTTL
+			changed = true
+		}
+	}
+	if !changed {
+		return answer
+	}
+	packed, err := msg.Pack()
+	if err != nil {
+		return answer
+	}
+	return packed
 }
 
 // recordDNSAnswers remembers IP -> domain mappings from DNS responses so TUN
@@ -189,20 +221,30 @@ func (p *Proxy) recordDNSAnswers(qname string, answer []byte) {
 	if len(ips) == 0 {
 		return
 	}
-	exp := time.Now().Add(5 * time.Minute)
+	exp := time.Now().Add(15 * time.Minute)
 	p.revDNSMu.Lock()
 	if p.revDNS == nil {
 		p.revDNS = make(map[netip.Addr]revDNSEntry)
 	}
-	if len(p.revDNS) >= 4096 {
+	if len(p.revDNS) >= 8192 {
 		now := time.Now()
 		for k, v := range p.revDNS {
 			if now.After(v.expires) {
 				delete(p.revDNS, k)
 			}
 		}
-		if len(p.revDNS) >= 4096 {
-			clear(p.revDNS)
+		if len(p.revDNS) >= 8192 {
+			cutoff := now.Add(7 * time.Minute)
+			removed := 0
+			for k, v := range p.revDNS {
+				if v.expires.Before(cutoff) || removed < 1024 {
+					delete(p.revDNS, k)
+					removed++
+					if len(p.revDNS) < 7168 {
+						break
+					}
+				}
+			}
 		}
 	}
 	for _, ip := range ips {
@@ -274,12 +316,14 @@ func (p *Proxy) resolveDNSLive(ctx context.Context, h dnsmessage.Header, q dnsme
 	if r := p.getRouter(); r != nil {
 		if r.IsLocalOrPrivateDomain(qname) {
 			if ans := p.queryDirectDNS(ctx, h, q, query, true); len(ans) > 0 {
+				ans = capDNSTTL(ans, 240)
 				p.recordDNSAnswers(qname, ans)
 				p.storeDNSCache(q, ans)
 				return ans
 			}
 		} else if r.IsDomesticDomain(qname) {
 			if ans := p.queryDirectDNS(ctx, h, q, query, false); len(ans) > 0 {
+				ans = capDNSTTL(ans, 240)
 				p.recordDNSAnswers(qname, ans)
 				p.storeDNSCache(q, ans)
 				return ans
@@ -292,12 +336,14 @@ func (p *Proxy) resolveDNSLive(ctx context.Context, h dnsmessage.Header, q dnsme
 			remoteAns := p.exchangeDNSWith(ctx, query, p.queryResolver)
 			if len(remoteAns) > 0 && p.getDNSConfig().Enabled && p.allAnswersAreCN(remoteAns) {
 				if domAns := p.queryDomesticUpstreams(ctx, h, q, query); len(domAns) > 0 && p.allAnswersAreCN(domAns) {
+					domAns = capDNSTTL(domAns, 240)
 					p.recordDNSAnswers(qname, domAns)
 					p.storeDNSCache(q, domAns)
 					return domAns
 				}
 			}
 			if len(remoteAns) > 0 {
+				remoteAns = capDNSTTL(remoteAns, 240)
 				p.recordDNSAnswers(qname, remoteAns)
 				p.storeDNSCache(q, remoteAns)
 			}
@@ -306,6 +352,7 @@ func (p *Proxy) resolveDNSLive(ctx context.Context, h dnsmessage.Header, q dnsme
 	}
 	answer := p.exchangeDNSWith(ctx, query, p.queryResolver)
 	if len(answer) > 0 {
+		answer = capDNSTTL(answer, 240)
 		p.recordDNSAnswers(qname, answer)
 		p.storeDNSCache(q, answer)
 	}
@@ -576,19 +623,21 @@ type dnsPackets struct {
 func (p *Proxy) dnsUDP(ctx context.Context) *dnsPackets {
 	live, cancel := context.WithCancel(ctx)
 	flowFrom(ctx).openedOn(&Tunnel{transport: "h2_dns"})
-	return &dnsPackets{live, cancel, p, make(chan []byte, 16), make(chan struct{}, 16)}
+	return &dnsPackets{live, cancel, p, make(chan []byte, 64), make(chan struct{}, 64)}
 }
 func (d *dnsPackets) Send(packet []byte) error {
 	if e := d.ctx.Err(); e != nil {
 		return e
 	}
 	if _, _, e := dnsQuestion(packet); e != nil {
-		return e
+		d.proxy.Mux.Stats.UDPDropped.Add(1)
+		return nil
 	}
 	select {
 	case d.pending <- struct{}{}:
 	default:
-		return errors.New("DNS query queue full")
+		d.proxy.Mux.Stats.UDPDropped.Add(1)
+		return nil
 	}
 	query := append([]byte{}, packet...)
 	go func() {

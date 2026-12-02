@@ -20,7 +20,7 @@ const (
 	visionHeaderLen    = 5 // cmd(1) + contentLen(2) + paddingLen(2)
 	visionMaxContent   = 15360
 	visionMaxBlockSize = 16384 // Fits inside a single TLS 1.3 record (<= 16 KiB plaintext).
-	visionMaxFilterPkt = 8     // Give up filtering after 8 chunks if TLS 1.3 handshake not seen.
+	visionMaxFilterPkt = 16    // Give up filtering after 16 chunks if TLS 1.3 handshake not completed.
 )
 
 // RFC 8446 Section 4.1.3 SHA-256("HelloRetryRequest") magic ServerHello random.
@@ -58,8 +58,23 @@ func (c *ExactRecordConn) Raw() net.Conn { return c.Conn }
 
 // RawTCP returns the unwrapped *net.TCPConn when available.
 func (c *ExactRecordConn) RawTCP() *net.TCPConn {
-	tcp, _ := c.Conn.(*net.TCPConn)
-	return tcp
+	type unwrapper interface{ Unwrap() net.Conn }
+	cur := c.Conn
+	for cur != nil {
+		if tcp, ok := cur.(*net.TCPConn); ok {
+			return tcp
+		}
+		u, ok := cur.(unwrapper)
+		if !ok {
+			break
+		}
+		next := u.Unwrap()
+		if next == nil || next == cur {
+			break
+		}
+		cur = next
+	}
+	return nil
 }
 
 func (c *ExactRecordConn) Read(p []byte) (int, error) {
@@ -98,6 +113,7 @@ func (c *ExactRecordConn) Read(p []byte) (int, error) {
 type VisionState struct {
 	clientHello13 atomic.Bool
 	serverHello13 atomic.Bool
+	clientDirect  atomic.Bool
 	notTLS13      atomic.Bool
 }
 
@@ -190,6 +206,19 @@ func InspectClientHello(b []byte) (matched, definite bool) {
 // (supported_versions == 0x0304). If the ServerHello is a HelloRetryRequest,
 // hrr is true (caller should stay in Vision filtering for the second handshake).
 func InspectServerHello(b []byte) (matched, hrr, definite bool) {
+	// Skip optional leading TLS 1.3 Dummy ChangeCipherSpec record (0x14 0x03 0x01..0x03 0x00 0x01 0x01).
+	if len(b) >= 1 && b[0] == 0x14 {
+		if len(b) < 6 {
+			if len(b) >= 2 && b[1] != 0x03 {
+				return false, false, true
+			}
+			return false, false, false
+		}
+		if b[1] != 0x03 || b[2] > 0x03 || b[3] != 0x00 || b[4] != 0x01 || b[5] != 0x01 {
+			return false, false, true
+		}
+		b = b[6:]
+	}
 	if len(b) < 5 {
 		if len(b) >= 1 && b[0] != 0x16 {
 			return false, false, true
@@ -488,9 +517,11 @@ func (w *VisionWriter) Write(p []byte) (int, error) {
 						w.state.notTLS13.Store(true)
 						cmd = VisionCmdEnd
 					}
-				} else if len(w.helloBuf) == 0 && len(p) < 4096 {
-					w.helloBuf = append([]byte(nil), p...)
-				} else if len(w.helloBuf) >= 16384 {
+				} else if len(sample) <= 16389 {
+					if len(w.helloBuf) == 0 {
+						w.helloBuf = append([]byte(nil), p...)
+					}
+				} else {
 					w.inspected = true
 					w.helloBuf = nil
 					w.state.notTLS13.Store(true)
@@ -511,9 +542,11 @@ func (w *VisionWriter) Write(p []byte) (int, error) {
 							cmd = VisionCmdEnd
 						}
 					}
-				} else if len(w.helloBuf) == 0 && len(p) < 4096 {
-					w.helloBuf = append([]byte(nil), p...)
-				} else if len(w.helloBuf) >= 16384 {
+				} else if len(sample) <= 16389 {
+					if len(w.helloBuf) == 0 {
+						w.helloBuf = append([]byte(nil), p...)
+					}
+				} else {
 					w.inspected = true
 					w.helloBuf = nil
 					w.state.notTLS13.Store(true)
@@ -526,9 +559,10 @@ func (w *VisionWriter) Write(p []byte) (int, error) {
 			w.tracker.feed(p)
 			if w.tracker.broken || w.chunks >= visionMaxFilterPkt {
 				cmd = VisionCmdEnd
-			} else if w.state.clientHello13.Load() && w.state.serverHello13.Load() && w.tracker.sawAppData && w.tracker.atBoundary() {
-				// Both sides confirmed TLS 1.3, inner encrypted 0x17 records have
-				// started, and this chunk ends on an exact inner TLS record boundary!
+			} else if w.state.clientHello13.Load() && w.state.serverHello13.Load() && w.tracker.sawAppData && w.tracker.atBoundary() && (w.isClient || w.state.clientDirect.Load()) {
+				// Both sides confirmed TLS 1.3, the server handshake flight (including
+				// Certificate) stayed padded inside outer TLS until client Finished
+				// switched direct, and this chunk ends on an exact inner TLS record boundary!
 				cmd = VisionCmdDirect
 			}
 		}
@@ -700,9 +734,11 @@ func (r *VisionReader) Read(p []byte) (int, error) {
 						r.state.notTLS13.Store(true)
 					}
 				}
-			} else if len(r.helloBuf) == 0 && len(content) < 4096 {
-				r.helloBuf = append([]byte(nil), content...)
-			} else if len(r.helloBuf) >= 16384 {
+			} else if len(sample) <= 16389 {
+				if len(r.helloBuf) == 0 {
+					r.helloBuf = append([]byte(nil), content...)
+				}
+			} else {
 				r.inspected = true
 				r.helloBuf = nil
 				r.state.notTLS13.Store(true)
@@ -717,9 +753,11 @@ func (r *VisionReader) Read(p []byte) (int, error) {
 				} else {
 					r.state.notTLS13.Store(true)
 				}
-			} else if len(r.helloBuf) == 0 && len(content) < 4096 {
-				r.helloBuf = append([]byte(nil), content...)
-			} else if len(r.helloBuf) >= 16384 {
+			} else if len(sample) <= 16389 {
+				if len(r.helloBuf) == 0 {
+					r.helloBuf = append([]byte(nil), content...)
+				}
+			} else {
 				r.inspected = true
 				r.helloBuf = nil
 				r.state.notTLS13.Store(true)
@@ -758,6 +796,9 @@ func (r *VisionReader) finishBlock() error {
 	case VisionCmdDirect:
 		if r.raw == nil {
 			return errors.New("vision direct unavailable without raw conn")
+		}
+		if !r.isClient {
+			r.state.clientDirect.Store(true)
 		}
 		r.mode.Store(int32(visionDirect))
 	case VisionCmdEnd:

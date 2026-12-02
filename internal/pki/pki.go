@@ -15,8 +15,33 @@ import (
 	"time"
 )
 
+func isValidPublicDNSName(s string) bool {
+	if len(s) < 1 || len(s) > 253 || s[0] == '.' || s[len(s)-1] == '.' {
+		return false
+	}
+	labelLen := 0
+	dots := 0
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if ch == '.' {
+			if labelLen == 0 || labelLen > 63 || s[i-1] == '-' {
+				return false
+			}
+			labelLen = 0
+			dots++
+			continue
+		}
+		isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+		if !isAlphaNum && (ch != '-' || labelLen == 0) {
+			return false
+		}
+		labelLen++
+	}
+	return dots >= 1 && labelLen >= 1 && labelLen <= 63 && s[len(s)-1] != '-'
+}
+
 func ECH(publicName string) (config.ECHKey, []byte, error) {
-	if len(publicName) < 1 || len(publicName) > 253 {
+	if !isValidPublicDNSName(publicName) {
 		return config.ECHKey{}, nil, errors.New("invalid ECH public name")
 	}
 	k, e := ecdh.X25519().GenerateKey(rand.Reader)

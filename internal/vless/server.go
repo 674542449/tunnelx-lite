@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -48,12 +49,18 @@ type ServerConfig struct {
 	DialDest func(ctx context.Context, network, address string) (net.Conn, error)
 }
 
+// UnconnectedUDPDialer 为可选扩展接口：允许服务端为 XUDP (cmd=3) 创建支持 Full-Cone 多目标收发的未连接 UDP Socket。
+type UnconnectedUDPDialer interface {
+	ListenTargetUDP() (*net.UDPConn, error)
+}
+
 // Server 处理 SNI 分流后的标准 VLESS + REALITY + Vision 连接。
 type Server struct {
-	cfg   ServerConfig
-	uuid  [16]byte
-	rcfg  *reality.Config
-	slots chan struct{}
+	cfg     ServerConfig
+	uuid    [16]byte
+	rcfg    *reality.Config
+	slots   chan struct{}
+	hsSlots chan struct{}
 
 	localActive     atomic.Int64
 	localUploaded   atomic.Int64
@@ -85,10 +92,11 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 	if len(cfg.ServerNames) == 0 {
 		host, _, _ := net.SplitHostPort(cfg.Dest)
-		cfg.ServerNames = []string{host}
+		cfg.ServerNames = []string{strings.ToLower(strings.TrimSpace(host))}
 	}
 	sniMap := make(map[string]bool, len(cfg.ServerNames))
 	for _, s := range cfg.ServerNames {
+		s = strings.ToLower(strings.TrimSpace(s))
 		if s != "" {
 			sniMap[s] = true
 		}
@@ -131,10 +139,11 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 
 	s := &Server{
-		cfg:   cfg,
-		uuid:  uuidBytes,
-		rcfg:  rcfg,
-		slots: make(chan struct{}, cfg.MaxStreams),
+		cfg:     cfg,
+		uuid:    uuidBytes,
+		rcfg:    rcfg,
+		slots:   make(chan struct{}, cfg.MaxStreams),
+		hsSlots: make(chan struct{}, 128),
 	}
 	if s.cfg.Active == nil {
 		s.cfg.Active = &s.localActive
@@ -148,13 +157,32 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	return s, nil
 }
 
-// StartDetect 启动 REALITY 官方目标站点握手后记录长度探测（不阻塞服务启动）。
+// StartDetect 启动 REALITY 官方目标站点握手后记录长度探测（若开机瞬间网络未就绪，后台自动退避重试）。
 func (s *Server) StartDetect() {
-	go reality.DetectPostHandshakeRecordsLens(s.rcfg)
+	go func() {
+		reality.DetectPostHandshakeRecordsLens(s.rcfg)
+		for _, delay := range []time.Duration{6 * time.Second, 20 * time.Second, 60 * time.Second} {
+			time.Sleep(delay)
+			needRetry := false
+			for sni := range s.rcfg.ServerNames {
+				for _, alpn := range []string{"0", "1", "2"} {
+					if _, ok := reality.GlobalPostHandshakeRecordsLens.Load(s.rcfg.Dest + " " + sni + " " + alpn); !ok {
+						needRetry = true
+						break
+					}
+				}
+			}
+			if !needRetry {
+				return
+			}
+			reality.DetectPostHandshakeRecordsLens(s.rcfg)
+		}
+	}()
 }
 
 // MatchSNI 检查入站 TLS ClientHello SNI 是否属于本 REALITY 服务端。
 func (s *Server) MatchSNI(sni string) bool {
+	sni = strings.ToLower(strings.TrimSpace(sni))
 	if sni == "" {
 		return false
 	}
@@ -163,9 +191,17 @@ func (s *Server) MatchSNI(sni string) bool {
 
 // HandleConn 完成 REALITY 握手（非法探测自动透传至真实目标站），并处理 VLESS TCP / UDP / XUDP。
 func (s *Server) HandleConn(ctx context.Context, conn net.Conn) {
+	// 限制并发 REALITY 握手/回落连接数，防止伪造 SNI 连接洪泛放大对伪装目标网站的出站拨号
+	select {
+	case s.hsSlots <- struct{}{}:
+	default:
+		_ = conn.Close()
+		return
+	}
 	hsCtx, hsCancel := context.WithTimeout(ctx, 15*time.Second)
 	rc, err := reality.Server(hsCtx, conn, s.rcfg)
 	hsCancel()
+	<-s.hsSlots
 	if err != nil {
 		// reality.Server 已完成向真实网站的透明回落并关闭连接
 		return
@@ -257,6 +293,9 @@ func (s *Server) serveTCP(ctx context.Context, rc *reality.Conn, req *Request) {
 	})
 	defer stop()
 
+	var lastActive atomic.Int64
+	lastActive.Store(time.Now().UnixNano())
+
 	upDone := make(chan struct{})
 	go func() {
 		defer close(upDone)
@@ -266,14 +305,19 @@ func (s *Server) serveTCP(ctx context.Context, rc *reality.Conn, req *Request) {
 			if visionConn != nil && s.cfg.UpLimit == nil && visionConn.CanSpliceRead() {
 				if rawTCP, ok1 := visionConn.RawConn().(*net.TCPConn); ok1 {
 					if upTCP, ok2 := upstream.(*net.TCPConn); ok2 {
-						spliceTCP(upTCP, rawTCP, s.cfg.IdleTimeout, s.cfg.Uploaded)
-						_ = upTCP.CloseWrite()
+						if err := spliceTCP(upTCP, rawTCP, s.cfg.IdleTimeout, &lastActive, s.cfg.Uploaded); err == nil {
+							_ = upTCP.CloseWrite()
+						} else {
+							_ = upstream.Close()
+						}
 						return
 					}
 				}
 			}
+			_ = rc.SetReadDeadline(time.Now().Add(s.cfg.IdleTimeout))
 			n, rerr := clientStream.Read(buf)
 			if n > 0 {
+				lastActive.Store(time.Now().UnixNano())
 				if s.cfg.UpLimit != nil {
 					if err := s.cfg.UpLimit.Wait(ctx, n); err != nil {
 						_ = upstream.Close()
@@ -285,9 +329,14 @@ func (s *Server) serveTCP(ctx context.Context, rc *reality.Conn, req *Request) {
 					_ = clientStream.Close()
 					return
 				}
+				lastActive.Store(time.Now().UnixNano())
 				s.cfg.Uploaded.Add(int64(n))
 			}
 			if rerr != nil {
+				var ne net.Error
+				if errors.As(rerr, &ne) && ne.Timeout() && ctx.Err() == nil && time.Since(time.Unix(0, lastActive.Load())) < s.cfg.IdleTimeout {
+					continue
+				}
 				if rerr == io.EOF {
 					if tcp, ok := upstream.(*net.TCPConn); ok {
 						_ = tcp.CloseWrite()
@@ -306,8 +355,12 @@ func (s *Server) serveTCP(ctx context.Context, rc *reality.Conn, req *Request) {
 		if visionConn != nil && s.cfg.DownLimit == nil && visionConn.IsWriteDirect() {
 			if rawTCP, ok1 := visionConn.RawConn().(*net.TCPConn); ok1 {
 				if upTCP, ok2 := upstream.(*net.TCPConn); ok2 {
-					spliceTCP(rawTCP, upTCP, s.cfg.IdleTimeout, s.cfg.Downloaded)
-					_ = rawTCP.CloseWrite()
+					if err := spliceTCP(rawTCP, upTCP, s.cfg.IdleTimeout, &lastActive, s.cfg.Downloaded); err == nil {
+						_ = rawTCP.CloseWrite()
+					} else {
+						_ = upstream.Close()
+						_ = rawTCP.Close()
+					}
 					break
 				}
 			}
@@ -315,6 +368,7 @@ func (s *Server) serveTCP(ctx context.Context, rc *reality.Conn, req *Request) {
 		_ = upstream.SetReadDeadline(time.Now().Add(s.cfg.IdleTimeout))
 		n, rerr := upstream.Read(downBuf)
 		if n > 0 {
+			lastActive.Store(time.Now().UnixNano())
 			if s.cfg.DownLimit != nil {
 				if err := s.cfg.DownLimit.Wait(ctx, n); err != nil {
 					break
@@ -323,9 +377,14 @@ func (s *Server) serveTCP(ctx context.Context, rc *reality.Conn, req *Request) {
 			if _, werr := clientStream.Write(downBuf[:n]); werr != nil {
 				break
 			}
+			lastActive.Store(time.Now().UnixNano())
 			s.cfg.Downloaded.Add(int64(n))
 		}
 		if rerr != nil {
+			var ne net.Error
+			if errors.As(rerr, &ne) && ne.Timeout() && ctx.Err() == nil && time.Since(time.Unix(0, lastActive.Load())) < s.cfg.IdleTimeout {
+				continue
+			}
 			if rerr == io.EOF {
 				_ = respConn.FlushHeaderIfNeeded()
 				_ = closeWriteClient()
@@ -336,14 +395,15 @@ func (s *Server) serveTCP(ctx context.Context, rc *reality.Conn, req *Request) {
 
 	select {
 	case <-upDone:
-	case <-time.After(3 * time.Second):
+	case <-time.After(30 * time.Second):
 		_ = upstream.Close()
 	case <-ctx.Done():
 	}
 }
 
-// spliceTCP 在 Linux 上通过 (*net.TCPConn).ReadFrom 触发内核态 splice(2) 零拷贝直通。
-func spliceTCP(dst, src *net.TCPConn, idle time.Duration, counter *atomic.Int64) {
+// spliceTCP 在 Linux 上通过 (*net.TCPConn).ReadFrom 触发内核态 splice(2) 零拷贝直通，
+// 并使用双向共享的 lastActive 时间戳避免大文件下载/长直播在 120s 时误杀静默方向。
+func spliceTCP(dst, src *net.TCPConn, idle time.Duration, lastActive *atomic.Int64, counter *atomic.Int64) error {
 	const chunk = 4 << 20
 	var lastDeadline time.Time
 	for {
@@ -358,39 +418,64 @@ func spliceTCP(dst, src *net.TCPConn, idle time.Duration, counter *atomic.Int64)
 		}
 		n, err := dst.ReadFrom(io.LimitReader(src, chunk))
 		if n > 0 {
+			lastActive.Store(time.Now().UnixNano())
 			counter.Add(n)
 		}
-		if err != nil || n == 0 {
-			return
+		if err != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() && idle > 0 && time.Since(time.Unix(0, lastActive.Load())) < idle {
+				lastDeadline = time.Time{}
+				continue
+			}
+			return err
+		}
+		if n == 0 {
+			return nil
 		}
 	}
 }
 
 func (s *Server) serveUDP(ctx context.Context, rc *reality.Conn, req *Request) {
-	defer rc.Close()
 	target := req.Target()
 	if target == "" {
+		_ = rc.Close()
 		return
 	}
 	dialCtx, cancel := context.WithTimeout(ctx, s.cfg.DialTimeout)
 	ips, status := s.cfg.Dialer.ResolveTarget(dialCtx, req.Host, target)
 	cancel()
 	if status != 0 || len(ips) == 0 {
+		_ = rc.Close()
 		return
 	}
 	uc, err := s.cfg.Dialer.DialTargetUDP(ips[0], int(req.Port))
 	if err != nil {
+		_ = rc.Close()
 		return
 	}
 	defer uc.Close()
 
+	respConn := &responseConn{Conn: rc}
+	var stream io.ReadWriteCloser = respConn
+	if req.Flow == FlowVision || req.Flow == FlowVisionUDP443 {
+		vc, err := NewVisionConn(respConn, rc, req.UUID)
+		if err != nil {
+			_ = rc.Close()
+			return
+		}
+		stream = vc
+	}
+	defer stream.Close()
+
 	stop := context.AfterFunc(ctx, func() {
 		_ = uc.Close()
-		_ = rc.Close()
+		_ = stream.Close()
 	})
 	defer stop()
 
-	respWritten := false
+	var lastActive atomic.Int64
+	lastActive.Store(time.Now().UnixNano())
+
 	var writeMu sync.Mutex
 	downDone := make(chan struct{})
 	go func() {
@@ -400,28 +485,23 @@ func (s *Server) serveUDP(ctx context.Context, rc *reality.Conn, req *Request) {
 			_ = uc.SetReadDeadline(time.Now().Add(s.cfg.IdleTimeout))
 			n, rerr := uc.Read(buf)
 			if rerr != nil {
+				var ne net.Error
+				if errors.As(rerr, &ne) && ne.Timeout() && ctx.Err() == nil && time.Since(time.Unix(0, lastActive.Load())) < s.cfg.IdleTimeout {
+					continue
+				}
 				return
 			}
+			lastActive.Store(time.Now().UnixNano())
 			if s.cfg.DownLimit != nil {
 				if err := s.cfg.DownLimit.Wait(ctx, n); err != nil {
 					return
 				}
 			}
+			frame := make([]byte, 2+n)
+			binary.BigEndian.PutUint16(frame[0:2], uint16(n))
+			copy(frame[2:], buf[:n])
 			writeMu.Lock()
-			var frame []byte
-			if !respWritten {
-				respWritten = true
-				frame = make([]byte, 4+n)
-				frame[0] = Version
-				frame[1] = 0
-				binary.BigEndian.PutUint16(frame[2:4], uint16(n))
-				copy(frame[4:], buf[:n])
-			} else {
-				frame = make([]byte, 2+n)
-				binary.BigEndian.PutUint16(frame[0:2], uint16(n))
-				copy(frame[2:], buf[:n])
-			}
-			_, werr := rc.Write(frame)
+			_, werr := stream.Write(frame)
 			writeMu.Unlock()
 			if werr != nil {
 				return
@@ -434,16 +514,21 @@ func (s *Server) serveUDP(ctx context.Context, rc *reality.Conn, req *Request) {
 	pktBuf := make([]byte, 65535)
 	for {
 		_ = rc.SetReadDeadline(time.Now().Add(s.cfg.IdleTimeout))
-		if _, err := io.ReadFull(rc, lenBuf[:]); err != nil {
+		if _, err := io.ReadFull(stream, lenBuf[:]); err != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() && ctx.Err() == nil && time.Since(time.Unix(0, lastActive.Load())) < s.cfg.IdleTimeout {
+				continue
+			}
 			break
 		}
 		plen := int(binary.BigEndian.Uint16(lenBuf[:]))
 		if plen == 0 {
 			continue
 		}
-		if _, err := io.ReadFull(rc, pktBuf[:plen]); err != nil {
+		if _, err := io.ReadFull(stream, pktBuf[:plen]); err != nil {
 			break
 		}
+		lastActive.Store(time.Now().UnixNano())
 		if s.cfg.UpLimit != nil {
 			if err := s.cfg.UpLimit.Wait(ctx, plen); err != nil {
 				break
@@ -459,8 +544,8 @@ func (s *Server) serveUDP(ctx context.Context, rc *reality.Conn, req *Request) {
 	<-downDone
 }
 
-// serveMux 实现 VLESS XUDP / Mux (CommandMux = 0x03)，确保启用 xtls-rprx-vision 时
-// Shadowrocket / Xray / Sing-box 通过 XUDP 发起的 UDP 流量（如 DNS、QUIC、语音）同样畅通。
+// serveMux 实现标准 Full-Cone VLESS XUDP / Mux (CommandMux = 0x03)，
+// 支持单会话多目标动态地址切换（STUN / WebRTC / QUIC / 联机游戏）与空闲超时回收。
 func (s *Server) serveMux(ctx context.Context, rc *reality.Conn, req *Request) {
 	respConn := &responseConn{Conn: rc}
 	var stream io.ReadWriteCloser = respConn
@@ -484,11 +569,49 @@ func (s *Server) serveMux(ctx context.Context, rc *reality.Conn, req *Request) {
 	)
 
 	type muxUDP struct {
-		conn   *net.UDPConn
-		cancel context.CancelFunc
-		host   string
-		port   uint16
+		conn    *net.UDPConn
+		cancel  context.CancelFunc
+		mu      sync.Mutex
+		defAddr *net.UDPAddr
+		cache   map[string]*net.UDPAddr
 	}
+
+	listenUDP := func() (*net.UDPConn, error) {
+		if ud, ok := s.cfg.Dialer.(UnconnectedUDPDialer); ok {
+			return ud.ListenTargetUDP()
+		}
+		return net.ListenUDP("udp4", nil)
+	}
+
+	resolveUDPAddr := func(u *muxUDP, host string, port uint16) (*net.UDPAddr, bool) {
+		key := net.JoinHostPort(host, strconv.Itoa(int(port)))
+		u.mu.Lock()
+		if cached, ok := u.cache[key]; ok {
+			u.defAddr = cached
+			u.mu.Unlock()
+			return cached, true
+		}
+		u.mu.Unlock()
+
+		dialCtx, cancel := context.WithTimeout(ctx, s.cfg.DialTimeout)
+		ips, st := s.cfg.Dialer.ResolveTarget(dialCtx, host, key)
+		cancel()
+		if st != 0 || len(ips) == 0 {
+			return nil, false
+		}
+		ua := &net.UDPAddr{IP: ips[0], Port: int(port)}
+		u.mu.Lock()
+		if len(u.cache) >= 64 {
+			clear(u.cache)
+		}
+		u.cache[key] = ua
+		u.defAddr = ua
+		u.mu.Unlock()
+		return ua, true
+	}
+
+	var lastActive atomic.Int64
+	lastActive.Store(time.Now().UnixNano())
 
 	var writeMu sync.Mutex
 	var mapMu sync.Mutex
@@ -523,10 +646,20 @@ func (s *Server) serveMux(ctx context.Context, rc *reality.Conn, req *Request) {
 
 	var hdr [6]byte // metaLen(2) + sid(2) + status(1) + opt(1)
 	for {
+		_ = rc.SetReadDeadline(time.Now().Add(s.cfg.IdleTimeout))
 		if _, err := io.ReadFull(stream, hdr[:]); err != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() && ctx.Err() == nil && time.Since(time.Unix(0, lastActive.Load())) < s.cfg.IdleTimeout {
+				continue
+			}
 			return
 		}
+		lastActive.Store(time.Now().UnixNano())
 		metaLen := int(binary.BigEndian.Uint16(hdr[0:2]))
+		if metaLen < 4 {
+			// 非法 metaLen 会导致后续字节错位，直接中止连接
+			return
+		}
 		sid := binary.BigEndian.Uint16(hdr[2:4])
 		status := hdr[4]
 		opt := hdr[5]
@@ -579,20 +712,19 @@ func (s *Server) serveMux(ctx context.Context, rc *reality.Conn, req *Request) {
 				writeMuxEnd(sid)
 				continue
 			}
-			dialCtx, cancel := context.WithTimeout(ctx, s.cfg.DialTimeout)
-			ips, st := s.cfg.Dialer.ResolveTarget(dialCtx, dstHost, net.JoinHostPort(dstHost, strconv.Itoa(int(dstPort))))
-			cancel()
-			if st != 0 || len(ips) == 0 {
-				writeMuxEnd(sid)
-				continue
-			}
-			uc, err := s.cfg.Dialer.DialTargetUDP(ips[0], int(dstPort))
+			uc, err := listenUDP()
 			if err != nil {
 				writeMuxEnd(sid)
 				continue
 			}
 			uctx, ucancel := context.WithCancel(ctx)
-			ent := &muxUDP{conn: uc, cancel: ucancel, host: dstHost, port: dstPort}
+			ent := &muxUDP{conn: uc, cancel: ucancel, cache: make(map[string]*net.UDPAddr, 4)}
+			if _, ok := resolveUDPAddr(ent, dstHost, dstPort); !ok {
+				ucancel()
+				_ = uc.Close()
+				writeMuxEnd(sid)
+				continue
+			}
 			mapMu.Lock()
 			if old, ok := sessions[sid]; ok {
 				old.cancel()
@@ -621,16 +753,23 @@ func (s *Server) serveMux(ctx context.Context, rc *reality.Conn, req *Request) {
 				buf := make([]byte, 65535)
 				for {
 					_ = u.conn.SetReadDeadline(time.Now().Add(s.cfg.IdleTimeout))
-					n, rerr := u.conn.Read(buf)
+					n, raddr, rerr := u.conn.ReadFromUDP(buf)
 					if rerr != nil || uctx.Err() != nil {
 						return
 					}
+					lastActive.Store(time.Now().UnixNano())
 					if s.cfg.DownLimit != nil {
 						if err := s.cfg.DownLimit.Wait(uctx, n); err != nil {
 							return
 						}
 					}
-					addrBytes, err := appendPortThenAddress(nil, u.host, u.port)
+					srcHost := ""
+					srcPort := uint16(0)
+					if raddr != nil {
+						srcHost = raddr.IP.String()
+						srcPort = uint16(raddr.Port)
+					}
+					addrBytes, err := appendPortThenAddress(nil, srcHost, srcPort)
 					if err != nil {
 						return
 					}
@@ -658,13 +797,29 @@ func (s *Server) serveMux(ctx context.Context, rc *reality.Conn, req *Request) {
 			u := sessions[sid]
 			mapMu.Unlock()
 			if u != nil {
+				var targetAddr *net.UDPAddr
+				if status == muxStatusKeep && dstHost != "" && dstPort != 0 {
+					// Full-Cone XUDP：同一 sid 在 Keep 帧中切换到新目标地址（经私网拦截与 IPv4 策略校验）
+					var ok bool
+					targetAddr, ok = resolveUDPAddr(u, dstHost, dstPort)
+					if !ok {
+						continue
+					}
+				} else {
+					u.mu.Lock()
+					targetAddr = u.defAddr
+					u.mu.Unlock()
+				}
+				if targetAddr == nil {
+					continue
+				}
 				if s.cfg.UpLimit != nil {
 					if err := s.cfg.UpLimit.Wait(ctx, len(payload)); err != nil {
 						return
 					}
 				}
 				_ = u.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-				if _, err := u.conn.Write(payload); err == nil {
+				if _, err := u.conn.WriteToUDP(payload, targetAddr); err == nil {
 					s.cfg.Uploaded.Add(int64(len(payload)))
 				}
 			}

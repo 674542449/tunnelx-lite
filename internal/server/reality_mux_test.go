@@ -275,4 +275,57 @@ func TestSamePortSNIDemuxTxliteAndRealityCoexist(t *testing.T) {
 	if err != nil || string(pbuf[:n]) != "FALLBACK_SITE_OK" {
 		t.Fatalf("fallback probe got %q err=%v", string(pbuf[:n]), err)
 	}
+
+	// 验证 D：跨 2 条 TLS Handshake 记录分片发送 ClientHello 的主动探测器同样被正确识别 SNI 并透明回落至伪装网站（绝不暴露 txlite 自签证书）
+	fragRaw, err := net.DialTimeout("tcp", sharedAddr, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fragRaw.Close()
+	fragTLS := tls.Client(&fragmentedWriteConn{Conn: fragRaw, splitAt: 24}, &tls.Config{
+		ServerName:         realitySNI,
+		InsecureSkipVerify: true,
+		MinVersion:         tls.VersionTLS13,
+	})
+	if err := fragTLS.Handshake(); err != nil {
+		t.Fatalf("fragmented ClientHello fallback handshake failed: %v", err)
+	}
+	defer fragTLS.Close()
+	if gotCN := fragTLS.ConnectionState().PeerCertificates[0].Subject.CommonName; gotCN != realitySNI {
+		t.Fatalf("fragmented ClientHello exposed wrong certificate CN=%q, want fallback %q", gotCN, realitySNI)
+	}
+	_, _ = fragTLS.Write([]byte("GET / HTTP/1.1\r\n\r\n"))
+	n, err = fragTLS.Read(pbuf)
+	if err != nil || string(pbuf[:n]) != "FALLBACK_SITE_OK" {
+		t.Fatalf("fragmented fallback read got %q err=%v", string(pbuf[:n]), err)
+	}
+}
+
+// fragmentedWriteConn 将首条 TLS ClientHello 记录（0x16）拆成两条合法的 TLS Handshake 记录分片发送，用于验证防分片绕过嗅探。
+type fragmentedWriteConn struct {
+	net.Conn
+	splitAt int
+	done    bool
+}
+
+func (f *fragmentedWriteConn) Write(b []byte) (int, error) {
+	if !f.done && len(b) > 5+f.splitAt && b[0] == 0x16 && b[1] == 0x03 {
+		recLen := int(binary.BigEndian.Uint16(b[3:5]))
+		if 5+recLen == len(b) && recLen > f.splitAt {
+			f.done = true
+			part1 := b[5 : 5+f.splitAt]
+			part2 := b[5+f.splitAt:]
+			rec1 := append([]byte{b[0], b[1], b[2], byte(len(part1) >> 8), byte(len(part1))}, part1...)
+			rec2 := append([]byte{b[0], b[1], b[2], byte(len(part2) >> 8), byte(len(part2))}, part2...)
+			if _, err := f.Conn.Write(rec1); err != nil {
+				return 0, err
+			}
+			time.Sleep(15 * time.Millisecond)
+			if _, err := f.Conn.Write(rec2); err != nil {
+				return 0, err
+			}
+			return len(b), nil
+		}
+	}
+	return f.Conn.Write(b)
 }

@@ -70,6 +70,16 @@ func (m *Mux) SetUplinkInterface(ifV4, ifV6 uint32) {
 	m.uplinkIfV4, m.uplinkIfV6 = ifV4, ifV6
 }
 
+// ResetCarriers 在物理网络切换（如 Wi-Fi <-> 5G）后立即清空空闲直连池并将现有 HTTP/2 承载连接标记为排空。
+func (m *Mux) ResetCarriers() {
+	m.closeDirectPool()
+	m.h2Mu.Lock()
+	for _, entry := range m.h2Pool {
+		entry.draining = true
+	}
+	m.h2Mu.Unlock()
+}
+
 type h2Carrier struct {
 	conn          *http2.ClientConn
 	tcp           net.Conn
@@ -188,15 +198,21 @@ func (m *Mux) h2(ctx context.Context) (*http2.ClientConn, error) {
 			return nil, errors.New("H2 connection pool is temporarily full")
 		}
 	}
+	m.h2Mu.Unlock()
 	entry, e := m.dialCarrier(ctx)
+	m.h2Mu.Lock()
 	if e != nil {
 		return nil, e
 	}
-	m.h2Pool = append(m.h2Pool, entry)
-	if !entry.conn.ReserveNewRequest() {
+	m.mu.Lock()
+	closed = m.closed
+	m.mu.Unlock()
+	if closed || !entry.conn.ReserveNewRequest() {
 		entry.conn.Close()
+		entry.tcp.Close()
 		return nil, net.ErrClosed
 	}
+	m.h2Pool = append(m.h2Pool, entry)
 	return entry.conn, nil
 }
 
@@ -312,7 +328,8 @@ func securityError(e error) bool {
 	var c x509.CertificateInvalidError
 	var d *tls.CertificateVerificationError
 	var f *tls.ECHRejectionError
-	return errors.As(e, &a) || errors.As(e, &b) || errors.As(e, &c) || errors.As(e, &d) || errors.As(e, &f)
+	var g *config.CertPinError
+	return errors.As(e, &a) || errors.As(e, &b) || errors.As(e, &c) || errors.As(e, &d) || errors.As(e, &f) || errors.As(e, &g)
 }
 func transportFailure(ctx context.Context, e error, connectionClosed bool) bool {
 	var re *RequestError
@@ -431,7 +448,7 @@ func (m *Mux) openH2(ctx context.Context, h *http2.ClientConn, r *http.Request, 
 	reader, writer := io.Pipe()
 	r.Body = reader
 	r.ContentLength = -1
-	live, cancelLive := context.WithCancel(ctx)
+	live, cancelLive := context.WithCancel(context.Background())
 	r = r.WithContext(live)
 	type result struct {
 		r *http.Response
@@ -537,7 +554,7 @@ func (m *Mux) OpenUDP(ctx context.Context, target string) (PacketTransport, erro
 		return nil, e
 	}
 	flowFrom(ctx).openedOn(t)
-	return wire.NewPacketStream(ctx, t, func() { t.Close() }), nil
+	return wire.NewPacketStream(context.Background(), t, func() { t.Close() }), nil
 }
 func (m *Mux) Close() error {
 	m.mu.Lock()

@@ -6,6 +6,7 @@
 set -Eeuo pipefail
 REPO=674542449/tunnelx-lite
 BIN=/usr/local/bin/txlite
+FW_HELPER=/usr/local/libexec/txlite-fw
 DIR=/var/lib/txlite
 UNIT=/etc/systemd/system/txlite.service
 
@@ -68,7 +69,38 @@ enable_bbr(){
   if test "$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null)" = bbr; then echo "已开启 BBR + fq"; else echo "提示：当前环境不允许修改拥塞控制（例如容器），保持默认"; fi
 }
 
+write_fw_helper(){
+  install -d -m 755 /usr/local/libexec
+  cat >"$FW_HELPER" <<'FWEOF'
+#!/usr/bin/env bash
+set -euo pipefail
+CFG=/var/lib/txlite/config.json
+test -f "$CFG" || exit 0
+read -r port panel pulse hop_s hop_e <<<"$(python3 -c "import json;c=json.load(open('$CFG'));print(c.get('port',0),c.get('panel_port',0),c.get('pulse_port',0),c.get('pulse_hop_start',0),c.get('pulse_hop_end',0))" 2>/dev/null || true)"
+test "${port:-0}" -gt 0 || exit 0
+list="tcp:$port tcp:$panel"
+if test "${pulse:-0}" -gt 0; then list="$list udp:$pulse"; fi
+if test "${hop_s:-0}" -gt 0 && test "${hop_e:-0}" -gt "${hop_s:-0}"; then list="$list udp:$hop_s:$hop_e"; fi
+if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
+  for r in $list; do ufw allow "${r#*:}/${r%%:*}" >/dev/null 2>&1 || true; done
+fi
+changed=""
+for fw in iptables ip6tables; do
+  command -v "$fw" >/dev/null || continue
+  "$fw" -S INPUT 2>/dev/null | grep -q -- '-j REJECT' || continue
+  for r in $list; do
+    proto=${r%%:*}; p=${r#*:}
+    "$fw" -C INPUT -p "$proto" --dport "$p" -m comment --comment txlite -j ACCEPT 2>/dev/null && continue
+    "$fw" -I INPUT -p "$proto" --dport "$p" -m comment --comment txlite -j ACCEPT 2>/dev/null && changed=1 || true
+  done
+done
+if test -n "$changed" && command -v netfilter-persistent >/dev/null; then netfilter-persistent save >/dev/null 2>&1 || true; fi
+FWEOF
+  chmod 755 "$FW_HELPER"
+}
+
 write_unit(){
+  write_fw_helper
   cat >"$UNIT" <<UNIT
 [Unit]
 Description=txlite proxy server and panel
@@ -78,6 +110,7 @@ Wants=network-online.target
 Type=simple
 User=txlite
 Group=txlite
+ExecStartPre=+-/usr/local/libexec/txlite-fw
 ExecStart=$BIN -dir $DIR run
 Restart=always
 RestartSec=2
@@ -171,13 +204,16 @@ case "${1:-install}" in
   install) install_all ;;
   update)
     test -x "$BIN" || die "尚未安装"
-    download; enable_bbr; systemctl restart txlite; sleep 2; open_firewall; green "已更新到 $("$BIN" version)" ;;
+    download; enable_bbr; write_unit; systemctl daemon-reload; systemctl restart txlite; sleep 2; open_firewall; green "已更新到 $("$BIN" version)" ;;
   uninstall)
     read -rp "确定卸载 txlite？配置和密钥会一并删除，旧分享链接永久失效 [y/N]: " ok </dev/tty
     case "$ok" in y|Y) ;; *) echo "已取消"; exit 0;; esac
     systemctl disable --now txlite >/dev/null 2>&1 || true
+    if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
+      for r in $(rules); do ufw delete allow "${r#*:}/${r%%:*}" >/dev/null 2>&1 || true; done
+    fi
     iptables_ports delete
-    rm -f "$UNIT" "$BIN" /etc/sysctl.d/99-txlite-bbr.conf /etc/sysctl.d/99-txlite-tcp.conf /etc/modules-load.d/txlite-bbr.conf
+    rm -f "$UNIT" "$BIN" "$FW_HELPER" /etc/sysctl.d/99-txlite-bbr.conf /etc/sysctl.d/99-txlite-tcp.conf /etc/modules-load.d/txlite-bbr.conf
     systemctl daemon-reload
     rm -rf "$DIR"
     userdel txlite 2>/dev/null || true

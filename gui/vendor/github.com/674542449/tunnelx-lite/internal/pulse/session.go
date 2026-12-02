@@ -12,16 +12,79 @@ import (
 )
 
 const (
-	initialStreamWindow = 4 << 20  // 单流 4 MiB 接收窗口（覆盖高 BDP 跨境链路）
-	initialConnWindow   = 16 << 20 // 会话级 16 MiB 接收窗口
-	streamSendBufCap    = 2 << 20  // 单流 2 MiB 发送缓冲
-	maxStreamChunk      = 1150     // 单帧最大 STREAM_DATA 载荷
-	maxUDPFragPayload   = 1100     // 单片最大 UDP 载荷
-	maxUDPDatagramSize  = 65527
-	maxPendingUDPFrags  = 256
-	udpFragTTL          = 3 * time.Second
-	maxPktNumBeforeRekey = 0x7FFFFFF0 // ~21 亿包安全上限，防 Nonce 溢出
+	initialStreamWindow  = 4 << 20    // 单流 4 MiB 接收窗口（覆盖高 BDP 跨境链路）
+	initialConnWindow    = 16 << 20   // 会话级 16 MiB 接收窗口
+	streamSendBufCap     = 2 << 20    // 单流 2 MiB 发送缓冲
+	maxStreamChunk       = 1080       // 单帧最大 STREAM_DATA 载荷（预留充足 SACK FrameAck 共包余量）
+	maxUDPFragPayload    = 1100       // 单片最大 UDP 载荷
+	maxUDPDatagramSize   = 65527
+	maxPendingUDPFrags   = 256
+	udpFragTTL           = 3 * time.Second
+	maxPktNumBeforeRekey = 0x7FFFFFF0 // ~21 亿包安全上限，防 Nonce 与序号回绕
+	replayWinBits        = 2048       // PktData 滑动防重放窗口位数
+	replayWinWords       = replayWinBits / 64
 )
+
+// pktReplayWindow 实现 2048 包滑动位图防重放窗口，杜绝 GFW 主动重放探测预言机与重复 UDP 注入。
+type pktReplayWindow struct {
+	maxSeq uint32
+	init   bool
+	words  [replayWinWords]uint64
+}
+
+func (w *pktReplayWindow) Accept(pn uint32) bool {
+	if pn == 0 || pn >= maxPktNumBeforeRekey {
+		return false
+	}
+	if !w.init {
+		w.init = true
+		w.maxSeq = pn
+		w.words[0] = 1
+		return true
+	}
+	if pn > w.maxSeq {
+		shift := pn - w.maxSeq
+		if shift >= replayWinBits {
+			w.words = [replayWinWords]uint64{}
+		} else {
+			wordShift := int(shift / 64)
+			bitShift := shift % 64
+			if wordShift > 0 {
+				for i := replayWinWords - 1; i >= wordShift; i-- {
+					w.words[i] = w.words[i-wordShift]
+				}
+				for i := 0; i < wordShift; i++ {
+					w.words[i] = 0
+				}
+			}
+			if bitShift > 0 {
+				for i := replayWinWords - 1; i > 0; i-- {
+					w.words[i] = (w.words[i] << bitShift) | (w.words[i-1] >> (64 - bitShift))
+				}
+				w.words[0] <<= bitShift
+			}
+		}
+		w.maxSeq = pn
+		w.words[0] |= 1
+		return true
+	}
+	diff := w.maxSeq - pn
+	if diff >= replayWinBits {
+		return false
+	}
+	wordIdx := diff / 64
+	mask := uint64(1) << (diff % 64)
+	if w.words[wordIdx]&mask != 0 {
+		return false
+	}
+	w.words[wordIdx] |= mask
+	return true
+}
+
+type openedStreamState struct {
+	status       byte
+	closedMaxOff uint64
+}
 
 var (
 	errSessionClosed = errors.New("txpulse: session closed")
@@ -204,6 +267,8 @@ type Stream struct {
 	recvReady     []byte
 	recvChunks    map[uint64][]byte // 乱序到达的片段 offset -> data
 	recvNextOff   uint64
+	recvMaxEnd    uint64 // 已收到的最大流偏移（用于流关闭时精确归还会话级窗口）
+	connAccounted uint64 // 已向会话级窗口归还的字节偏移
 	recvFinOff    uint64
 	recvHasFin    bool
 	recvEOF       bool
@@ -212,6 +277,7 @@ type Stream struct {
 	recvErr       error
 	readDeadline  time.Time
 	readWake      chan struct{}
+	preOpened     bool
 
 	// 写侧状态（仅由 wmu 保护）
 	wmu           sync.Mutex
@@ -288,24 +354,76 @@ func (st *Stream) waitOpenAck(ctx context.Context) error {
 }
 
 func (st *Stream) deliverData(offset uint64, data []byte, fin bool) {
-	var newWin uint64
 	var sendReset bool
 	st.rmu.Lock()
 	if st.recvErr != nil || st.recvEOF {
+		// 流已关闭后若有迟到的在途高偏移包，仍需归还会话级流控额度避免泄漏
+		var lateCredit uint64
+		var maxEnd uint64
+		if uint64(len(data)) <= initialStreamWindow && offset <= ^uint64(0)-uint64(len(data)) {
+			end := offset + uint64(len(data))
+			if end > st.recvMaxEnd && end <= st.recvWinSent+65536 {
+				st.recvMaxEnd = end
+			}
+			if st.recvMaxEnd > st.connAccounted {
+				lateCredit = st.recvMaxEnd - st.connAccounted
+				st.connAccounted = st.recvMaxEnd
+			}
+			maxEnd = st.recvMaxEnd
+		}
 		st.rmu.Unlock()
+		if maxEnd > 0 {
+			st.sess.recordClosedStreamMax(st.id, maxEnd, false)
+		}
+		if lateCredit > 0 {
+			st.sess.onAppConsumed(lateCredit)
+		}
 		return
 	}
-	end := offset + uint64(len(data))
-	if end > st.recvWinSent+65536 {
-		// 对端严重超窗，重置流保护内存
+	if uint64(len(data)) > initialStreamWindow || offset > ^uint64(0)-uint64(len(data)) {
 		st.recvErr = errStreamReset
 		sendReset = true
+		var delta uint64
+		if st.recvMaxEnd > st.connAccounted {
+			delta = st.recvMaxEnd - st.connAccounted
+			st.connAccounted = st.recvMaxEnd
+		}
+		maxEnd := st.recvMaxEnd
 		st.rmu.Unlock()
+		st.sess.recordClosedStreamMax(st.id, maxEnd, false)
+		if delta > 0 {
+			st.sess.onAppConsumed(delta)
+		}
 		wakeChan(st.readWake)
 		if sendReset {
 			st.sess.queueControlFrame(Frame{Type: FrameStreamReset, StreamID: st.id, ErrCode: 2})
 		}
 		return
+	}
+	end := offset + uint64(len(data))
+	if end > st.recvWinSent+65536 {
+		// 对端严重超窗，重置流保护内存并归还已占用的连接窗口
+		st.recvErr = errStreamReset
+		sendReset = true
+		var delta uint64
+		if st.recvMaxEnd > st.connAccounted {
+			delta = st.recvMaxEnd - st.connAccounted
+			st.connAccounted = st.recvMaxEnd
+		}
+		maxEnd := st.recvMaxEnd
+		st.rmu.Unlock()
+		st.sess.recordClosedStreamMax(st.id, maxEnd, false)
+		if delta > 0 {
+			st.sess.onAppConsumed(delta)
+		}
+		wakeChan(st.readWake)
+		if sendReset {
+			st.sess.queueControlFrame(Frame{Type: FrameStreamReset, StreamID: st.id, ErrCode: 2})
+		}
+		return
+	}
+	if end > st.recvMaxEnd {
+		st.recvMaxEnd = end
 	}
 	if fin {
 		st.recvHasFin = true
@@ -324,8 +442,8 @@ func (st *Stream) deliverData(offset uint64, data []byte, fin bool) {
 				st.recvReady = append(st.recvReady, data...)
 				st.recvNextOff += uint64(len(data))
 				st.drainContiguousLocked()
-			} else {
-				// 乱序片段暂存，避免覆盖更长的已有片段
+			} else if len(st.recvChunks) < 1024 {
+				// 有界乱序片段暂存（上限 1024 片，防止恶意 1B 碎片造成 O(N^2) CPU 与内存膨胀）
 				if old, ok := st.recvChunks[offset]; !ok || len(data) > len(old) {
 					st.recvChunks[offset] = data
 				}
@@ -336,7 +454,6 @@ func (st *Stream) deliverData(offset uint64, data []byte, fin bool) {
 		st.recvEOF = true
 		clear(st.recvChunks)
 	}
-	_ = newWin
 	st.rmu.Unlock()
 	wakeChan(st.readWake)
 	st.checkGC()
@@ -384,13 +501,25 @@ func (st *Stream) failLocal(err error) {
 	if err == nil {
 		err = errStreamReset
 	}
+	var unreadCredit uint64
+	var maxEnd uint64
 	st.rmu.Lock()
 	if st.recvErr == nil {
 		st.recvErr = err
 	}
+	if st.recvMaxEnd > st.connAccounted {
+		unreadCredit = st.recvMaxEnd - st.connAccounted
+		st.connAccounted = st.recvMaxEnd
+	}
+	maxEnd = st.recvMaxEnd
+	st.recvReady = nil
 	clear(st.recvChunks)
 	st.rmu.Unlock()
 	wakeChan(st.readWake)
+	st.sess.recordClosedStreamMax(st.id, maxEnd, false)
+	if unreadCredit > 0 {
+		st.sess.onAppConsumed(unreadCredit)
+	}
 
 	st.wmu.Lock()
 	if st.sendErr == nil {
@@ -438,6 +567,11 @@ func (st *Stream) Read(p []byte) (int, error) {
 				st.recvReady = st.recvReady[:len(st.recvReady)-n]
 			}
 			st.recvConsumed += uint64(n)
+			var connCredit uint64
+			if st.recvConsumed > st.connAccounted {
+				connCredit = st.recvConsumed - st.connAccounted
+				st.connAccounted = st.recvConsumed
+			}
 			if st.recvConsumed+initialStreamWindow-st.recvWinSent >= initialStreamWindow/2 {
 				st.recvWinSent = st.recvConsumed + initialStreamWindow
 				winUpdate = st.recvWinSent
@@ -446,7 +580,9 @@ func (st *Stream) Read(p []byte) (int, error) {
 			if winUpdate > 0 {
 				st.sess.queueControlFrame(Frame{Type: FrameStreamWindow, StreamID: st.id, MaxData: winUpdate})
 			}
-			st.sess.onAppConsumed(uint64(n))
+			if connCredit > 0 {
+				st.sess.onAppConsumed(connCredit)
+			}
 			st.checkGC()
 			return n, nil
 		}
@@ -574,13 +710,25 @@ func (st *Stream) Close() error {
 		st.wmu.Unlock()
 		wakeChan(st.writeWake)
 
+		var unreadCredit uint64
+		var maxEnd uint64
 		st.rmu.Lock()
 		if st.recvErr == nil && !st.recvEOF {
 			st.recvErr = net.ErrClosed
 		}
+		if st.recvMaxEnd > st.connAccounted {
+			unreadCredit = st.recvMaxEnd - st.connAccounted
+			st.connAccounted = st.recvMaxEnd
+		}
+		maxEnd = st.recvMaxEnd
+		st.recvReady = nil
 		clear(st.recvChunks)
 		st.rmu.Unlock()
 		wakeChan(st.readWake)
+		st.sess.recordClosedStreamMax(st.id, maxEnd, !gracefulWrite)
+		if unreadCredit > 0 {
+			st.sess.onAppConsumed(unreadCredit)
+		}
 
 		if !gracefulWrite {
 			st.done.Store(true)
@@ -776,6 +924,7 @@ type Session struct {
 	closed           bool
 	nextPktNum       uint32
 	highestRecvPkt   uint32
+	rxReplay         pktReplayWindow
 	sentPkts         map[uint32]*sentPacket
 	inFlightBytes    int64
 	ctrlQueue        []Frame // 紧急控制帧（OPEN_ACK / WINDOW / RESET / CLOSE / UDP_CLOSE）
@@ -796,11 +945,13 @@ type Session struct {
 	connRecvWinSent  uint64
 
 	// 流管理
-	nextStreamID  uint32
-	streams       map[uint32]*Stream
-	streamOrder   []uint32 // 公平轮询游标
-	streamRR      int
-	openedStreams map[uint32]byte // 防止重复 STREAM_OPEN 触发重复拨号
+	nextStreamID       uint32
+	maxOpenedClientSID uint32
+	preOpenCount       int
+	streams            map[uint32]*Stream
+	streamOrder        []uint32 // 公平轮询游标
+	streamRR           int
+	openedStreams      map[uint32]openedStreamState // 防止重复 STREAM_OPEN 触发重复拨号，并记录已关流最大偏移
 
 	// UDP 流与分片重组
 	nextUDPSessID atomic.Uint32
@@ -865,7 +1016,7 @@ func newSession(cfg sessionConfig) *Session {
 		connRecvWinSent: initialConnWindow,
 		nextStreamID:    nextSID,
 		streams:         make(map[uint32]*Stream, 32),
-		openedStreams:   make(map[uint32]byte, 64),
+		openedStreams:   make(map[uint32]openedStreamState, 64),
 		clientUDPs:      make(map[uint32]*UDPStream, 16),
 		udpTargets:      make(map[uint32]string, 16),
 		udpFrags:        make(map[udpFragKey]*udpFragEntry, 16),
@@ -900,6 +1051,54 @@ func (s *Session) Alive() bool {
 	default:
 		return true
 	}
+}
+
+// LastRecvAt 返回最近一次收到合法加密报文的时间戳（用于端口跳跃可达性确认）。
+func (s *Session) LastRecvAt() time.Time {
+	s.mu.Lock()
+	t := s.lastRecvAt
+	s.mu.Unlock()
+	return t
+}
+
+// IsUnconfirmed 报告服务端会话是否尚未收到任何客户端确认数据包（用于优先回收半开会话槽位）。
+func (s *Session) IsUnconfirmed() bool {
+	s.mu.Lock()
+	unconf := !s.isClient && s.highestRecvPkt == 0
+	s.mu.Unlock()
+	return unconf
+}
+
+// ClearUDPTarget 在服务端 UDP 流过期关闭时清理目标缓存，防止会话内 udpTargets 无界增长。
+func (s *Session) ClearUDPTarget(uid uint32) {
+	s.mu.Lock()
+	delete(s.udpTargets, uid)
+	s.mu.Unlock()
+}
+
+func (s *Session) recordClosedStreamMax(id uint32, maxEnd uint64, releasePreOpen bool) {
+	s.mu.Lock()
+	if s.openedStreams != nil {
+		st, ok := s.openedStreams[id]
+		if ok || maxEnd > 0 {
+			if !ok {
+				st.status = OpenStatusRefused
+			}
+			if maxEnd > st.closedMaxOff {
+				st.closedMaxOff = maxEnd
+			}
+			s.openedStreams[id] = st
+		}
+	}
+	if releasePreOpen {
+		if cur, ok := s.streams[id]; ok && cur.preOpened {
+			cur.preOpened = false
+			if s.preOpenCount > 0 {
+				s.preOpenCount--
+			}
+		}
+	}
+	s.mu.Unlock()
 }
 
 // UpdatePeer 在服务端收到经过 AEAD 验证的新来源地址或新跳跃端口时原子迁移回包路径。
@@ -1001,8 +1200,8 @@ func (s *Session) sendUDPDatagram(udpSessID uint32, target string, includeAddr b
 	}
 	pktID := uint16(s.nextUDPPktID.Add(1))
 	maxFrag := maxUDPFragPayload
-	if includeAddr && len(target)+8 < 260 {
-		maxFrag -= len(target) + 8
+	if includeAddr {
+		maxFrag -= len(target) + 16
 	}
 	if maxFrag < 512 {
 		maxFrag = 512
@@ -1088,6 +1287,12 @@ func (s *Session) onAppConsumed(n uint64) {
 func (s *Session) gcStream(id uint32) {
 	s.mu.Lock()
 	if st, ok := s.streams[id]; ok && st.done.Load() {
+		if st.preOpened {
+			st.preOpened = false
+			if s.preOpenCount > 0 {
+				s.preOpenCount--
+			}
+		}
 		delete(s.streams, id)
 	}
 	s.mu.Unlock()
@@ -1130,6 +1335,10 @@ func (s *Session) Close() error {
 
 func (s *Session) sendClosePacket() error {
 	s.mu.Lock()
+	if s.nextPktNum >= maxPktNumBeforeRekey {
+		s.mu.Unlock()
+		return nil
+	}
 	s.nextPktNum++
 	pn := s.nextPktNum
 	s.mu.Unlock()
@@ -1160,16 +1369,13 @@ func (s *Session) HandlePacket(pkt []byte, hdr PacketHeader, aad [16]byte, srcAd
 	if s.isClient {
 		wantFlag = FlagServerToClient
 	}
-	if hdr.Flags != wantFlag {
+	if hdr.Flags != wantFlag || hdr.PktNum == 0 || hdr.PktNum >= maxPktNumBeforeRekey {
 		return false
 	}
 
 	plain, err := s.rxCipher.openTo(nil, pkt, hdr, aad)
 	if err != nil {
 		return false
-	}
-	if s.onWireRX != nil {
-		s.onWireRX(len(pkt))
 	}
 	frames, err := parseFrames(plain)
 	if err != nil {
@@ -1192,6 +1398,14 @@ func (s *Session) HandlePacket(pkt []byte, hdr PacketHeader, aad [16]byte, srcAd
 	if s.closed {
 		s.mu.Unlock()
 		return true
+	}
+	// AEAD 认证通过后执行 2048 包滑动窗口防重放校验：重放包静默丢弃，不发 ACK、不刷新超时、不重复分发帧
+	if !s.rxReplay.Accept(hdr.PktNum) {
+		s.mu.Unlock()
+		return false
+	}
+	if s.onWireRX != nil {
+		s.onWireRX(len(pkt))
 	}
 	s.lastRecvAt = now
 	s.recvTracker.Record(len(pkt), now)
@@ -1235,21 +1449,30 @@ func (s *Session) dispatchFrame(f Frame, now time.Time) {
 			s.mu.Unlock()
 			return
 		}
-		if status, existed := s.openedStreams[f.StreamID]; existed {
+		if info, existed := s.openedStreams[f.StreamID]; existed {
 			isDup = true
-			dupStatus = status
+			dupStatus = info.status
 		} else {
 			if len(s.openedStreams) > 8192 {
-				// 裁剪已结束的历史 ID，保留活跃流 ID
+				// 裁剪较早的历史 ID，保留活跃流与最近 2048 个流 ID
 				for id := range s.openedStreams {
-					if _, active := s.streams[id]; !active {
+					if _, active := s.streams[id]; !active && id+2048 < s.maxOpenedClientSID {
 						delete(s.openedStreams, id)
 					}
 				}
 			}
-			s.openedStreams[f.StreamID] = 0xFF // 正在拨号中
+			if f.StreamID > s.maxOpenedClientSID {
+				s.maxOpenedClientSID = f.StreamID
+			}
+			s.openedStreams[f.StreamID] = openedStreamState{status: 0xFF} // 正在拨号中
 			if existing, ok := s.streams[f.StreamID]; ok {
 				// 此前因 UDP 乱序/首包丢失，STREAM_DATA 先于 STREAM_OPEN 到达并预建了缓冲流
+				if existing.preOpened {
+					existing.preOpened = false
+					if s.preOpenCount > 0 {
+						s.preOpenCount--
+					}
+				}
 				existing.target = f.Target
 				newSt = existing
 			} else {
@@ -1285,17 +1508,33 @@ func (s *Session) dispatchFrame(f Frame, now time.Time) {
 		}
 
 	case FrameStreamData:
+		var lateConnCredit uint64
 		s.mu.Lock()
 		st := s.streams[f.StreamID]
-		if st == nil && !s.isClient && !s.closed && f.StreamID%2 == 1 {
-			if _, opened := s.openedStreams[f.StreamID]; !opened && len(s.streams) < 4096 {
-				// 乱序/首包丢失场景：STREAM_DATA 先于 STREAM_OPEN 到达，预建流保留数据，待 STREAM_OPEN 到达后直接消费
+		if st == nil {
+			if info, opened := s.openedStreams[f.StreamID]; opened {
+				// 流已关闭并回收后到达的在途数据包：补齐其消耗的会话级流控窗口，防止 16MiB 窗口永久泄漏
+				if uint64(len(f.Data)) <= initialStreamWindow && f.Offset <= ^uint64(0)-uint64(len(f.Data)) {
+					end := f.Offset + uint64(len(f.Data))
+					if end > info.closedMaxOff && end <= info.closedMaxOff+initialStreamWindow+65536 {
+						lateConnCredit = end - info.closedMaxOff
+						info.closedMaxOff = end
+						s.openedStreams[f.StreamID] = info
+					}
+				}
+			} else if !s.isClient && !s.closed && f.StreamID%2 == 1 && f.StreamID > s.maxOpenedClientSID && s.preOpenCount < 32 && len(s.streams) < 4096 {
+				// 乱序/首包丢失场景：严格限制最多 32 条新流预建缓冲，杜绝旧流复活与 16GiB 内存膨胀
 				st = newStream(s, f.StreamID, "", false, false)
+				st.preOpened = true
+				s.preOpenCount++
 				s.streams[f.StreamID] = st
 				s.streamOrder = append(s.streamOrder, f.StreamID)
 			}
 		}
 		s.mu.Unlock()
+		if lateConnCredit > 0 {
+			s.onAppConsumed(lateConnCredit)
+		}
 		if st != nil {
 			st.deliverData(f.Offset, f.Data, f.Flags&StreamFlagFIN != 0)
 		}
@@ -1318,6 +1557,12 @@ func (s *Session) dispatchFrame(f Frame, now time.Time) {
 	case FrameStreamReset:
 		s.mu.Lock()
 		st := s.streams[f.StreamID]
+		if st != nil && st.preOpened {
+			st.preOpened = false
+			if s.preOpenCount > 0 {
+				s.preOpenCount--
+			}
+		}
 		delete(s.streams, f.StreamID)
 		s.mu.Unlock()
 		if st != nil {
@@ -1344,7 +1589,9 @@ func (s *Session) dispatchFrame(f Frame, now time.Time) {
 func (s *Session) ReplyStreamOpen(streamID uint32, status byte) {
 	s.mu.Lock()
 	if s.openedStreams != nil {
-		s.openedStreams[streamID] = status
+		cur := s.openedStreams[streamID]
+		cur.status = status
+		s.openedStreams[streamID] = cur
 	}
 	if !s.closed {
 		s.ctrlQueue = append(s.ctrlQueue, Frame{Type: FrameStreamOpenAck, StreamID: streamID, Status: status})
@@ -1552,6 +1799,13 @@ func (s *Session) stepSend(now time.Time, plainBuf, wireBuf *[]byte) time.Durati
 		return -1
 	}
 
+	// 尚未收到任何客户端确认数据包的服务端半开会话 10 秒快速回收，防止伪造源 IP 或弱网重试耗尽 MaxSessions
+	if !s.isClient && s.highestRecvPkt == 0 && now.Sub(s.lastRecvAt) > 10*time.Second {
+		s.mu.Unlock()
+		go s.Close()
+		return -1
+	}
+
 	// 空闲超时检查
 	if now.Sub(s.lastRecvAt) > s.idleTimeout {
 		s.mu.Unlock()
@@ -1615,6 +1869,7 @@ func (s *Session) stepSend(now time.Time, plainBuf, wireBuf *[]byte) time.Durati
 
 	// 2) 判断是否需要立即发送 ACK
 	ackReady := s.ack.ackNeeded && (s.ack.ackImmediate || now.Sub(s.ack.firstPendingAt) >= 8*time.Millisecond)
+	ptoFired := len(oldestPkts) > 0
 
 	// 3) 检查拥塞窗口与 Pacer 是否允许发送数据/重传/UDP 帧
 	canData, paceWait := s.cc.CanSend(s.inFlightBytes, MaxPacketSize, now)
@@ -1625,8 +1880,9 @@ func (s *Session) stepSend(now time.Time, plainBuf, wireBuf *[]byte) time.Durati
 	ackEliciting := false
 	hasDataWork := false
 
-	// 优先把 ACK 搭便车塞进数据包（无数据时单独发纯 ACK）
-	if s.ack.ackNeeded && (ackReady || canData) {
+	hasPendingWork := len(s.ctrlQueue) > 0 || len(s.retxQueue) > 0 || len(s.udpQueue) > 0 || len(s.streams) > 0
+	// 仅在 ACK 超满 8ms / 立即回执 / 存在同包待发业务数据时搭便车发 ACK，保留 8ms 延迟合并能力
+	if s.ack.ackNeeded && (ackReady || ptoFired || (canData && hasPendingWork)) {
 		if ackFrame, ok := s.ack.BuildFrame(s.recvTracker.rateBPS, now); ok {
 			if next, err := appendFrame(plain, ackFrame); err == nil && len(next) <= MaxDataPayload {
 				plain = next
@@ -1654,8 +1910,8 @@ func (s *Session) stepSend(now time.Time, plainBuf, wireBuf *[]byte) time.Durati
 		hasDataWork = true
 	}
 
-	if canData {
-		// 优先重传丢失的可靠帧
+	// RFC 9002 §6.2.4：PTO 超时触发时必须无视 cwnd 保底发出至少一个重传探测包，杜绝缩窗后永久假死
+	if canData || ptoFired {
 		for len(s.retxQueue) > 0 {
 			f := s.retxQueue[0]
 			next, err := appendFrame(plain, f)
@@ -1672,9 +1928,13 @@ func (s *Session) stepSend(now time.Time, plainBuf, wireBuf *[]byte) time.Durati
 			if f.IsReliable() {
 				reliableFrames = append(reliableFrames, f)
 			}
-			hasDataWork = true
+			if canData {
+				hasDataWork = true
+			}
 		}
+	}
 
+	if canData {
 		// 原生不可靠 UDP 数据报
 		for len(s.udpQueue) > 0 {
 			f := s.udpQueue[0]
@@ -1684,6 +1944,11 @@ func (s *Session) stepSend(now time.Time, plainBuf, wireBuf *[]byte) time.Durati
 				continue
 			}
 			if len(next) > MaxDataPayload {
+				if len(plain) == 0 {
+					// 单帧本身即超过 MaxDataPayload（防御异常包头卡死队列）
+					s.udpQueue = s.udpQueue[1:]
+					continue
+				}
 				break
 			}
 			plain = next
@@ -1692,8 +1957,8 @@ func (s *Session) stepSend(now time.Time, plainBuf, wireBuf *[]byte) time.Durati
 			hasDataWork = true
 		}
 
-		// 公平轮询各活跃流的新数据（防止单条大流饿死网页/DNS 短流）
-		if len(s.streams) > 0 {
+		// 仅在重传队列已清空时轮询各活跃流的新数据（防止 FrameAck 挤压导致新小块数据长期饿死 retxQueue）
+		if len(s.retxQueue) == 0 && len(s.streams) > 0 {
 			s.compactStreamOrderLocked()
 			nStreams := len(s.streamOrder)
 			tried := 0
@@ -1720,14 +1985,14 @@ func (s *Session) stepSend(now time.Time, plainBuf, wireBuf *[]byte) time.Durati
 				if !ok {
 					continue
 				}
+				s.connSendBytes += nBytes
 				next, err := appendFrame(plain, f)
 				if err != nil || len(next) > MaxDataPayload {
-					// 回退放回重传队列（极端边界保护）
+					// 回退放回重传队列（connSendBytes 已同步入账，不丢流控计数）
 					s.retxQueue = append(s.retxQueue, f)
 					break
 				}
 				plain = next
-				s.connSendBytes += nBytes
 				ackEliciting = true
 				if f.IsReliable() {
 					reliableFrames = append(reliableFrames, f)
@@ -1745,9 +2010,9 @@ func (s *Session) stepSend(now time.Time, plainBuf, wireBuf *[]byte) time.Durati
 						cAvail = s.connSendMax - s.connSendBytes
 					}
 					if f2, nb2, ok2 := st.popSendFrame(avail2, cAvail); ok2 {
+						s.connSendBytes += nb2
 						if next2, err2 := appendFrame(plain, f2); err2 == nil && len(next2) <= MaxDataPayload {
 							plain = next2
-							s.connSendBytes += nb2
 							if f2.IsReliable() {
 								reliableFrames = append(reliableFrames, f2)
 							}

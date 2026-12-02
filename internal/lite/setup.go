@@ -82,8 +82,8 @@ func InitFull(d Dir, name string, port, pulsePort, panelPort, hopStart, hopEnd i
 		PanelPort:         panelPort,
 		PanelPath:         randomToken(9),
 		Token:             NewToken(),
-		InnerName:         "edge-" + id + ".txlite.invalid",
-		PublicName:        "gw-" + id + ".txlite.invalid",
+		InnerName:         "internal-" + id + ".arpa",
+		PublicName:        "cloudflare-ech.com",
 		OutboundIP:        "ipv4",
 	}
 	password := randomToken(12)

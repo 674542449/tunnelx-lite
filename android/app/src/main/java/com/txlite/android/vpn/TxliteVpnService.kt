@@ -10,6 +10,7 @@ import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -31,6 +32,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 
 data class VpnRuntimeEvent(
@@ -73,6 +76,7 @@ class TxliteVpnService : VpnService() {
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val sessionMutex = Mutex()
     private var tunPfd: ParcelFileDescriptor? = null
     private var workJob: Job? = null
     private var notifJob: Job? = null
@@ -145,12 +149,26 @@ class TxliteVpnService : VpnService() {
 
     private fun collectPhysicalDnsServers(): List<String> {
         val cm = getSystemService(ConnectivityManager::class.java) ?: return emptyList()
-        val active = cm.activeNetwork ?: return emptyList()
-        val lp = cm.getLinkProperties(active) ?: return emptyList()
-        return extractDns(lp)
+        val candidates = ArrayList<Network>()
+        cm.activeNetwork?.let { candidates.add(it) }
+        @Suppress("DEPRECATION")
+        cm.allNetworks.forEach { if (!candidates.contains(it)) candidates.add(it) }
+        for (net in candidates) {
+            val caps = cm.getNetworkCapabilities(net) ?: continue
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+            val lp = cm.getLinkProperties(net) ?: continue
+            val dns = extractDns(lp)
+            if (dns.isNotEmpty()) return dns
+        }
+        return emptyList()
     }
 
     private fun extractDns(lp: LinkProperties): List<String> {
+        val isTunIface = lp.interfaceName?.let {
+            it.startsWith("tun", ignoreCase = true) || it.startsWith("ppp", ignoreCase = true)
+        } == true
+        if (isTunIface) return emptyList()
         return lp.dnsServers
             .mapNotNull { it.hostAddress }
             .filter { addr ->
@@ -158,7 +176,11 @@ class TxliteVpnService : VpnService() {
                     !addr.startsWith("127.") &&
                     addr != "::1" &&
                     !addr.startsWith("198.18.") &&
-                    !addr.startsWith("fd01:198:18:")
+                    !addr.startsWith("fd01:198:18:") &&
+                    addr != "1.1.1.1" &&
+                    addr != "8.8.8.8" &&
+                    addr != "2606:4700:4700::1111" &&
+                    addr != "2001:4860:4860::8888"
             }
             .distinct()
     }
@@ -167,40 +189,42 @@ class TxliteVpnService : VpnService() {
         promoteForeground("txlite 正在连接", "建立加密隧道与虚拟网卡…")
         workJob?.cancel()
         workJob = scope.launch {
-            _state.value = VpnRuntimeEvent(running = false, connecting = true, lastError = "")
-            try {
-                // Clean any previous session cleanly before establishing a new one.
-                tearDownTunnelOnly()
-                runCatching { CoreBridge.disconnect() }
+            sessionMutex.withLock {
+                _state.value = VpnRuntimeEvent(running = false, connecting = true, lastError = "")
+                try {
+                    // Clean any previous session cleanly before establishing a new one.
+                    tearDownTunnelOnly()
+                    runCatching { CoreBridge.disconnect() }
 
-                val dnsList = collectPhysicalDnsServers()
-                CoreBridge.connect(nodeId, dnsList)
+                    val dnsList = collectPhysicalDnsServers()
+                    CoreBridge.connect(nodeId, dnsList)
 
-                val pfd = establishTun()
-                    ?: throw IllegalStateException("系统未授予 VPN 虚拟网卡权限")
-                tunPfd = pfd
+                    val pfd = establishTun()
+                        ?: throw IllegalStateException("系统未授予 VPN 虚拟网卡权限")
+                    tunPfd = pfd
 
-                val cfgFile = writeHevConfig()
-                val ok = TProxyService.TProxyStartService(cfgFile.absolutePath, pfd.fd)
-                if (!ok) {
-                    throw IllegalStateException("TUN 网络栈启动失败")
+                    val cfgFile = writeHevConfig()
+                    val ok = TProxyService.TProxyStartService(cfgFile.absolutePath, pfd.fd)
+                    if (!ok) {
+                        throw IllegalStateException("TUN 网络栈启动失败")
+                    }
+
+                    registerNetworkWatcher()
+                    _state.value = VpnRuntimeEvent(running = true, connecting = false, lastError = "")
+                    TxliteTileService.requestRefresh(applicationContext)
+                    startNotificationTicker()
+                } catch (e: Throwable) {
+                    tearDownTunnelOnly()
+                    runCatching { CoreBridge.disconnect() }
+                    _state.value = VpnRuntimeEvent(
+                        running = false,
+                        connecting = false,
+                        lastError = e.message ?: "连接失败",
+                    )
+                    TxliteTileService.requestRefresh(applicationContext)
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
                 }
-
-                registerNetworkWatcher()
-                _state.value = VpnRuntimeEvent(running = true, connecting = false, lastError = "")
-                TxliteTileService.requestRefresh(applicationContext)
-                startNotificationTicker()
-            } catch (e: Throwable) {
-                tearDownTunnelOnly()
-                runCatching { CoreBridge.disconnect() }
-                _state.value = VpnRuntimeEvent(
-                    running = false,
-                    connecting = false,
-                    lastError = e.message ?: "连接失败",
-                )
-                TxliteTileService.requestRefresh(applicationContext)
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
             }
         }
     }
@@ -278,15 +302,19 @@ class TxliteVpnService : VpnService() {
         var lastNetHandle: Long? = null
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
+                val caps = cm.getNetworkCapabilities(network)
+                if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) return
                 val handle = network.networkHandle
                 if (lastNetHandle != null && lastNetHandle != handle) {
-                    // Wi-Fi <-> 5G 切换时主动触发 TXPulse 无缝连接迁移
+                    // Wi-Fi <-> 5G 切换时主动触发 TXPulse 无缝连接迁移或重置 TCP/H2 连接池
                     CoreBridge.migrateNetwork()
                 }
                 lastNetHandle = handle
             }
 
             override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                val caps = cm.getNetworkCapabilities(network)
+                if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) return
                 val dns = extractDns(linkProperties)
                 if (dns.isNotEmpty()) {
                     CoreBridge.updateDns(dns)
@@ -341,12 +369,14 @@ class TxliteVpnService : VpnService() {
         workJob?.cancel()
         CoreBridge.cancelConnect()
         scope.launch {
-            tearDownTunnelOnly()
-            runCatching { CoreBridge.disconnect() }
-            _state.value = VpnRuntimeEvent(running = false, connecting = false, lastError = "")
-            TxliteTileService.requestRefresh(applicationContext)
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            sessionMutex.withLock {
+                tearDownTunnelOnly()
+                runCatching { CoreBridge.disconnect() }
+                _state.value = VpnRuntimeEvent(running = false, connecting = false, lastError = "")
+                TxliteTileService.requestRefresh(applicationContext)
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
         }
     }
 
@@ -356,10 +386,13 @@ class TxliteVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        CoreBridge.cancelConnect()
         tearDownTunnelOnly()
-        runCatching { CoreBridge.disconnect() }
         _state.value = VpnRuntimeEvent(running = false, connecting = false, lastError = "")
         scope.cancel()
+        Thread {
+            runCatching { CoreBridge.disconnect() }
+        }.start()
         super.onDestroy()
     }
 }

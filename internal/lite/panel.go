@@ -10,6 +10,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -74,20 +75,60 @@ func (s *sessions) keepOnly(t string) {
 
 func (s *sessions) drop(t string) { s.mu.Lock(); delete(s.live, t); s.mu.Unlock() }
 
-// limited allows 5 failed logins per address per 10 minutes.
+var loginSem = make(chan struct{}, 4)
+
+func rateLimitKey(ip string) string {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil {
+		return ip
+	}
+	addr = addr.Unmap()
+	if addr.Is6() {
+		if pfx, err := addr.Prefix(64); err == nil {
+			return pfx.Masked().Addr().String() + "/64"
+		}
+	}
+	return addr.String()
+}
+
+// limited allows 5 failed logins per address (or IPv6 /64 prefix) per 10 minutes.
 func (s *sessions) limited(ip string, failed bool) bool {
+	key := rateLimitKey(ip)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	recent := s.failures[ip][:0]
-	for _, t := range s.failures[ip] {
-		if time.Since(t) < 10*time.Minute {
+	now := time.Now()
+	if len(s.failures) >= 4096 {
+		for k, list := range s.failures {
+			kept := list[:0]
+			for _, t := range list {
+				if now.Sub(t) < 10*time.Minute {
+					kept = append(kept, t)
+				}
+			}
+			if len(kept) == 0 {
+				delete(s.failures, k)
+			} else {
+				s.failures[k] = kept
+			}
+		}
+		if len(s.failures) >= 4096 {
+			clear(s.failures)
+		}
+	}
+	recent := s.failures[key][:0]
+	for _, t := range s.failures[key] {
+		if now.Sub(t) < 10*time.Minute {
 			recent = append(recent, t)
 		}
 	}
 	if failed {
-		recent = append(recent, time.Now())
+		recent = append(recent, now)
 	}
-	s.failures[ip] = recent
+	if len(recent) == 0 {
+		delete(s.failures, key)
+	} else {
+		s.failures[key] = recent
+	}
 	return len(recent) >= 5
 }
 
@@ -180,6 +221,12 @@ func (r *Runtime) login(w http.ResponseWriter, req *http.Request, prefix string)
 	if !decode(w, req, &b) {
 		return
 	}
+	select {
+	case loginSem <- struct{}{}:
+		defer func() { <-loginSem }()
+	case <-req.Context().Done():
+		return
+	}
 	if !CheckPassword(r.config().PanelHash, b.Password) {
 		r.auth.limited(ip, true)
 		log.Printf("面板登录失败：%s", ip)
@@ -251,6 +298,12 @@ func (r *Runtime) api(w http.ResponseWriter, req *http.Request, api, session, pr
 			New     string `json:"new"`
 		}
 		if !decode(w, req, &b) {
+			return
+		}
+		select {
+		case loginSem <- struct{}{}:
+			defer func() { <-loginSem }()
+		case <-req.Context().Done():
 			return
 		}
 		if !CheckPassword(r.config().PanelHash, b.Current) {
@@ -385,6 +438,11 @@ func (r *Runtime) saveSettings(w http.ResponseWriter, req *http.Request) {
 		realitySNI = vless.DefaultRealitySNI
 	}
 	limit := int64(math.Round(b.BandwidthMbps * 125000))
+	portsChanged := old.Port != b.Port || old.PulsePort != pulsePort || old.PulseHopStart != hopStart || old.PulseHopEnd != hopEnd
+	msg := "设置已保存"
+	if portsChanged {
+		msg = "设置已保存（本机防火墙将在重启时自动放行新端口；若使用云服务器安全组，请同步放行）"
+	}
 	r.update(w, func(c *Config) bool {
 		wasReality := c.IsRealityEnabled()
 		restart := c.Port != b.Port || c.PulsePort != pulsePort || c.PulseHopStart != hopStart || c.PulseHopEnd != hopEnd || c.Inbound != b.Inbound || c.OutboundIP != b.OutboundIP || c.BandwidthLimit != limit || wasReality != realityOn || c.RealitySNI != realitySNI
@@ -392,7 +450,7 @@ func (r *Runtime) saveSettings(w http.ResponseWriter, req *http.Request) {
 		c.RealityEnabled = boolPtr(realityOn)
 		c.RealitySNI = realitySNI
 		return restart
-	}, "设置已保存")
+	}, msg)
 }
 
 // update validates and saves a change; changes the proxy must reload restart the service.

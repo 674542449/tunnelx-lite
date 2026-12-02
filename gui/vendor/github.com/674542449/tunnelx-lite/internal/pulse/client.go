@@ -40,6 +40,7 @@ type Client struct {
 	hsCipher *handshakeCipher
 
 	mu        sync.Mutex
+	migrateMu sync.Mutex
 	closed    bool
 	dialing   chan struct{}
 	sess      *Session
@@ -447,8 +448,10 @@ func (c *Client) handshake(parent context.Context) (*Session, *net.UDPConn, *net
 		handlers: SessionHandlers{
 			OnClosed: func(uint64) {
 				_ = uc.Close()
+				var activeConn *net.UDPConn
 				c.mu.Lock()
 				if c.sess == sess {
+					activeConn = c.conn
 					c.sess = nil
 					c.conn = nil
 					if c.hopCancel != nil {
@@ -457,6 +460,9 @@ func (c *Client) handshake(parent context.Context) (*Session, *net.UDPConn, *net
 					}
 				}
 				c.mu.Unlock()
+				if activeConn != nil && activeConn != uc {
+					_ = activeConn.Close()
+				}
 			},
 		},
 	})
@@ -513,6 +519,7 @@ func (c *Client) hopLoop(ctx context.Context, sess *Session) {
 		case <-timer.C:
 		}
 		nextPort := c.cfg.HopStart + int(binary.BigEndian.Uint16(r[:]))%span
+		beforeRecv := sess.LastRecvAt()
 		c.targetMu.Lock()
 		if c.target != nil {
 			next := *c.target
@@ -520,13 +527,50 @@ func (c *Client) hopLoop(ctx context.Context, sess *Session) {
 			c.target = &next
 		}
 		c.targetMu.Unlock()
-		// 立即发送一个加密 PING 让服务端将回复 socket 切换到新端口
+		// 立即发送加密 PING 通知服务端迁移回包端口，并检验新跳跃端口是否可达（防防火墙未放行或辅助端口占用导致黑洞）
 		sess.Ping()
+		probeWait := time.NewTimer(700 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			probeWait.Stop()
+			return
+		case <-sess.doneCh:
+			probeWait.Stop()
+			return
+		case <-probeWait.C:
+		}
+		if !sess.LastRecvAt().After(beforeRecv) {
+			sess.Ping()
+			fallbackWait := time.NewTimer(1500 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				fallbackWait.Stop()
+				return
+			case <-sess.doneCh:
+				fallbackWait.Stop()
+				return
+			case <-fallbackWait.C:
+			}
+			if !sess.LastRecvAt().After(beforeRecv) {
+				// 新跳跃端口无响应，自动回退至主端口以防断流
+				c.targetMu.Lock()
+				if c.target != nil {
+					back := *c.target
+					back.Port = c.cfg.Port
+					c.target = &back
+				}
+				c.targetMu.Unlock()
+				sess.Ping()
+			}
+		}
 	}
 }
 
 // MigrateSocket 供客户端在网络切换（或测试验证连接迁移）时切换本地源 UDP 端口而不断开现有流！
 func (c *Client) MigrateSocket(ctx context.Context) error {
+	c.migrateMu.Lock()
+	defer c.migrateMu.Unlock()
+
 	c.mu.Lock()
 	sess := c.sess
 	oldConn := c.conn
@@ -593,9 +637,16 @@ func (c *Client) MigrateSocket(ctx context.Context) error {
 		}
 	}()
 
+	beforeMigrate := sess.LastRecvAt()
 	sess.Ping()
+	// 蜂窝切换瞬间首包偶发丢失，80ms 后若未收到对端回包自动补发第二次探测，避免纯下行流等待 15 秒
+	time.AfterFunc(80*time.Millisecond, func() {
+		if sess.Alive() && !sess.LastRecvAt().After(beforeMigrate) {
+			sess.Ping()
+		}
+	})
 	if oldConn != nil {
-		time.AfterFunc(300*time.Millisecond, func() { _ = oldConn.Close() })
+		time.AfterFunc(350*time.Millisecond, func() { _ = oldConn.Close() })
 	}
 	return nil
 }

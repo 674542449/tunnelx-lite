@@ -2,6 +2,7 @@ package reality
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"io"
 	"math"
@@ -26,16 +27,30 @@ func DetectPostHandshakeRecordsLens(config *Config) {
 			key := config.Dest + " " + sni + " " + strconv.Itoa(alpn)
 			if _, loaded := GlobalPostHandshakeRecordsLens.LoadOrStore(key, false); !loaded {
 				go func() {
+					dialed := false
 					defer func() {
 						val, _ := GlobalPostHandshakeRecordsLens.Load(key)
 						if _, ok := val.(bool); ok {
-							GlobalPostHandshakeRecordsLens.Store(key, []int{})
+							if dialed {
+								GlobalPostHandshakeRecordsLens.Store(key, []int{})
+							} else {
+								GlobalPostHandshakeRecordsLens.Delete(key)
+							}
 						}
 					}()
-					target, err := net.Dial(config.Type, config.Dest)
+					dctx, dcancel := context.WithTimeout(context.Background(), 10*time.Second)
+					var target net.Conn
+					var err error
+					if config.DialContext != nil {
+						target, err = config.DialContext(dctx, config.Type, config.Dest)
+					} else {
+						target, err = (&net.Dialer{Timeout: 10 * time.Second}).DialContext(dctx, config.Type, config.Dest)
+					}
+					dcancel()
 					if err != nil {
 						return
 					}
+					dialed = true
 					defer target.Close()
 					if config.Xver == 1 || config.Xver == 2 {
 						if _, err = proxyproto.HeaderProxyFromAddrs(config.Xver, target.LocalAddr(), target.RemoteAddr()).WriteTo(target); err != nil {
@@ -71,7 +86,15 @@ func DetectPostHandshakeRecordsLens(config *Config) {
 					io.Copy(io.Discard, uConn)
 				}()
 				go func() {
-					target, err := net.Dial(config.Type, config.Dest)
+					dctx, dcancel := context.WithTimeout(context.Background(), 10*time.Second)
+					var target net.Conn
+					var err error
+					if config.DialContext != nil {
+						target, err = config.DialContext(dctx, config.Type, config.Dest)
+					} else {
+						target, err = (&net.Dialer{Timeout: 10 * time.Second}).DialContext(dctx, config.Type, config.Dest)
+					}
+					dcancel()
 					if err != nil {
 						return
 					}
