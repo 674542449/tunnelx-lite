@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"path/filepath"
 	"sync"
@@ -86,18 +85,13 @@ func (e *Engine) setProxyError(err error) {
 	}
 }
 
-// resolveHost keeps literal addresses and resolves a domain once, locally.
+// resolveHost keeps literal addresses and resolves a domain via anti-pollution DoH with system DNS fallback.
 func resolveHost(ctx context.Context, host string) (string, error) {
-	if ip := net.ParseIP(host); ip != nil {
-		return ip.String(), nil
-	}
-	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
-	addrs, err := net.DefaultResolver.LookupHost(ctx, host)
-	if err != nil || len(addrs) == 0 {
+	ip, err := client.ResolveServerHost(ctx, host)
+	if err != nil || ip == "" {
 		return "", fmt.Errorf("无法解析服务器域名 %s，请检查本地网络或改用 IP 分享链接", host)
 	}
-	return addrs[0], nil
+	return ip, nil
 }
 
 func (e *Engine) clientConfig(ctx context.Context, link share.Link) (config.Client, error) {
@@ -115,21 +109,99 @@ func (e *Engine) clientConfig(ctx context.Context, link share.Link) (config.Clie
 	return c, nil
 }
 
+func sleepWithContext(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
 // verifyGateway proves identity, key authentication and server data-plane readiness.
+// Transient packet drops or connection resets are retried once automatically; security
+// or authentication rejections fail immediately without retry.
 func verifyGateway(ctx context.Context, m *client.Mux) error {
 	if m.IsWarp() {
+		var lastStage string
+		var lastErr error
+		for attempt := 0; attempt < 2; attempt++ {
+			if attempt > 0 {
+				m.ResetCarriers()
+				if !sleepWithContext(ctx, 200*time.Millisecond) {
+					return ctx.Err()
+				}
+			}
+			probe, stop := context.WithTimeout(ctx, 12*time.Second)
+			err := m.EnsureWarpSession(probe)
+			stop()
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err != nil {
+				lastStage, lastErr = "session", err
+				continue
+			}
+			admit, stopAdmit := context.WithTimeout(ctx, 8*time.Second)
+			t, err := m.OpenTCP(admit, "127.0.0.1:9")
+			stopAdmit()
+			if err == nil {
+				t.Close()
+				return nil
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			var rejected *client.RequestError
+			if errors.As(err, &rejected) && rejected.Known {
+				return nil
+			}
+			lastStage, lastErr = "admit", err
+		}
+		if lastStage == "session" && lastErr != nil {
+			return errors.New("无法建立 TXWarp 安全连接：请确认服务器端口已放行，或重新从面板复制最新分享链接（" + lastErr.Error() + "）")
+		}
+		return errors.New("TXWarp 通道验证超时，请检查服务器网络连通性")
+	}
+
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			m.ResetCarriers()
+			if !sleepWithContext(ctx, 200*time.Millisecond) {
+				return ctx.Err()
+			}
+		}
 		probe, stop := context.WithTimeout(ctx, 12*time.Second)
-		err := m.EnsureWarpSession(probe)
+		res, err := m.PublicGET(probe)
+		if res != nil {
+			io.Copy(io.Discard, io.LimitReader(res.Body, 8192))
+			res.Body.Close()
+		}
 		stop()
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if err != nil {
-			return errors.New("无法建立 TXWarp 安全连接：请确认服务器端口已放行，或重新从面板复制最新分享链接（" + err.Error() + "）")
+			if client.IsSecurityError(err) || attempt == 1 {
+				return errors.New("无法与服务器建立安全连接：请检查地址和端口是否放行，或分享链接是否来自这台服务器")
+			}
+			continue
 		}
-		admit, stopAdmit := context.WithTimeout(ctx, 8*time.Second)
-		defer stopAdmit()
+		if res.StatusCode != 200 {
+			if attempt == 1 {
+				return errors.New("无法与服务器建立安全连接：请检查地址和端口是否放行，或分享链接是否来自这台服务器")
+			}
+			continue
+		}
+		if !m.LastECH.Load() {
+			return errors.New("服务器没有接受 ECH 加密握手，请确认分享链接与服务器一致")
+		}
+
+		admit, stopAdmit := context.WithTimeout(ctx, 10*time.Second)
 		t, err := m.OpenTCP(admit, "127.0.0.1:9")
+		stopAdmit()
 		if err == nil {
 			t.Close()
 			return nil
@@ -141,40 +213,12 @@ func verifyGateway(ctx context.Context, m *client.Mux) error {
 		if errors.As(err, &rejected) && rejected.Known {
 			return nil
 		}
-		return errors.New("TXWarp 通道验证超时，请检查服务器网络连通性")
-	}
-	probe, stop := context.WithTimeout(ctx, 15*time.Second)
-	defer stop()
-	res, err := m.PublicGET(probe)
-	if res != nil {
-		io.Copy(io.Discard, io.LimitReader(res.Body, 8192))
-		res.Body.Close()
-	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	if err != nil || res.StatusCode != 200 {
-		return errors.New("无法与服务器建立安全连接：请检查地址和端口是否放行，或分享链接是否来自这台服务器")
-	}
-	if !m.LastECH.Load() {
-		return errors.New("服务器没有接受 ECH 加密握手，请确认分享链接与服务器一致")
-	}
-	admit, stopAdmit := context.WithTimeout(ctx, 10*time.Second)
-	defer stopAdmit()
-	t, err := m.OpenTCP(admit, "127.0.0.1:9")
-	if err == nil {
-		t.Close()
-		return nil
-	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	var rejected *client.RequestError
-	if errors.As(err, &rejected) && rejected.Known {
-		return nil
-	}
-	if errors.As(err, &rejected) {
-		return errors.New("密钥认证失败：服务器的密钥可能已被重置，请从面板复制新的分享链接重新导入")
+		if errors.As(err, &rejected) {
+			return errors.New("密钥认证失败：服务器的密钥可能已被重置，请从面板复制新的分享链接重新导入")
+		}
+		if client.IsSecurityError(err) {
+			return errors.New("无法与服务器建立安全连接：请检查地址和端口是否放行，或分享链接是否来自这台服务器")
+		}
 	}
 	return errors.New("服务器响应超时，请稍后重试或更换服务器")
 }
@@ -218,10 +262,23 @@ func (e *Engine) MigrateNetwork() {
 }
 
 func (e *Engine) connect(id string, systemProxy bool, recovery uint64, externalTUN bool, externalDNS []string) (result error) {
-	if !e.lifecycle.TryLock() {
+	if e.shuttingDown.Load() {
+		return errors.New("客户端正在退出")
+	}
+	e.mu.Lock()
+	alreadyConnecting := recovery == 0 && e.connecting
+	e.mu.Unlock()
+	if alreadyConnecting {
+		return errors.New("正在连接中，请勿重复点击")
+	}
+	// 客户端刚启动恢复残留代理或刚点击断开时 lifecycle 可能短暂占用数秒，平滑排队等待而非立即报错失败
+	if !e.lifecycle.LockTimeout(12 * time.Second) {
 		return errors.New("正在处理连接，请稍后重试")
 	}
 	defer e.lifecycle.Unlock()
+	if e.shuttingDown.Load() {
+		return errors.New("客户端正在退出")
+	}
 	e.mu.Lock()
 	if recovery != 0 && (!e.recovering || e.recoveryEpoch != recovery || e.recoveryContext.Err() != nil) {
 		e.mu.Unlock()
@@ -261,7 +318,11 @@ func (e *Engine) connect(id string, systemProxy bool, recovery uint64, externalT
 		cancel()
 		if !committed {
 			if tun != nil {
-				result = errors.Join(result, tun.Close())
+				tunWait := 20 * time.Second
+				if e.shuttingDown.Load() {
+					tunWait = 5 * time.Second
+				}
+				result = errors.Join(result, tun.CloseTimeout(tunWait))
 			}
 			if enabled {
 				err := e.system.Restore()
@@ -285,6 +346,9 @@ func (e *Engine) connect(id string, systemProxy bool, recovery uint64, externalT
 			}
 		}
 		e.mu.Unlock()
+		if !committed && result != nil && !errors.Is(result, context.Canceled) && recovery == 0 {
+			e.recordConn("connect_failed", id, link.Name, result.Error())
+		}
 	}()
 	if err := e.recoverProxy(); err != nil {
 		return err
@@ -418,7 +482,7 @@ func (e *Engine) Disconnect() error {
 	e.beginStop()
 	e.lifecycle.Lock()
 	defer e.endStop()
-	return e.disconnect()
+	return e.disconnectWithTimeout(20 * time.Second)
 }
 
 func (e *Engine) beginStop() {
@@ -449,6 +513,10 @@ func (e *Engine) disconnectSession(expected *client.Mux) error {
 
 // disconnect is called with lifecycle held, never while mu is held.
 func (e *Engine) disconnect() error {
+	return e.disconnectWithTimeout(20 * time.Second)
+}
+
+func (e *Engine) disconnectWithTimeout(tunTimeout time.Duration) error {
 	e.mu.Lock()
 	m, p, l, cancel, finish, healthDone := e.mux, e.proxy, e.logger, e.cancel, e.finish, e.healthDone
 	tun, nodeID, nodeName := e.tun, e.nodeID, e.nodeName
@@ -456,28 +524,34 @@ func (e *Engine) disconnect() error {
 	e.nodeID, e.nodeName, e.stage = "", "", "disconnected"
 	e.mu.Unlock()
 	if m == nil {
+		if e.shuttingDown.Load() {
+			// On process exit when already disconnected, avoid spawning a 30s PowerShell orphan check if no state file exists.
+			return e.recoverProxy()
+		}
 		return e.recoverProxy()
 	}
 	e.recordConn("disconnect", nodeID, nodeName, "")
 	var tunErr error
 	if tun != nil {
-		tunErr = tun.Close()
+		tunErr = tun.CloseTimeout(tunTimeout)
 	}
 	err := errors.Join(tunErr, e.system.Restore())
 	e.setProxyError(err)
 	if cancel != nil {
 		cancel()
 	}
+	// Close listeners, client sockets and upstream carriers FIRST so any in-flight
+	// health probe or diagnostics socket read wakes up immediately instead of blocking.
+	if p != nil {
+		p.Close()
+	} else {
+		m.Close()
+	}
 	if finish != nil {
 		finish()
 	}
 	if healthDone != nil {
 		<-healthDone
-	}
-	if p != nil {
-		p.Close()
-	} else {
-		m.Close()
 	}
 	m.FinishDiagnostics()
 	if l != nil {

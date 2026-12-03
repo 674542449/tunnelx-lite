@@ -476,3 +476,94 @@ func TestMultiplexedStripesFastOpenFlowControlAndUDP(t *testing.T) {
 		t.Fatalf("traffic counters not recorded: up=%d down=%d", upBytes.Load(), downBytes.Load())
 	}
 }
+
+func TestStaggeredHappyEyeballsAndColdBurstCoalescing(t *testing.T) {
+	privB64, pubB64, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok := randToken(t)
+	wsrv, err := NewServer(ServerConfig{
+		PrivateKey: privB64,
+		Tokens:     []string{tok},
+		Dialer:     localTestDialer{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var accepted atomic.Int64
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			n := accepted.Add(1)
+			if n == 1 {
+				// 模拟跨境首条 TCP 五元组丢包黑洞（接收连接但永不返回 ServerInit）
+				t.Cleanup(func() { _ = c.Close() })
+				continue
+			}
+			go func(raw net.Conn) {
+				pc := newTestPeekConn(raw)
+				if !wsrv.TryHandleConn(ctx, pc) {
+					_ = raw.Close()
+				}
+			}(c)
+		}
+	}()
+
+	cli, err := NewClient(ClientConfig{
+		ServerIP:       "127.0.0.1",
+		Port:           ln.Addr().(*net.TCPAddr).Port,
+		Token:          tok,
+		PublicKey:      pubB64,
+		Stripes:        4,
+		ConnectTimeout: 6 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	// 16 个并发调用同时在空连接池上触发建连：验证单航班合并（不爆发 16 路握手）+ 1.4s 错峰竞速自动绕过黑洞
+	const callers = 16
+	start := time.Now()
+	var wg sync.WaitGroup
+	errs := make(chan error, callers)
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cctx, ccancel := context.WithTimeout(ctx, 5*time.Second)
+			defer ccancel()
+			if _, err := cli.EnsureSession(cctx); err != nil {
+				errs <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Fatalf("EnsureSession failed under dropped first conn: %v", e)
+	}
+	elapsed := time.Since(start)
+	if elapsed < 1200*time.Millisecond || elapsed > 3500*time.Millisecond {
+		t.Fatalf("expected Happy-Eyeballs recovery around ~1.4s, got %v", elapsed)
+	}
+	if got := accepted.Load(); got != 2 {
+		t.Fatalf("expected cold burst coalescing + Happy-Eyeballs to open exactly 2 TCP conns (1 blackholed + 1 winner), got %d", got)
+	}
+	if cli.DialCount() != 1 {
+		t.Fatalf("expected exactly 1 completed session dial, got %d", cli.DialCount())
+	}
+}

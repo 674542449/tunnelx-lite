@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -59,15 +60,32 @@ type Mux struct {
 	direct            directPoolState
 	directUnsupported atomic.Bool
 	visionSupported   atomic.Bool
+	prewarmed         atomic.Bool
 	bindAddr          net.Addr // tests only: source address for carrier dials
-	uplinkIfV4        uint32
-	uplinkIfV6        uint32
+	uplinkIfV4        atomic.Uint32
+	uplinkIfV6        atomic.Uint32
 }
 
 // SetUplinkInterface binds carrier dials to the physical uplink interface (used
-// for latency probes while TUN is active so probes bypass the TUN adapter).
+// in TUN mode so all subsequent carrier handshakes and probes bypass the TUN adapter).
 func (m *Mux) SetUplinkInterface(ifV4, ifV6 uint32) {
-	m.uplinkIfV4, m.uplinkIfV6 = ifV4, ifV6
+	prevV4 := m.uplinkIfV4.Swap(ifV4)
+	prevV6 := m.uplinkIfV6.Swap(ifV6)
+	if (ifV4 != prevV4 || ifV6 != prevV6) && (ifV4 != 0 || ifV6 != 0) {
+		// Drop any pre-TUN verification sockets that were opened before the
+		// physical interface index was known so future streams strictly bind IP_UNICAST_IF.
+		m.closeDirectPool()
+		m.resetWarpCarriers()
+	}
+}
+
+func (m *Mux) dynamicUplinkControl() func(network, address string, c syscall.RawConn) error {
+	return func(network, address string, c syscall.RawConn) error {
+		if ctrl := uplinkControl(m.uplinkIfV4.Load(), m.uplinkIfV6.Load()); ctrl != nil {
+			return ctrl(network, address, c)
+		}
+		return nil
+	}
 }
 
 // ResetCarriers 在物理网络切换（如 Wi-Fi <-> 5G）后立即清空空闲直连池并将现有承载连接标记为排空。
@@ -239,15 +257,129 @@ func (m *Mux) grow() {
 	m.h2Pool = append(m.h2Pool, entry)
 }
 
-// dialCarrier opens one TLS + HTTP/2 connection to the server.
+const tlsHappyEyeballsDelay = 1500 * time.Millisecond
+
+func raceStaggered[T any](ctx context.Context, delay time.Duration, dial func(context.Context) (T, error), closeFn func(T)) (T, error) {
+	var zero T
+	if err := ctx.Err(); err != nil {
+		return zero, err
+	}
+	type outcome struct {
+		val T
+		err error
+	}
+	out := make(chan outcome, 2)
+	var claimed atomic.Bool
+	deliver := func(actx context.Context) {
+		v, err := dial(actx)
+		if err == nil && !claimed.CompareAndSwap(false, true) {
+			closeFn(v)
+			return
+		}
+		out <- outcome{val: v, err: err}
+	}
+
+	ctx1, cancel1 := context.WithCancel(ctx)
+	go deliver(ctx1)
+
+	timer := time.NewTimer(delay)
+	select {
+	case r := <-out:
+		timer.Stop()
+		cancel1()
+		return r.val, r.err
+	case <-ctx.Done():
+		timer.Stop()
+		cancel1()
+		if !claimed.CompareAndSwap(false, true) {
+			if r := <-out; r.err == nil {
+				closeFn(r.val)
+			}
+		}
+		return zero, ctx.Err()
+	case <-timer.C:
+	}
+
+	ctx2, cancel2 := context.WithCancel(ctx)
+	go deliver(ctx2)
+
+	pending := 2
+	var firstErr error
+	for pending > 0 {
+		select {
+		case r := <-out:
+			pending--
+			if r.err == nil {
+				cancel1()
+				cancel2()
+				return r.val, nil
+			}
+			if securityError(r.err) {
+				cancel1()
+				cancel2()
+				if !claimed.CompareAndSwap(false, true) {
+					for {
+						w := <-out
+						if w.err == nil {
+							closeFn(w.val)
+							break
+						}
+					}
+				}
+				return zero, r.err
+			}
+			if firstErr == nil {
+				firstErr = r.err
+			}
+		case <-ctx.Done():
+			cancel1()
+			cancel2()
+			if !claimed.CompareAndSwap(false, true) {
+				for {
+					r := <-out
+					if r.err == nil {
+						closeFn(r.val)
+						break
+					}
+				}
+			}
+			return zero, ctx.Err()
+		}
+	}
+	cancel1()
+	cancel2()
+	return zero, firstErr
+}
+
+// dialCarrier opens one TLS + HTTP/2 connection to the server using staggered Happy-Eyeballs.
 func (m *Mux) dialCarrier(ctx context.Context) (*h2Carrier, error) {
 	if m.tls == nil {
 		return nil, errors.New("TLS configuration unavailable for this transport")
 	}
-	t := m.tls.Clone()
-	t.NextProtos = []string{"h2"}
-	nd := &net.Dialer{LocalAddr: m.bindAddr, KeepAlive: 30 * time.Second, Control: uplinkControl(m.uplinkIfV4, m.uplinkIfV6)}
-	raw, e := nd.DialContext(ctx, "tcp", m.address())
+	tc, e := raceStaggered(ctx, tlsHappyEyeballsDelay, func(actx context.Context) (*tls.Conn, error) {
+		t := m.tls.Clone()
+		t.NextProtos = []string{"h2"}
+		nd := &net.Dialer{LocalAddr: m.bindAddr, KeepAlive: 30 * time.Second, Control: m.dynamicUplinkControl()}
+		raw, err := nd.DialContext(actx, "tcp", m.address())
+		if err != nil {
+			return nil, err
+		}
+		tuneCarrierTCP(raw)
+		conn := tls.Client(raw, t)
+		if err = conn.HandshakeContext(actx); err != nil {
+			_ = raw.Close()
+			return nil, err
+		}
+		if conn.ConnectionState().NegotiatedProtocol != "h2" {
+			_ = conn.Close()
+			return nil, errors.New("server did not negotiate HTTP/2")
+		}
+		return conn, nil
+	}, func(conn *tls.Conn) {
+		if conn != nil {
+			_ = conn.Close()
+		}
+	})
 	if e != nil {
 		fields := errorFields(e)
 		fields["transport"] = "h2"
@@ -255,21 +387,7 @@ func (m *Mux) dialCarrier(ctx context.Context) (*h2Carrier, error) {
 		m.event(ctx, "carrier_dial_failed", fields)
 		return nil, e
 	}
-	tuneCarrierTCP(raw)
-	tc := tls.Client(raw, t)
-	if e = tc.HandshakeContext(ctx); e != nil {
-		raw.Close()
-		fields := errorFields(e)
-		fields["transport"] = "h2"
-		fields["stage"] = "tcp_tls_handshake"
-		m.event(ctx, "carrier_dial_failed", fields)
-		return nil, e
-	}
 	var c net.Conn = tc
-	if tc.ConnectionState().NegotiatedProtocol != "h2" {
-		c.Close()
-		return nil, errors.New("server did not negotiate HTTP/2")
-	}
 	m.LastECH.Store(tc.ConnectionState().ECHAccepted)
 	m.TLSVersion.Store(uint32(tc.ConnectionState().Version))
 	m.CipherSuite.Store(uint32(tc.ConnectionState().CipherSuite))
@@ -323,6 +441,9 @@ func (m *Mux) failedH2Carrier(ctx context.Context, cc *http2.ClientConn, err err
 	}
 	return ctx.Err() == nil
 }
+// IsSecurityError reports whether e is a certificate, pin, or ECH verification failure that must never be retried.
+func IsSecurityError(e error) bool { return securityError(e) }
+
 func securityError(e error) bool {
 	var a x509.UnknownAuthorityError
 	var b x509.HostnameError
@@ -585,7 +706,7 @@ func (m *Mux) PublicGET(ctx context.Context) (*http.Response, error) {
 	if e != nil {
 		return nil, e
 	}
-	probe.SetUplinkInterface(m.uplinkIfV4, m.uplinkIfV6)
+	probe.SetUplinkInterface(m.uplinkIfV4.Load(), m.uplinkIfV6.Load())
 	probe.recorder.Store(m.recorder.Load())
 	res, e := probe.publicGET(ctx)
 	m.LastECH.Store(probe.LastECH.Load())

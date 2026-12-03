@@ -121,7 +121,7 @@ func errorFields(e error) map[string]any {
 func (m *Mux) SetDiagnostics(l *diagnostics.Logger) { m.recorder.Store(l) }
 func (m *Mux) LoggingStatus() map[string]any        { return m.recorder.Load().Status() }
 func (m *Mux) FinishDiagnostics() {
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(200 * time.Millisecond)
 	for {
 		m.flowMu.Lock()
 		n := len(m.flows)

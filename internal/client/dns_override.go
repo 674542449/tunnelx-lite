@@ -382,3 +382,81 @@ func (p *Proxy) allAnswersAreCN(answer []byte) bool {
 	}
 	return true
 }
+
+var fakeIPRange = netip.MustParsePrefix("198.18.0.0/15")
+
+func isUsableServerIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return ip.IsValid() &&
+		!ip.IsUnspecified() &&
+		!ip.IsLoopback() &&
+		!ip.IsMulticast() &&
+		!ip.IsLinkLocalUnicast() &&
+		!fakeIPRange.Contains(ip)
+}
+
+func pickPreferredIP(ips []netip.Addr) (string, bool) {
+	var firstV6 netip.Addr
+	for _, raw := range ips {
+		ip := raw.Unmap()
+		if !isUsableServerIP(ip) {
+			continue
+		}
+		if ip.Is4() {
+			return ip.String(), true
+		}
+		if !firstV6.IsValid() {
+			firstV6 = ip
+		}
+	}
+	if firstV6.IsValid() {
+		return firstV6.String(), true
+	}
+	return "", false
+}
+
+// ResolveServerHost 解析节点分享链接中的域名：字面量 IP 直接返回；域名优先通过内置加密 DoH（223.5.5.5 / 1.12.12.12）
+// 防污染解析并自动过滤 127.0.0.1 / 0.0.0.0 / 198.18.0.0/15（Fake-IP）等污染结果，不可达时平滑回退系统 DNS。
+func ResolveServerHost(ctx context.Context, host string) (string, error) {
+	trimmed := strings.Trim(strings.TrimSpace(host), "[]")
+	if addr, err := netip.ParseAddr(trimmed); err == nil {
+		return addr.Unmap().String(), nil
+	}
+	if strings.EqualFold(trimmed, "localhost") {
+		addrs, err := net.DefaultResolver.LookupHost(ctx, trimmed)
+		if err != nil || len(addrs) == 0 {
+			return "", errors.New("failed to resolve localhost")
+		}
+		return addrs[0], nil
+	}
+
+	fqdn := strings.TrimSuffix(strings.ToLower(trimmed), ".") + "."
+	if name, err := dnsmessage.NewName(fqdn); err == nil {
+		b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: 0x545a, RecursionDesired: true})
+		b.StartQuestions()
+		q := dnsmessage.Question{Name: name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET}
+		if b.Question(q) == nil {
+			if query, qerr := b.Finish(); qerr == nil {
+				dohProxy := &Proxy{}
+				dohCtx, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)
+				h := dnsmessage.Header{ID: 0x545a, RecursionDesired: true}
+				ans := dohProxy.queryDomesticUpstreams(dohCtx, h, q, query)
+				cancel()
+				dohProxy.resetDirectDoHClient()
+				if ipStr, ok := pickPreferredIP(extractAnswerIPs(ans)); ok {
+					return ipStr, nil
+				}
+			}
+		}
+	}
+
+	sysCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	sysIPs, err := net.DefaultResolver.LookupNetIP(sysCtx, "ip", trimmed)
+	if err == nil {
+		if ipStr, ok := pickPreferredIP(sysIPs); ok {
+			return ipStr, nil
+		}
+	}
+	return "", errors.New("server host resolution failed")
+}

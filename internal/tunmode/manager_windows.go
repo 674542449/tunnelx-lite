@@ -24,6 +24,7 @@ import (
 	"syscall"
 	"time"
 	"unicode/utf16"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -43,12 +44,50 @@ type Uplink struct {
 type Manager struct {
 	mu      sync.Mutex
 	cmd     *exec.Cmd
+	job     windows.Handle
 	input   io.WriteCloser
+	output  io.ReadCloser
 	done    chan struct{}
 	err     error
 	state   string
 	changed bool
 	uplink  Uplink
+}
+
+// attachKillOnCloseJob binds the PowerShell watcher (and its child tun2socks.exe)
+// to a Windows Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE so neither child
+// can ever remain orphaned in the background if txlite-client.exe exits or crashes.
+func attachKillOnCloseJob(pid int) windows.Handle {
+	if pid <= 0 {
+		return 0
+	}
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil || job == 0 {
+		return 0
+	}
+	var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	if _, err := windows.SetInformationJobObject(
+		job,
+		windows.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&info)),
+		uint32(unsafe.Sizeof(info)),
+	); err != nil {
+		_ = windows.CloseHandle(job)
+		return 0
+	}
+	proc, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(pid))
+	if err != nil {
+		_ = windows.CloseHandle(job)
+		return 0
+	}
+	err = windows.AssignProcessToJobObject(job, proc)
+	_ = windows.CloseHandle(proc)
+	if err != nil {
+		_ = windows.CloseHandle(job)
+		return 0
+	}
+	return job
 }
 
 func Elevated() bool { return windows.GetCurrentProcessToken().IsElevated() }
@@ -163,9 +202,12 @@ func (m *Manager) Start(ctx context.Context, state, socks string, exempt []strin
 	if e = c.Start(); e != nil {
 		return e
 	}
+	job := attachKillOnCloseJob(c.Process.Pid)
 	m.mu.Lock()
 	m.cmd = c
+	m.job = job
 	m.input = input
+	m.output = out
 	m.done = make(chan struct{})
 	m.state = state
 	m.uplink = Uplink{}
@@ -175,6 +217,10 @@ func (m *Manager) Start(ctx context.Context, state, socks string, exempt []strin
 	}
 	if e != nil {
 		input.Close()
+		_ = out.Close()
+		if job != 0 {
+			_ = windows.CloseHandle(job)
+		}
 		c.Process.Kill()
 		c.Wait()
 		close(m.done)
@@ -272,8 +318,8 @@ func FlushDNS(ctx context.Context) error {
 func (m *Manager) Close() error { return m.CloseTimeout(20 * time.Second) }
 func (m *Manager) CloseTimeout(timeout time.Duration) error {
 	m.mu.Lock()
-	input, done, c, state := m.input, m.done, m.cmd, m.state
-	m.input = nil
+	input, output, job, done, c, state := m.input, m.output, m.job, m.done, m.cmd, m.state
+	m.input, m.output, m.job = nil, nil, 0
 	m.mu.Unlock()
 	if done == nil {
 		return nil
@@ -283,9 +329,19 @@ func (m *Manager) CloseTimeout(timeout time.Duration) error {
 	}
 	select {
 	case <-done:
+		if job != 0 {
+			_ = windows.CloseHandle(job)
+		}
 	case <-time.After(timeout):
-		if c != nil {
-			c.Process.Kill()
+		if job != 0 {
+			// Closing the Job Object atomically terminates powershell.exe and tun2socks.exe.
+			_ = windows.CloseHandle(job)
+		}
+		if c != nil && c.Process != nil {
+			_ = c.Process.Kill()
+		}
+		if output != nil {
+			_ = output.Close()
 		}
 		return fmt.Errorf("TUN 清理超时，请以管理员权限使用“恢复网络”：%s", filepath.Base(state))
 	}

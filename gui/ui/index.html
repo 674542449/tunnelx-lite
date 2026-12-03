@@ -26,7 +26,7 @@ try {
       </div>
       <div class="brand-info">
         <strong class="brand-name">txlite</strong>
-        <span class="brand-ver" id="brand-version">v0.8.0</span>
+        <span class="brand-ver" id="brand-version">v0.8.1</span>
       </div>
     </div>
 
@@ -105,6 +105,17 @@ try {
         </div>
       </div>
     </section>
+
+    <div class="sidebar-footer" aria-label="窗口与退出操作">
+      <button type="button" id="btn-hide-tray" class="sidebar-foot-btn" title="隐藏主界面到系统托盘（保持后台运行）">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="7 13 12 18 17 13"/><line x1="12" y1="6" x2="12" y2="18"/></svg>
+        <span>隐藏到托盘</span>
+      </button>
+      <button type="button" id="btn-quit-app" class="sidebar-foot-btn quit" title="断开代理、恢复网络并彻底退出进程">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+        <span>退出程序</span>
+      </button>
+    </div>
   </aside>
 
   <main class="content">
@@ -340,14 +351,26 @@ try {
           <article class="card">
             <div class="card-head">
               <div>
-                <h2>外观主题</h2>
-                <p class="card-desc">默认跟随 Windows 系统浅色 / 深色模式。</p>
+                <h2>外观与窗口行为</h2>
+                <p class="card-desc">配置界面深浅色主题，以及代理运行期间点击窗口右上角关闭按钮（✕）时的默认动作。</p>
               </div>
             </div>
-            <div class="theme-segmented" role="radiogroup" aria-label="界面主题">
-              <button type="button" class="theme-btn" role="radio" aria-checked="true" data-theme-choice="system" id="theme-system-btn">跟随系统</button>
-              <button type="button" class="theme-btn" role="radio" aria-checked="false" data-theme-choice="light">浅色</button>
-              <button type="button" class="theme-btn" role="radio" aria-checked="false" data-theme-choice="dark">深色</button>
+            <div class="field">
+              <span class="field-label">界面主题</span>
+              <div class="theme-segmented" role="radiogroup" aria-label="界面主题">
+                <button type="button" class="theme-btn" role="radio" aria-checked="true" data-theme-choice="system" id="theme-system-btn">跟随系统</button>
+                <button type="button" class="theme-btn" role="radio" aria-checked="false" data-theme-choice="light">浅色</button>
+                <button type="button" class="theme-btn" role="radio" aria-checked="false" data-theme-choice="dark">深色</button>
+              </div>
+            </div>
+            <div class="field">
+              <span class="field-label">连接中点击右上角关闭（✕）时</span>
+              <div class="theme-segmented" role="radiogroup" aria-label="连接中关闭窗口行为">
+                <button type="button" class="close-action-btn active" role="radio" aria-checked="true" data-close-action="ask">每次询问</button>
+                <button type="button" class="close-action-btn" role="radio" aria-checked="false" data-close-action="tray">最小化到托盘</button>
+                <button type="button" class="close-action-btn" role="radio" aria-checked="false" data-close-action="quit">断开并退出</button>
+              </div>
+              <p class="field-note">未连接状态下点击右上角 ✕ 将直接彻底退出程序，绝不驻留后台。</p>
             </div>
           </article>
 
@@ -420,6 +443,24 @@ try {
     <div class="dialog-actions">
       <button value="cancel" type="button" class="btn" id="dialog-cancel">取消</button>
       <button value="ok" type="submit" class="btn btn-accent" id="dialog-ok">确定</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="close-dialog" closedby="any" aria-labelledby="close-dialog-title">
+  <form method="dialog" id="close-dialog-form">
+    <div class="dialog-head">
+      <h1 id="close-dialog-title" class="dialog-h1">关闭窗口</h1>
+      <button type="submit" value="cancel" class="dialog-x" aria-label="取消">✕</button>
+    </div>
+    <p class="close-dialog-desc">当前代理连接正在运行，请选择关闭窗口时的操作：</p>
+    <label class="close-remember-row">
+      <input type="checkbox" id="close-remember">
+      <span>记住我的选择（可在「代理设置」随时修改）</span>
+    </label>
+    <div class="dialog-actions">
+      <button type="submit" value="tray" class="btn" autofocus>最小化到托盘</button>
+      <button type="submit" value="quit" class="btn btn-danger">断开并彻底退出</button>
     </div>
   </form>
 </dialog>

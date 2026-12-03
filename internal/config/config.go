@@ -182,7 +182,7 @@ func (c *Client) Validate() error {
 		return errors.New("max_connections must be 1..1024")
 	}
 	if c.ConnectTimeout == 0 {
-		c.ConnectTimeout = 5
+		c.ConnectTimeout = 8
 	}
 	if c.ConnectTimeout < 1 || c.ConnectTimeout > 60 {
 		return errors.New("connect timeout must be 1..60 seconds")

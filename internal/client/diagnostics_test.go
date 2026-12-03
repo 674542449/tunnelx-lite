@@ -192,4 +192,14 @@ func TestWarpDiagnosticsAndTLSGuardsDoNotPanic(t *testing.T) {
 	dcancel()
 	wait()
 	l.Close()
+
+	// 验证在 warpClient 已初始化（如 verifyGateway 阶段 ifV4=0）后调用 SetUplinkInterface，
+	// 后续新建连接会动态读取最新网卡索引并重置旧条带，防止 TUN 流量自环。
+	if _, err := m.warpClient(); err != nil {
+		t.Fatalf("warpClient init failed: %v", err)
+	}
+	m.SetUplinkInterface(12, 0)
+	if got := m.uplinkIfV4.Load(); got != 12 {
+		t.Fatalf("expected dynamic uplinkIfV4=12, got %d", got)
+	}
 }

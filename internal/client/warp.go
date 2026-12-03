@@ -37,7 +37,7 @@ func (m *Mux) warpClient() (*warp.Client, error) {
 		Stripes:        4,
 		ConnectTimeout: m.Config.Timeout(),
 		LocalAddr:      m.bindAddr,
-		Control:        uplinkControl(m.uplinkIfV4, m.uplinkIfV6),
+		Control:        m.dynamicUplinkControl(),
 	})
 	if err != nil {
 		return nil, err
@@ -69,7 +69,7 @@ func (m *Mux) ProbeWarp(ctx context.Context) (time.Duration, error) {
 		Stripes:        1,
 		ConnectTimeout: m.Config.Timeout(),
 		LocalAddr:      m.bindAddr,
-		Control:        uplinkControl(m.uplinkIfV4, m.uplinkIfV6),
+		Control:        m.dynamicUplinkControl(),
 	})
 	if err != nil {
 		return 0, err

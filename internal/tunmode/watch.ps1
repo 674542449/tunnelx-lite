@@ -105,29 +105,40 @@ try {
     $guid = '{' + [Guid]::NewGuid().ToString() + '}'
     $saved = @{Alias=$alias;GUID=$guid;Routes=@();ChildPID=0;ChildStart=''}
     $networkBaseline = Get-UplinkSignature
-    $uplinkInfo = Get-UplinkInfo
-    # Resolve original egress before installing any capture route.
+    $uplinkInfo = $null
+    # Resolve original egress before installing any capture route; retry briefly if a prior tunnelX-* adapter is finishing NDIS teardown.
     $exits = @()
-    foreach ($address in $cfg.Exempt | Select-Object -Unique) {
-        $route = @(Find-NetRoute -RemoteIPAddress $address -ErrorAction SilentlyContinue | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_NetRoute' -and $null -ne $_.NextHop })[0]
-        if ($route -and $route.DestinationPrefix -in @('0.0.0.0/0','0.0.0.0/1','128.0.0.0/1','::/0','::/1','8000::/1')) {
-            $routeNic = Get-NetAdapter -InterfaceIndex $route.InterfaceIndex -ErrorAction SilentlyContinue
-            if (Test-IsVirtualAdapter $routeNic) {
-                $physIdx = if ($address.Contains(':')) { $uplinkInfo.if_v6 } else { $uplinkInfo.if_v4 }
-                $defPrefix = if ($address.Contains(':')) { '::/0' } else { '0.0.0.0/0' }
-                if ($physIdx -gt 0 -and $physIdx -ne $route.InterfaceIndex) {
-                    $physRoute = @(Get-NetRoute -DestinationPrefix $defPrefix -InterfaceIndex $physIdx -ErrorAction SilentlyContinue | Select-Object -First 1)[0]
-                    if ($physRoute) { $route = $physRoute }
+    for ($routeTry = 0; $routeTry -lt 12; $routeTry++) {
+        $uplinkInfo = Get-UplinkInfo
+        $exits = @()
+        $needRetry = $false
+        foreach ($address in $cfg.Exempt | Select-Object -Unique) {
+            $route = @(Find-NetRoute -RemoteIPAddress $address -ErrorAction SilentlyContinue | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_NetRoute' -and $null -ne $_.NextHop })[0]
+            if ($route -and $route.DestinationPrefix -in @('0.0.0.0/0','0.0.0.0/1','128.0.0.0/1','::/0','::/1','8000::/1')) {
+                $routeNic = Get-NetAdapter -InterfaceIndex $route.InterfaceIndex -ErrorAction SilentlyContinue
+                if (Test-IsVirtualAdapter $routeNic) {
+                    $physIdx = if ($address.Contains(':')) { $uplinkInfo.if_v6 } else { $uplinkInfo.if_v4 }
+                    $defPrefix = if ($address.Contains(':')) { '::/0' } else { '0.0.0.0/0' }
+                    if ($physIdx -gt 0 -and $physIdx -ne $route.InterfaceIndex) {
+                        $physRoute = @(Get-NetRoute -DestinationPrefix $defPrefix -InterfaceIndex $physIdx -ErrorAction SilentlyContinue | Select-Object -First 1)[0]
+                        if ($physRoute) { $route = $physRoute }
+                    }
                 }
             }
+            if (-not $route -and $address -ne $cfg.Exempt[0]) { continue }
+            if (-not $route -or $route.InterfaceAlias -like 'tunnelX-*') {
+                $needRetry = $true
+                break
+            }
+            $bits = if ($address.Contains(':')) {128} else {32}
+            $prefix = $address + '/' + $bits
+            if (-not (Get-NetRoute -DestinationPrefix $prefix -InterfaceIndex $route.InterfaceIndex -ErrorAction SilentlyContinue)) {
+                $exits += @{Prefix=$prefix;Index=$route.InterfaceIndex;NextHop=$route.NextHop;Metric=4276}
+            }
         }
-        if (-not $route -and $address -ne $cfg.Exempt[0]) { continue }
-        if (-not $route -or $route.InterfaceAlias -like 'tunnelX-*') { throw '无法确定原有节点出口路由' }
-        $bits = if ($address.Contains(':')) {128} else {32}
-        $prefix = $address + '/' + $bits
-        if (-not (Get-NetRoute -DestinationPrefix $prefix -InterfaceIndex $route.InterfaceIndex -ErrorAction SilentlyContinue)) {
-            $exits += @{Prefix=$prefix;Index=$route.InterfaceIndex;NextHop=$route.NextHop;Metric=4276}
-        }
+        if (-not $needRetry) { break }
+        if ($routeTry -eq 11) { throw '无法确定原有节点出口路由' }
+        Start-Sleep -Milliseconds 250
     }
     Save-State $saved
     $start = [Diagnostics.ProcessStartInfo]::new()
@@ -136,7 +147,11 @@ try {
     $start.Arguments = '--device tun://' + $alias + '?guid=' + $guid + ' --proxy socks5://' + $cfg.SOCKS + ' --mtu 1500 --tcp-sndbuf 4m --tcp-rcvbuf 4m --tcp-auto-tuning --loglevel error'
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
+    $start.RedirectStandardInput = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
     $child = [Diagnostics.Process]::Start($start)
+    try { $child.StandardInput.Close(); $child.BeginOutputReadLine(); $child.BeginErrorReadLine() } catch { }
     $saved.ChildPID = $child.Id
     $saved.ChildStart = $child.StartTime.ToUniversalTime().Ticks.ToString()
     Save-State $saved

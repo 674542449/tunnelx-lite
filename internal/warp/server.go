@@ -89,7 +89,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		privKey:    priv,
 		tokHashes:  hashes,
 		replay:     newReplayGuard(),
-		hsSem:      make(chan struct{}, 128),
+		hsSem:      make(chan struct{}, 256),
 		streamSem:  make(chan struct{}, cfg.MaxStreams),
 		udpDialSem: make(chan struct{}, 128),
 	}, nil
@@ -104,7 +104,7 @@ func (s *Server) TryHandleConn(ctx context.Context, pc PeekConn) bool {
 	default:
 		return false
 	}
-	_ = pc.SetDeadline(time.Now().Add(2500 * time.Millisecond))
+	_ = pc.SetDeadline(time.Now().Add(8 * time.Second))
 	ciphers, matched, err := serverTryHandshake(pc, s.privKey, s.tokHashes, s.replay)
 	<-s.hsSem
 	_ = pc.SetDeadline(time.Time{})

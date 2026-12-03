@@ -328,4 +328,34 @@ func TestBuiltinDirectPresetsNetEaseAndTencent(t *testing.T) {
 			t.Errorf("%s should remain proxied when only tencent enabled: %+v", proxied, d)
 		}
 	}
+
+	// Only Alibaba enabled in Global mode: Alibaba ecosystem goes direct + domestic DNS, overseas AliExpress/Lazada & Google stay proxied.
+	aliRules, err := BuildDirectPresetsRules([]string{"alibaba"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rAli, err := NewGlobal(rules, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rAli.DirectPresets = aliRules
+	for _, host := range []string{
+		"www.taobao.com", "detail.tmall.com", "openapi.alipay.com", "gw.alipayobjects.com",
+		"h5.goofish.com", "detail.1688.com", "im.dingtalk.com", "api.alipan.com",
+		"restapi.amap.com", "v.youku.com", "h5.ele.me", "vt.quark.cn",
+		"tongyi.aliyun.com", "img.alicdn.com", "oss-cn-hangzhou.aliyuncs.com",
+	} {
+		d := rAli.Decide(context.Background(), host+":443")
+		if !d.Direct || d.Reason != "preset_direct" {
+			t.Errorf("alibaba %s: got %+v, want direct/preset_direct", host, d)
+		}
+		if !rAli.IsDomesticDomain(host) || rAli.IsProxyDomain(host) {
+			t.Errorf("alibaba %s: expected domestic DNS and non-proxy", host)
+		}
+	}
+	for _, proxied := range []string{"aliexpress.com", "lazada.com", "wx.qq.com", "google.com"} {
+		if d := rAli.Decide(context.Background(), proxied+":443"); d.Direct {
+			t.Errorf("%s should remain proxied when only alibaba enabled: %+v", proxied, d)
+		}
+	}
 }

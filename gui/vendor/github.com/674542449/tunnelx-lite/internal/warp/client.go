@@ -14,11 +14,19 @@ import (
 )
 
 const (
-	defaultStripes   = 4
-	prewarmStripes   = 2
-	readIdleInterval = 25 * time.Second
-	pingWaitTimeout  = 5 * time.Second
+	defaultStripes         = 4
+	prewarmStripes         = 2
+	readIdleInterval       = 25 * time.Second
+	pingWaitTimeout        = 5 * time.Second
+	warpHappyEyeballsDelay = 1400 * time.Millisecond
 )
+
+type warpDial struct {
+	done   chan struct{}
+	cancel context.CancelFunc
+	sess   *Session
+	err    error
+}
 
 // ClientConfig 配置 TXWarp 客户端多条带自适应连接池。
 type ClientConfig struct {
@@ -41,6 +49,8 @@ type Client struct {
 
 	mu       sync.Mutex
 	stripes  []*Session
+	inflight *warpDial
+	epoch    uint64
 	cursor   uint64
 	growing  bool
 	closed   bool
@@ -86,6 +96,7 @@ func (c *Client) Prewarm() {
 		c.mu.Unlock()
 		return
 	}
+	epoch := c.epoch
 	want := min(prewarmStripes, c.maxStripe) - len(c.stripes)
 	c.mu.Unlock()
 	for i := 0; i < want; i++ {
@@ -97,7 +108,7 @@ func (c *Client) Prewarm() {
 				return
 			}
 			c.mu.Lock()
-			if c.closed || len(c.stripes) >= c.maxStripe {
+			if c.closed || c.epoch != epoch || len(c.stripes) >= c.maxStripe {
 				c.mu.Unlock()
 				_ = sess.Close()
 				return
@@ -123,9 +134,14 @@ func (c *Client) Probe(ctx context.Context) (time.Duration, error) {
 	return sess.Ping(ctx)
 }
 
-// ResetCarriers 在物理网络切换（如 Wi-Fi <-> 5G）后将旧条带置为排空关闭，迫使新流量立即走新网卡重建。
+// ResetCarriers 在物理网络切换（如 Wi-Fi <-> 5G 或 TUN 绑定物理网卡）后将旧条带置为关闭，迫使新流量立即走新网卡重建。
 func (c *Client) ResetCarriers() {
 	c.mu.Lock()
+	c.epoch++
+	if c.inflight != nil {
+		c.inflight.cancel()
+		c.inflight = nil
+	}
 	old := c.stripes
 	c.stripes = nil
 	c.mu.Unlock()
@@ -148,7 +164,7 @@ func (c *Client) OpenStream(ctx context.Context, target string, waitAck bool) (*
 		if errors.As(err, &oe) || ctx.Err() != nil {
 			return nil, err
 		}
-		if attempt == 0 && sess.IsClosed() {
+		if attempt == 0 && sess.IsDraining() {
 			continue
 		}
 		return nil, err
@@ -169,7 +185,7 @@ func (c *Client) OpenUDP(ctx context.Context, target string) (*UDPStream, error)
 		if ctx.Err() != nil {
 			return nil, err
 		}
-		if attempt == 0 && sess.IsClosed() {
+		if attempt == 0 && sess.IsDraining() {
 			continue
 		}
 		return nil, err
@@ -178,60 +194,127 @@ func (c *Client) OpenUDP(ctx context.Context, target string) (*UDPStream, error)
 }
 
 func (c *Client) pickSession(ctx context.Context) (*Session, error) {
-	c.mu.Lock()
-	if c.closed {
+	for round := 0; round < 2; round++ {
+		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			return nil, net.ErrClosed
+		}
+		kept := c.stripes[:0]
+		for _, s := range c.stripes {
+			if !s.IsDraining() {
+				kept = append(kept, s)
+			}
+		}
+		c.stripes = kept
+
+		if len(c.stripes) > 0 {
+			start := int(c.cursor % uint64(len(c.stripes)))
+			c.cursor++
+			order := make([]*Session, 0, len(c.stripes))
+			order = append(order, c.stripes[start:]...)
+			order = append(order, c.stripes[:start]...)
+			sort.SliceStable(order, func(i, j int) bool {
+				return order[i].ActiveStreams() < order[j].ActiveStreams()
+			})
+			chosen := order[0]
+			// 当选中的最小负载条带已经有并发流，且尚未达到条带上限时，后台异步扩容新条带分摊负载
+			if chosen.ActiveStreams() > 0 && len(c.stripes) < c.maxStripe && !c.growing {
+				c.growing = true
+				go c.growStripe(c.epoch)
+			}
+			c.mu.Unlock()
+			return chosen, nil
+		}
+
+		// 当池为空时合并并发建连请求，避免浏览器/TUN 瞬间突发数十个流同时发起 TCP 握手触发运营商限流或产生游离连接
+		if c.inflight != nil {
+			wait := c.inflight
+			c.mu.Unlock()
+			select {
+			case <-wait.done:
+				if wait.err != nil {
+					if round == 0 && errors.Is(wait.err, errCarrierReset) && ctx.Err() == nil {
+						continue
+					}
+					return nil, wait.err
+				}
+				return wait.sess, nil
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+
+		dialCtx, cancel := context.WithTimeout(context.Background(), c.cfg.ConnectTimeout)
+		wait := &warpDial{done: make(chan struct{}), cancel: cancel}
+		epoch := c.epoch
+		c.inflight = wait
 		c.mu.Unlock()
-		return nil, net.ErrClosed
-	}
-	kept := c.stripes[:0]
-	for _, s := range c.stripes {
-		if !s.IsDraining() {
-			kept = append(kept, s)
+
+		go func() {
+			sess, err := c.dialSession(dialCtx)
+			cancel()
+
+			c.mu.Lock()
+			if c.inflight == wait {
+				c.inflight = nil
+			}
+			if err != nil {
+				if !c.closed && c.epoch != epoch {
+					err = errCarrierReset
+				}
+				c.mu.Unlock()
+				wait.err = err
+				close(wait.done)
+				return
+			}
+			if c.closed {
+				c.mu.Unlock()
+				_ = sess.Close()
+				wait.err = net.ErrClosed
+				close(wait.done)
+				return
+			}
+			if c.epoch != epoch {
+				c.mu.Unlock()
+				_ = sess.Close()
+				wait.err = errCarrierReset
+				close(wait.done)
+				return
+			}
+			if len(c.stripes) < c.maxStripe {
+				c.stripes = append(c.stripes, sess)
+				c.mu.Unlock()
+				wait.sess = sess
+				close(wait.done)
+				return
+			}
+			existing := c.stripes[0]
+			c.mu.Unlock()
+			_ = sess.Close()
+			wait.sess = existing
+			close(wait.done)
+		}()
+
+		select {
+		case <-wait.done:
+			if wait.err != nil {
+				if round == 0 && errors.Is(wait.err, errCarrierReset) && ctx.Err() == nil {
+					continue
+				}
+				return nil, wait.err
+			}
+			return wait.sess, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
 	}
-	c.stripes = kept
-
-	if len(c.stripes) > 0 {
-		start := int(c.cursor % uint64(len(c.stripes)))
-		c.cursor++
-		order := make([]*Session, 0, len(c.stripes))
-		order = append(order, c.stripes[start:]...)
-		order = append(order, c.stripes[:start]...)
-		sort.SliceStable(order, func(i, j int) bool {
-			return order[i].ActiveStreams() < order[j].ActiveStreams()
-		})
-		chosen := order[0]
-		// 当选中的最小负载条带已经有并发流，且尚未达到条带上限时，后台异步扩容新条带分摊负载
-		if chosen.ActiveStreams() > 0 && len(c.stripes) < c.maxStripe && !c.growing {
-			c.growing = true
-			go c.growStripe()
-		}
-		c.mu.Unlock()
-		return chosen, nil
-	}
-	c.mu.Unlock()
-
-	dialCtx, cancel := context.WithTimeout(ctx, c.cfg.ConnectTimeout)
-	sess, err := c.dialSession(dialCtx)
-	cancel()
-	if err != nil {
-		return nil, err
-	}
-
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		_ = sess.Close()
-		return nil, net.ErrClosed
-	}
-	if len(c.stripes) < c.maxStripe {
-		c.stripes = append(c.stripes, sess)
-	}
-	c.mu.Unlock()
-	return sess, nil
+	return nil, net.ErrClosed
 }
 
-func (c *Client) growStripe() {
+var errCarrierReset = errors.New("TXWarp carrier reset during dial")
+
+func (c *Client) growStripe(epoch uint64) {
 	ctx, cancel := context.WithTimeout(context.Background(), c.cfg.ConnectTimeout)
 	sess, err := c.dialSession(ctx)
 	cancel()
@@ -242,14 +325,93 @@ func (c *Client) growStripe() {
 	if err != nil {
 		return
 	}
-	if c.closed || len(c.stripes) >= c.maxStripe {
+	if c.closed || c.epoch != epoch || len(c.stripes) >= c.maxStripe {
 		_ = sess.Close()
 		return
 	}
 	c.stripes = append(c.stripes, sess)
 }
 
+// dialSession 采用错峰竞速拨号（Staggered Happy-Eyeballs）：首条连接若因跨境丢包或临时五元组限流卡住超过 1.4s，
+// 自动在全新源端口上并发发起第二条候选握手，取最先完成者并立即回收另一条，消除单次丢包导致的 5s-12s 连接失败。
 func (c *Client) dialSession(ctx context.Context) (*Session, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	type dialOutcome struct {
+		sess *Session
+		err  error
+	}
+	out := make(chan dialOutcome, 2)
+	var claimed atomic.Bool
+	deliver := func(actx context.Context) {
+		s, err := c.dialSessionOnce(actx)
+		if err == nil && !claimed.CompareAndSwap(false, true) {
+			_ = s.Close()
+			return
+		}
+		out <- dialOutcome{sess: s, err: err}
+	}
+
+	ctx1, cancel1 := context.WithCancel(ctx)
+	go deliver(ctx1)
+
+	timer := time.NewTimer(warpHappyEyeballsDelay)
+	select {
+	case r := <-out:
+		timer.Stop()
+		cancel1()
+		return r.sess, r.err
+	case <-ctx.Done():
+		timer.Stop()
+		cancel1()
+		if !claimed.CompareAndSwap(false, true) {
+			if r := <-out; r.sess != nil {
+				_ = r.sess.Close()
+			}
+		}
+		return nil, ctx.Err()
+	case <-timer.C:
+	}
+
+	ctx2, cancel2 := context.WithCancel(ctx)
+	go deliver(ctx2)
+
+	pending := 2
+	var firstErr error
+	for pending > 0 {
+		select {
+		case r := <-out:
+			pending--
+			if r.err == nil {
+				cancel1()
+				cancel2()
+				return r.sess, nil
+			}
+			if firstErr == nil {
+				firstErr = r.err
+			}
+		case <-ctx.Done():
+			cancel1()
+			cancel2()
+			if !claimed.CompareAndSwap(false, true) {
+				for {
+					r := <-out
+					if r.sess != nil {
+						_ = r.sess.Close()
+						break
+					}
+				}
+			}
+			return nil, ctx.Err()
+		}
+	}
+	cancel1()
+	cancel2()
+	return nil, firstErr
+}
+
+func (c *Client) dialSessionOnce(ctx context.Context) (*Session, error) {
 	addr := net.JoinHostPort(c.cfg.ServerIP, strconv.Itoa(c.cfg.Port))
 	nd := &net.Dialer{
 		Timeout:   c.cfg.ConnectTimeout,
@@ -333,6 +495,11 @@ func (c *Client) Close() error {
 		return nil
 	}
 	c.closed = true
+	c.epoch++
+	if c.inflight != nil {
+		c.inflight.cancel()
+		c.inflight = nil
+	}
 	close(c.closedCh)
 	list := c.stripes
 	c.stripes = nil

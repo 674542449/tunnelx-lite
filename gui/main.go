@@ -12,7 +12,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/getlantern/systray"
@@ -37,9 +39,12 @@ var trayIcon []byte
 const webView2URL = "https://developer.microsoft.com/en-us/microsoft-edge/webview2/"
 
 type App struct {
-	engine  *app.Engine
-	ctx     context.Context
-	dataDir string
+	engine             *app.Engine
+	ctx                context.Context
+	dataDir            string
+	quitting           atomic.Bool
+	allowClose         atomic.Bool
+	closePromptPending atomic.Bool
 }
 
 type ImportResult struct {
@@ -50,6 +55,9 @@ type ImportResult struct {
 func (a *App) Status() map[string]any {
 	s := a.engine.Status()
 	s["data_directory"] = a.dataDir
+	if a.closePromptPending.Swap(false) {
+		s["close_prompt_pending"] = true
+	}
 	return s
 }
 func (a *App) Servers() []app.ServerView { return a.engine.Servers() }
@@ -92,6 +100,9 @@ func (a *App) SaveProxyMode(mode, exceptions string) error {
 func (a *App) SaveDirectPresets(presets []string) error {
 	return a.engine.SaveDirectPresets(presets)
 }
+func (a *App) SaveCloseAction(action string) error {
+	return a.engine.SaveCloseAction(action)
+}
 func (a *App) SaveTUN(enabled bool) error { return a.engine.SaveTUN(enabled) }
 func (a *App) SaveDNS(enabled bool, domestic, remote string) error {
 	return a.engine.SaveDNS(enabled, domestic, remote)
@@ -133,16 +144,66 @@ func (a *App) SetTheme(theme string) error {
 	}
 	return nil
 }
-func (a *App) Minimize() { rt.WindowHide(a.ctx) }
+func (a *App) Minimize() {
+	a.rememberWindow()
+	if a.ctx != nil {
+		rt.WindowHide(a.ctx)
+	}
+}
+
 func (a *App) Quit() error {
-	// A failed proxy restore after the tunnel is down must not trap the user:
-	// the saved state is kept and restored on the next start.
-	if err := a.engine.Disconnect(); err != nil && a.engine.Status()["connected"] == true {
-		return err
+	if !a.quitting.CompareAndSwap(false, true) {
+		return nil
 	}
 	a.rememberWindow()
-	rt.Quit(a.ctx)
+	if a.ctx != nil {
+		rt.WindowHide(a.ctx)
+	}
+	systray.Quit()
+	// 硬超时看门狗：即使系统底层驱动、WMI 或 WebView2 拆卸异常挂起，也绝不允许进程残留后台。
+	go func() {
+		time.Sleep(6 * time.Second)
+		_ = a.engine.ReleaseNetwork()
+		os.Exit(0)
+	}()
+	go func() {
+		_ = a.engine.Shutdown()
+		a.allowClose.Store(true)
+		if a.ctx != nil {
+			rt.Quit(a.ctx)
+		}
+		time.Sleep(500 * time.Millisecond)
+		os.Exit(0)
+	}()
 	return nil
+}
+
+func (a *App) onBeforeClose(ctx context.Context) bool {
+	if a.allowClose.Load() {
+		return false
+	}
+	if a.quitting.Load() {
+		return true
+	}
+	s := a.engine.Status()
+	active := s["connected"] == true || s["connection_state"] == "connecting"
+	if !active {
+		_ = a.Quit()
+		return true
+	}
+	switch a.engine.CloseAction() {
+	case "tray":
+		a.Minimize()
+		return true
+	case "quit":
+		_ = a.Quit()
+		return true
+	default:
+		a.closePromptPending.Store(true)
+		rt.WindowShow(ctx)
+		rt.EventsEmit(ctx, "txlite:confirm-close")
+		return true
+	}
 }
 
 func (a *App) toggleConnection() {
@@ -166,33 +227,35 @@ func (a *App) startup(ctx context.Context) {
 	// Shutting down or signing out while connected must not leave Windows
 	// pointing at a proxy or TUN NRPT DNS rule that is about to disappear.
 	watchSessionEnd(func() { _ = a.engine.ReleaseNetwork() })
-	go systray.Run(func() {
-		systray.SetIcon(trayIcon)
-		systray.SetTitle("txlite")
-		systray.SetTooltip("txlite")
-		show := systray.AddMenuItem("显示主界面", "")
-		toggle := systray.AddMenuItem("连接 / 断开", "")
-		systray.AddSeparator()
-		quit := systray.AddMenuItem("退出", "")
-		go func() {
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-show.ClickedCh:
-					rt.WindowShow(ctx)
-				case <-toggle.ClickedCh:
-					a.toggleConnection()
-				case <-quit.ClickedCh:
-					if a.Quit() != nil {
+	// systray 创建隐藏 Win32 窗口并运行 GetMessageW 消息泵，必须独占绑定同一个 OS 线程，
+	// 否则 Go 调度器迁移协程会导致托盘菜单点击无响应以及 Quit() 时 WM_CLOSE 投递失效。
+	go func() {
+		runtime.LockOSThread()
+		systray.Run(func() {
+			systray.SetIcon(trayIcon)
+			systray.SetTitle("txlite")
+			systray.SetTooltip("txlite")
+			show := systray.AddMenuItem("显示主界面", "")
+			toggle := systray.AddMenuItem("连接 / 断开", "")
+			systray.AddSeparator()
+			quit := systray.AddMenuItem("退出", "")
+			go func() {
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-show.ClickedCh:
 						rt.WindowShow(ctx)
-					} else {
+					case <-toggle.ClickedCh:
+						go a.toggleConnection()
+					case <-quit.ClickedCh:
+						_ = a.Quit()
 						return
 					}
 				}
-			}
-		}()
-	}, func() {})
+			}()
+		}, func() {})
+	}()
 }
 
 func dataDirectory(exeDir, stateDir string) (string, error) {
@@ -229,7 +292,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	defer engine.Close()
+	defer engine.Shutdown()
 	a := &App{engine: engine, dataDir: dir}
 	ui, err := fs.Sub(assets, "ui")
 	if err != nil {
@@ -243,8 +306,8 @@ func run() error {
 	return wails.Run(&options.App{
 		Title: "txlite", Width: geometry.Width, Height: geometry.Height, MinWidth: 800, MinHeight: 540,
 		AssetServer: &assetserver.Options{Assets: ui}, BackgroundColour: &options.RGBA{R: 244, G: 246, B: 250, A: 255},
-		OnStartup: a.startup, OnBeforeClose: func(context.Context) bool { a.rememberWindow(); return false },
-		OnShutdown: func(context.Context) { engine.Close(); systray.Quit() }, HideWindowOnClose: true, Bind: []any{a},
+		OnStartup: a.startup, OnBeforeClose: a.onBeforeClose,
+		OnShutdown: func(context.Context) { systray.Quit(); _ = engine.Shutdown() }, HideWindowOnClose: false, Bind: []any{a},
 		SingleInstanceLock: &options.SingleInstanceLock{UniqueId: "7c8bd4f0-0e3f-4b1b-9f1a-3b1e1d7c6a11", OnSecondInstanceLaunch: func(options.SecondInstanceData) {
 			if a.ctx != nil {
 				rt.WindowShow(a.ctx)

@@ -12,6 +12,7 @@ let servers = [];
 let selected = '';
 let probes = new Map();
 let busy = false;
+let probeAllBusy = false;
 let refreshing = false;
 let menuFor = '';
 let activeView = 'nodes';
@@ -141,6 +142,9 @@ async function refresh() {
     selected = status.preferences?.selected_id || servers[0]?.id || '';
   }
   render();
+  if (status.close_prompt_pending) {
+    openCloseConfirmDialog();
+  }
 }
 
 function makeIconBtn(title, cls, svgPath, onClick) {
@@ -241,7 +245,7 @@ function render() {
   const mode = pref.proxy_mode === 'global' ? 'global' : 'bypass_cn';
   const tun = status.tun || {};
 
-  $('brand-version').textContent = status.version || 'v0.8.0';
+  $('brand-version').textContent = status.version || 'v0.8.1';
   $('nav-node-count').textContent = String(servers.length);
   $('header-node-count').textContent = servers.length + ' 个节点';
 
@@ -263,7 +267,7 @@ function render() {
   $('connect-btn').classList.toggle('on', on);
   $('connect-btn').disabled = busy || going || (!on && !selected);
   $('cancel-btn').hidden = !going;
-  $('probe-all').disabled = busy || !servers.length;
+  $('probe-all').disabled = busy || probeAllBusy || !servers.length;
 
   // Transport chip
   const chip = $('transport-chip');
@@ -658,6 +662,16 @@ function hydrateSettings(force) {
   $('info-datadir').textContent = status.data_directory || '—';
   $('info-version').textContent = status.version || '—';
   updateThemeButtons();
+  updateCloseActionButtons();
+}
+
+function updateCloseActionButtons() {
+  const cur = status.close_action || 'ask';
+  for (const btn of document.querySelectorAll('.close-action-btn')) {
+    const on = btn.dataset.closeAction === cur;
+    btn.classList.toggle('active', on);
+    btn.setAttribute('aria-checked', String(on));
+  }
 }
 
 // Theme management following modern-web-guidance (dark-mode & dark-mode-toggle)
@@ -704,8 +718,8 @@ window.addEventListener('storage', e => {
 
 // Actions
 async function connectTo(id) {
-  if (connected()) {
-    if (status.node_id === id) return;
+  if (connected() || connecting()) {
+    if (connected() && status.node_id === id) return;
     await bridge().Disconnect();
   }
   await bridge().SavePreferences(id);
@@ -753,15 +767,49 @@ async function importText(text) {
 
 // Native Modal Dialog + light-dismiss fallback when closedby is unsupported
 const dlg = $('dialog');
+const closeDlg = $('close-dialog');
 dlg.addEventListener('close', () => { dlg.returnValue = ''; });
 if (!('closedBy' in HTMLDialogElement.prototype)) {
   const outside = (e, d) => {
     const r = d.getBoundingClientRect();
     return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
   };
-  let pressedOutside = false;
-  dlg.addEventListener('pointerdown', e => { pressedOutside = outside(e, dlg); });
-  dlg.addEventListener('pointerup', e => { if (pressedOutside && outside(e, dlg)) dlg.close(); });
+  for (const d of document.querySelectorAll('dialog[closedby="any"]')) {
+    let pressedOutside = false;
+    d.addEventListener('pointerdown', e => { pressedOutside = outside(e, d); });
+    d.addEventListener('pointerup', e => { if (pressedOutside && outside(e, d)) d.close(); });
+  }
+}
+
+function openCloseConfirmDialog() {
+  if (!closeDlg || closeDlg.open) return;
+  if (dlg.open) dlg.close('cancel');
+  $('close-remember').checked = false;
+  closeDlg.returnValue = '';
+  closeDlg.showModal();
+}
+
+closeDlg.addEventListener('close', async () => {
+  const choice = closeDlg.returnValue;
+  closeDlg.returnValue = '';
+  if (choice !== 'tray' && choice !== 'quit') return;
+  const remember = $('close-remember').checked;
+  if (remember) {
+    try {
+      await bridge().SaveCloseAction(choice);
+      status.close_action = choice;
+      updateCloseActionButtons();
+    } catch {}
+  }
+  if (choice === 'tray') {
+    try { await bridge().Minimize(); } catch {}
+  } else if (choice === 'quit') {
+    try { await bridge().Quit(); } catch {}
+  }
+});
+
+if (window.runtime?.EventsOn) {
+  window.runtime.EventsOn('txlite:confirm-close', openCloseConfirmDialog);
 }
 
 function dialog(title, nodes, onOk, okText = '确定', destructive = false) {
@@ -811,7 +859,18 @@ function closeMenu() { $('menu').hidden = true; }
 async function command(cmd, id) {
   const s = servers.find(v => v.id === id);
   if (!s) return;
-  if (cmd === 'connect') return task('连接', () => connectTo(id));
+  if (cmd === 'connect') {
+    // 若当前正在连接其他卡住的节点，允许直接双击/右键切换到新节点：先自动取消旧连接再切过去
+    if (connecting()) {
+      if (status.node_id === id) return;
+      try { await bridge().CancelConnect(); } catch {}
+      for (let i = 0; i < 40 && busy; i++) {
+        await new Promise(r => setTimeout(r, 50));
+      }
+    }
+    selected = id;
+    return task('连接', () => connectTo(id));
+  }
   if (cmd === 'probe') return probe(id);
   if (cmd === 'copy') {
     return task('复制分享链接', async () => {
@@ -936,18 +995,29 @@ $('empty-paste').onclick = () => task('导入', () => importText());
 $('import-manual').onclick = openManualImport;
 $('empty-manual').onclick = openManualImport;
 
-$('probe-all').onclick = () => task('测试延迟', async () => {
+$('probe-all').onclick = async () => {
+  if (probeAllBusy || !servers.length) return;
+  probeAllBusy = true;
   for (const s of servers) probes.set(s.id, { busy: true });
   render();
   log('正在并发测试全部服务器延迟…');
-  for (const r of await bridge().ProbeAll()) {
-    probes.set(r.id, r.error ? { error: r.error } : { ms: r.ms });
+  try {
+    for (const r of await bridge().ProbeAll()) {
+      probes.set(r.id, r.error ? { error: r.error } : { ms: r.ms });
+    }
+    const ok = [...probes.values()].filter(p => p.ms !== undefined).length;
+    const msg = '延迟测试完成：' + ok + ' / ' + servers.length + ' 个可用';
+    log(msg, 'ok');
+    toast(msg, 'ok');
+  } catch (e) {
+    const t = errText(e);
+    log('测试延迟失败：' + t, 'err');
+    toast('测试延迟失败：' + t, 'err');
+  } finally {
+    probeAllBusy = false;
+    render();
   }
-  const ok = [...probes.values()].filter(p => p.ms !== undefined).length;
-  const msg = '延迟测试完成：' + ok + ' / ' + servers.length + ' 个可用';
-  log(msg, 'ok');
-  toast(msg, 'ok');
-});
+};
 
 $('save-exceptions').onclick = () => task('保存直连例外', async () => {
   const mode = status.preferences?.proxy_mode === 'global' ? 'global' : 'bypass_cn';
@@ -1022,6 +1092,29 @@ $('logs-open-dir').onclick = doOpenLogs;
 for (const btn of document.querySelectorAll('.theme-btn')) {
   btn.onclick = () => applyTheme(btn.dataset.themeChoice);
 }
+
+for (const btn of document.querySelectorAll('.close-action-btn')) {
+  btn.onclick = async () => {
+    const act = btn.dataset.closeAction;
+    try {
+      await bridge().SaveCloseAction(act);
+      status.close_action = act;
+      updateCloseActionButtons();
+      const labels = { ask: '每次询问', tray: '最小化到托盘', quit: '断开并退出' };
+      toast('关闭窗口行为已设为「' + (labels[act] || act) + '」', 'ok');
+    } catch (e) {
+      toast(errText(e), 'err');
+    }
+  };
+}
+
+$('btn-hide-tray').onclick = () => {
+  bridge().Minimize().catch(() => {});
+};
+$('btn-quit-app').onclick = () => {
+  log('正在断开连接并退出程序…');
+  bridge().Quit().catch(e => toast(errText(e), 'err'));
+};
 
 $('btn-check-sites').onclick = runSiteCheck;
 $('empty-check-start').onclick = runSiteCheck;

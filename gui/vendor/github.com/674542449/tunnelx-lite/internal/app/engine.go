@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/674542449/tunnelx-lite/internal/client"
@@ -21,7 +22,7 @@ import (
 	"github.com/674542449/tunnelx-lite/internal/tunmode"
 )
 
-const Version = "v0.8.0"
+const Version = "v0.8.1"
 
 type Settings struct {
 	SOCKS string `json:"socks_listen"`
@@ -34,8 +35,9 @@ type Preferences struct {
 	ProxyMode     string   `json:"proxy_mode"`
 	TUNEnabled    bool     `json:"tun_enabled,omitempty"`
 	DirectDomains []string `json:"direct_domains"`
-	DirectPresets []string `json:"direct_presets,omitempty"` // 可选开启的内置直连规则包，如 ["netease", "tencent"]
+	DirectPresets []string `json:"direct_presets,omitempty"` // 可选开启的内置直连规则包，如 ["netease", "tencent", "alibaba"]
 	Transport     string   `json:"transport,omitempty"`      // "tcp" (direct TLS 1.3 + Vision)
+	CloseAction   string   `json:"close_action,omitempty"`   // 连接中点右上角关闭行为：""("ask")、"tray"(最小化到托盘) 或 "quit"(断开并退出)
 	// DNSOverride enables encrypted split-horizon DNS (default true when nil):
 	// domestic CN domains use encrypted DoH (default AliDNS + DNSPod), while
 	// overseas/unknown domains resolve through the encrypted proxy tunnel.
@@ -75,9 +77,40 @@ type HealthLayer struct {
 	ErrorKind   string `json:"error_kind"`
 }
 
+type chanMutex chan struct{}
+
+func newChanMutex() chanMutex { return make(chan struct{}, 1) }
+
+func (m chanMutex) Lock() { m <- struct{}{} }
+
+func (m chanMutex) TryLock() bool {
+	select {
+	case m <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (m chanMutex) LockTimeout(d time.Duration) bool {
+	if m.TryLock() {
+		return true
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case m <- struct{}{}:
+		return true
+	case <-t.C:
+		return false
+	}
+}
+
+func (m chanMutex) Unlock() { <-m }
+
 type Engine struct {
 	// lifecycle serializes changes to the live proxy; network waits never hold mu.
-	lifecycle                            sync.Mutex
+	lifecycle                            chanMutex
 	mu                                   sync.Mutex
 	root                                 string
 	settings                             Settings
@@ -114,6 +147,9 @@ type Engine struct {
 	recovering                           bool
 	recoveryAttempt                      int
 	connLogs                             []ConnLog
+	shuttingDown                         atomic.Bool
+	shutdownOnce                         sync.Once
+	shutdownErr                          error
 }
 
 func (e *Engine) statePath(name string) string { return filepath.Join(e.root, "state", name) }
@@ -128,7 +164,7 @@ func New(root string, settings Settings) (*Engine, error) {
 	if settings.Web == "" {
 		settings.Web = "127.0.0.1:9080"
 	}
-	e := &Engine{root: root, settings: settings, preferences: Preferences{ProxyMode: routing.Bypass}, stage: "disconnected", healthInterval: 30 * time.Second, healthTimeout: 5 * time.Second}
+	e := &Engine{lifecycle: newChanMutex(), root: root, settings: settings, preferences: Preferences{ProxyMode: routing.Bypass}, stage: "disconnected", healthInterval: 30 * time.Second, healthTimeout: 5 * time.Second}
 	var err error
 	e.rules, e.ruleInfo, err = routing.Load(e.statePath("routing-rules.json"))
 	if err != nil {
@@ -155,6 +191,7 @@ func New(root string, settings Settings) (*Engine, error) {
 			} else {
 				p.DirectPresets = nil
 			}
+			p.CloseAction = normalizeCloseAction(p.CloseAction)
 			e.preferences = p
 		} else {
 			e.startupWarning += " 本机偏好无法读取，已使用默认设置。"
@@ -220,6 +257,7 @@ func (e *Engine) Status() map[string]any {
 	s["routing_rules"] = e.ruleInfo
 	s["direct_presets"] = append([]string(nil), e.preferences.DirectPresets...)
 	s["available_direct_presets"] = routing.BuiltinDirectPresets()
+	s["close_action"] = e.closeActionLocked()
 	s["transport_preference"] = e.preferences.transport()
 	s["tun_enabled"] = e.preferences.TUNEnabled
 	s["tun_active"] = e.proxy != nil && e.proxy.TUN
@@ -281,7 +319,56 @@ func (e *Engine) ConnLogs() []ConnLog {
 	return append([]ConnLog(nil), e.connLogs...)
 }
 
-func (e *Engine) Close() error { return e.Disconnect() }
+func normalizeCloseAction(action string) string {
+	switch action {
+	case "tray", "quit":
+		return action
+	default:
+		return ""
+	}
+}
+
+func (e *Engine) closeActionLocked() string {
+	if a := normalizeCloseAction(e.preferences.CloseAction); a != "" {
+		return a
+	}
+	return "ask"
+}
+
+// CloseAction 返回连接状态下点击窗口右上角关闭按钮的用户偏好（"ask"、"tray" 或 "quit"）。
+func (e *Engine) CloseAction() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.closeActionLocked()
+}
+
+// SaveCloseAction 保存连接状态下点击窗口右上角关闭按钮的行为偏好。
+func (e *Engine) SaveCloseAction(action string) error {
+	switch action {
+	case "", "ask", "tray", "quit":
+	default:
+		return errors.New("关闭窗口行为设置无效")
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	p := e.preferences
+	p.CloseAction = normalizeCloseAction(action)
+	return e.savePreferencesLocked(p)
+}
+
+// Shutdown 在桌面进程退出时幂等、有界地断开代理并恢复系统代理与 TUN 路由，防止重复调用或卡留后台。
+func (e *Engine) Shutdown() error {
+	e.shuttingDown.Store(true)
+	e.shutdownOnce.Do(func() {
+		e.beginStop()
+		e.lifecycle.Lock()
+		defer e.endStop()
+		e.shutdownErr = e.disconnectWithTimeout(5 * time.Second)
+	})
+	return e.shutdownErr
+}
+
+func (e *Engine) Close() error { return e.Shutdown() }
 
 // SaveTransport chooses the TCP transport mode ("tcp" or "h2"); it applies to
 // the next connection.

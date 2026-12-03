@@ -62,6 +62,7 @@ func (m *Mux) ActiveTransport() string {
 // first web pages, downloads, or video segments after connecting start with
 // zero TCP/TLS handshake latency.
 func (m *Mux) Prewarm() {
+	m.prewarmed.Store(true)
 	if m.IsWarp() {
 		if wc, err := m.warpClient(); err == nil {
 			wc.Prewarm()
@@ -203,10 +204,31 @@ func (m *Mux) dialDirectTLS(ctx context.Context) (directEntry, error) {
 	if m.tls == nil {
 		return directEntry{}, errors.New("TLS configuration unavailable for this transport")
 	}
-	t := m.tls.Clone()
-	t.NextProtos = []string{"http/1.1"}
-	nd := &net.Dialer{LocalAddr: m.bindAddr, KeepAlive: 30 * time.Second, Control: uplinkControl(m.uplinkIfV4, m.uplinkIfV6)}
-	raw, e := nd.DialContext(ctx, "tcp", m.address())
+	type pair struct {
+		tc *tls.Conn
+		ec *wire.ExactRecordConn
+	}
+	res, e := raceStaggered(ctx, tlsHappyEyeballsDelay, func(actx context.Context) (pair, error) {
+		t := m.tls.Clone()
+		t.NextProtos = []string{"http/1.1"}
+		nd := &net.Dialer{LocalAddr: m.bindAddr, KeepAlive: 30 * time.Second, Control: m.dynamicUplinkControl()}
+		raw, err := nd.DialContext(actx, "tcp", m.address())
+		if err != nil {
+			return pair{}, err
+		}
+		tuneCarrierTCP(raw)
+		ec := wire.NewExactRecordConn(raw)
+		tc := tls.Client(ec, t)
+		if err = tc.HandshakeContext(actx); err != nil {
+			_ = raw.Close()
+			return pair{}, err
+		}
+		return pair{tc: tc, ec: ec}, nil
+	}, func(p pair) {
+		if p.tc != nil {
+			_ = p.tc.Close()
+		}
+	})
 	if e != nil {
 		fields := errorFields(e)
 		fields["transport"] = "tcp"
@@ -214,30 +236,21 @@ func (m *Mux) dialDirectTLS(ctx context.Context) (directEntry, error) {
 		m.event(ctx, "carrier_dial_failed", fields)
 		return directEntry{}, e
 	}
-	tuneCarrierTCP(raw)
-	ec := wire.NewExactRecordConn(raw)
-	tc := tls.Client(ec, t)
-	if e = tc.HandshakeContext(ctx); e != nil {
-		_ = raw.Close()
-		fields := errorFields(e)
-		fields["transport"] = "tcp"
-		fields["stage"] = "tcp_tls_handshake"
-		m.event(ctx, "carrier_dial_failed", fields)
-		return directEntry{}, e
-	}
-	cs := tc.ConnectionState()
+	cs := res.tc.ConnectionState()
 	m.LastECH.Store(cs.ECHAccepted)
 	m.TLSVersion.Store(uint32(cs.Version))
 	m.CipherSuite.Store(uint32(cs.CipherSuite))
 	id := m.recorder.Load().ID("tcp")
 	m.event(ctx, "carrier_opened", map[string]any{"transport": "tcp", "carrier_id": id, "ech_accepted": cs.ECHAccepted})
 	m.Stats.TCPDials.Add(1)
-	return directEntry{conn: tc, exact: ec, born: time.Now(), id: id}, nil
+	return directEntry{conn: res.tc, exact: res.ec, born: time.Now(), id: id}, nil
 }
 
 func (m *Mux) acquireDirectTLS(ctx context.Context) (directEntry, bool, error) {
 	if entry, ok := m.popDirectTLS(); ok {
-		m.replenishDirectPool(directPoolTarget)
+		if m.prewarmed.Load() {
+			m.replenishDirectPool(directPoolTarget)
+		}
 		return entry, true, nil
 	}
 	dialCtx, cancel := context.WithTimeout(ctx, m.Config.Timeout())
@@ -246,7 +259,9 @@ func (m *Mux) acquireDirectTLS(ctx context.Context) (directEntry, bool, error) {
 	if err != nil {
 		return directEntry{}, false, err
 	}
-	m.replenishDirectPool(directPoolTarget)
+	if m.prewarmed.Load() {
+		m.replenishDirectPool(directPoolTarget)
+	}
 	return entry, false, nil
 }
 

@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strconv"
 	"sync"
+	"time"
 )
 
 const regPath = `Software\Microsoft\Windows\CurrentVersion\Internet Settings`
@@ -312,10 +313,22 @@ func (m *Manager) ActiveExternalProxy() string {
 	}
 	return ""
 }
+// refresh notifies WinINet of registry proxy changes with a bounded wait.
+// InternetSetOptionW internally broadcasts WM_SETTINGCHANGE synchronously across
+// top-level windows; if any window in the session is unresponsive (or our own UI
+// loop is shutting down), waiting unboundedly can freeze process exit forever.
 func refresh() {
-	p := windows.NewLazySystemDLL("wininet.dll").NewProc("InternetSetOptionW")
-	p.Call(0, 39, 0, 0)
-	p.Call(0, 37, 0, 0)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p := windows.NewLazySystemDLL("wininet.dll").NewProc("InternetSetOptionW")
+		p.Call(0, 39, 0, 0)
+		p.Call(0, 37, 0, 0)
+	}()
+	select {
+	case <-done:
+	case <-time.After(1500 * time.Millisecond):
+	}
 }
 func OpenBrowser(url string) error {
 	u, e := windows.UTF16PtrFromString(url)

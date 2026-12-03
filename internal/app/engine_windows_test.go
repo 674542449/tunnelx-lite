@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"crypto/x509"
@@ -15,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,6 +25,7 @@ import (
 	"github.com/674542449/tunnelx-lite/internal/routing"
 	"github.com/674542449/tunnelx-lite/internal/server"
 	"github.com/674542449/tunnelx-lite/internal/share"
+	"github.com/674542449/tunnelx-lite/internal/warp"
 )
 
 func freeAddr(t *testing.T) string {
@@ -190,5 +193,197 @@ func TestHotSwitchRoutingModeAndTUNPreference(t *testing.T) {
 	again, err := New(dir, e.Settings())
 	if err != nil || !again.Status()["tun_enabled"].(bool) {
 		t.Fatalf("TUNEnabled did not persist across restart: %v", err)
+	}
+}
+
+func TestAlibabaPresetCloseActionAndFastShutdownWhileConnecting(t *testing.T) {
+	// 启动一个光接受 TCP 连接但永不回包的黑洞监听，模拟被墙/丢包节点握手卡住 15s 的极端退出场景
+	blackhole, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer blackhole.Close()
+	go func() {
+		for {
+			c, err := blackhole.Accept()
+			if err != nil {
+				return
+			}
+			t.Cleanup(func() { _ = c.Close() })
+		}
+	}()
+	_, bhPortStr, _ := net.SplitHostPort(blackhole.Addr().String())
+	bhPort, _ := strconv.Atoi(bhPortStr)
+
+	_, pub, _ := warp.GenerateKeyPair()
+	tok := make([]byte, 32)
+	_, _ = rand.Read(tok)
+	wLink := share.Link{
+		Protocol:      share.WarpScheme,
+		Name:          "黑洞测试节点",
+		Host:          "127.0.0.1",
+		Port:          bhPort,
+		Token:         base64.RawURLEncoding.EncodeToString(tok),
+		WarpPublicKey: pub,
+	}
+
+	dir := t.TempDir()
+	e, err := New(dir, Settings{SOCKS: freeAddr(t), HTTP: freeAddr(t), Web: freeAddr(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e.CloseAction() != "ask" {
+		t.Fatalf("expected default CloseAction=ask, got %q", e.CloseAction())
+	}
+	if err := e.SaveCloseAction("invalid"); err == nil {
+		t.Fatal("accepted invalid close action")
+	}
+	if err := e.SaveCloseAction("tray"); err != nil || e.CloseAction() != "tray" {
+		t.Fatalf("SaveCloseAction(tray) failed: %v %q", err, e.CloseAction())
+	}
+	if err := e.SaveDirectPresets([]string{"alibaba", "tencent"}); err != nil {
+		t.Fatalf("SaveDirectPresets([alibaba, tencent]) failed: %v", err)
+	}
+
+	if _, _, err := e.Import(wLink.String()); err != nil {
+		t.Fatal(err)
+	}
+	id := e.Servers()[0].ID
+
+	// 发起异步连接（将阻塞在黑洞 ServerInit 读取上），验证 Shutdown() 能瞬间中断退出而非卡死 12~15 秒
+	connDone := make(chan error, 1)
+	go func() { connDone <- e.Connect(id, false) }()
+	time.Sleep(120 * time.Millisecond)
+
+	start := time.Now()
+	if err := e.Shutdown(); err != nil {
+		t.Fatalf("Shutdown() returned error: %v", err)
+	}
+	// 连续调用 Shutdown() 必须幂等瞬时返回
+	if err := e.Shutdown(); err != nil {
+		t.Fatalf("second Shutdown() returned error: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("Shutdown() hung for %v while connecting to blackhole server", elapsed)
+	}
+	<-connDone
+
+	reloaded, err := New(dir, e.Settings())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reloaded.Close()
+	if reloaded.CloseAction() != "tray" {
+		t.Fatalf("CloseAction did not persist across restart: got %q", reloaded.CloseAction())
+	}
+	presets := reloaded.Status()["direct_presets"].([]string)
+	if len(presets) != 2 || presets[0] != "tencent" || presets[1] != "alibaba" {
+		t.Fatalf("DirectPresets order/persistence mismatch: %+v", presets)
+	}
+}
+
+type appTestPeekConn struct {
+	net.Conn
+	br *bufio.Reader
+}
+
+func (p *appTestPeekConn) Peek(n int) ([]byte, error) { return p.br.Peek(n) }
+func (p *appTestPeekConn) Read(b []byte) (int, error) { return p.br.Read(b) }
+
+type forbidPrivateDialer struct{}
+
+func (forbidPrivateDialer) ResolveTarget(_ context.Context, _, _ string) ([]net.IP, int) {
+	return nil, 403
+}
+func (forbidPrivateDialer) DialTargetTCP(_ context.Context, _ []net.IP, _ string) (net.Conn, error) {
+	return nil, net.ErrClosed
+}
+func (forbidPrivateDialer) DialTargetUDP(_ net.IP, _ int) (*net.UDPConn, error) {
+	return nil, net.ErrClosed
+}
+
+func TestConnectWaitsForStartupLifecycleAndRetriesTransientDrop(t *testing.T) {
+	priv, pub, err := warp.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokRaw := make([]byte, 32)
+	_, _ = rand.Read(tokRaw)
+	tok := base64.RawURLEncoding.EncodeToString(tokRaw)
+	wsrv, err := warp.NewServer(warp.ServerConfig{
+		PrivateKey: priv,
+		Tokens:     []string{tok},
+		Dialer:     forbidPrivateDialer{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var accepts atomic.Int64
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			// 模拟首条跨境 TCP 连接被运营商瞬时重置（RST/EOF），验证 verifyGateway 自动重试恢复
+			if accepts.Add(1) == 1 {
+				_ = c.Close()
+				continue
+			}
+			go func(raw net.Conn) {
+				pc := &appTestPeekConn{Conn: raw, br: bufio.NewReaderSize(raw, 4096)}
+				if !wsrv.TryHandleConn(ctx, pc) {
+					_ = raw.Close()
+				}
+			}(c)
+		}
+	}()
+
+	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	wLink := share.Link{
+		Protocol:      share.WarpScheme,
+		Name:          "瞬断重试节点",
+		Host:          "127.0.0.1",
+		Port:          port,
+		Token:         tok,
+		WarpPublicKey: pub,
+	}
+
+	e, err := New(t.TempDir(), Settings{SOCKS: freeAddr(t), HTTP: freeAddr(t), Web: freeAddr(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	if _, _, err := e.Import(wLink.String()); err != nil {
+		t.Fatal(err)
+	}
+	id := e.Servers()[0].ID
+
+	// 模拟客户端刚启动时 RestoreProxyAtStartup 短暂持有 lifecycle 锁 350ms，此时用户立即点击连接不应报错失败
+	e.lifecycle.Lock()
+	go func() {
+		time.Sleep(350 * time.Millisecond)
+		e.lifecycle.Unlock()
+	}()
+
+	if err := e.Connect(id, false); err != nil {
+		t.Fatalf("Connect failed when startup lifecycle held + first conn dropped: %v", err)
+	}
+	st := e.Status()
+	if st["connection_state"] != "connected" || st["transport"] != "txwarp" {
+		t.Fatalf("expected connected txwarp state, got %+v", st)
+	}
+	if accepts.Load() < 2 {
+		t.Fatalf("expected verifyGateway retry after dropped first conn, accepts=%d", accepts.Load())
 	}
 }

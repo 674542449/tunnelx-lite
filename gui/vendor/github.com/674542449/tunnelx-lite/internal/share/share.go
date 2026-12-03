@@ -128,7 +128,7 @@ func (l Link) Client(ip string) config.Client {
 			Token:          l.Token,
 			Transport:      "warp",
 			WarpPublicKey:  l.WarpPublicKey,
-			ConnectTimeout: 10,
+			ConnectTimeout: 12,
 			MaxConnections: 1024,
 		}
 	}
