@@ -22,7 +22,7 @@ import (
 	"github.com/674542449/tunnelx-lite/internal/tunmode"
 )
 
-const Version = "v0.8.2"
+const Version = "v0.8.3"
 
 type Settings struct {
 	SOCKS string `json:"socks_listen"`
@@ -172,7 +172,7 @@ func New(root string, settings Settings) (*Engine, error) {
 	}
 	e.tunInfo = tunmode.Availability()
 	if err = e.loadServers(); err != nil {
-		e.startupWarning = "本机保存的服务器列表无法读取（可能来自另一台电脑或另一个 Windows 用户），请重新导入分享链接。"
+		e.startupWarning = "无法读取本地保存的服务器列表（可能来自其他设备或系统账户），请重新导入分享链接。"
 	}
 	if b, err := os.ReadFile(e.statePath("preferences.json")); err == nil {
 		p := e.preferences

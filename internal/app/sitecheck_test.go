@@ -79,7 +79,7 @@ func TestClassifyRouteAcrossModesAndExceptions(t *testing.T) {
 		t.Errorf("global exception route = %q, want direct", route)
 	}
 	for _, dom := range []string{"music.163.com", "www.qq.com", "meeting.tencent.com"} {
-		if route, rule := classifyRoute(ctx, dom, nil, globalPresets); route != "direct" || rule != "内置直连规则（网易/腾讯）" {
+		if route, rule := classifyRoute(ctx, dom, nil, globalPresets); route != "direct" || rule != "内置服务直连规则" {
 			t.Errorf("global preset %s = %q (%q), want direct", dom, route, rule)
 		}
 	}

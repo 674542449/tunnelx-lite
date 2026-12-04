@@ -298,9 +298,6 @@ func (forbidPrivateDialer) ResolveTarget(_ context.Context, _, _ string) ([]net.
 func (forbidPrivateDialer) DialTargetTCP(_ context.Context, _ []net.IP, _ string) (net.Conn, error) {
 	return nil, net.ErrClosed
 }
-func (forbidPrivateDialer) DialTargetUDP(_ net.IP, _ int) (*net.UDPConn, error) {
-	return nil, net.ErrClosed
-}
 
 func TestConnectWaitsForStartupLifecycleAndRetriesTransientDrop(t *testing.T) {
 	priv, pub, err := warp.GenerateKeyPair()

@@ -172,27 +172,6 @@ func (c *Client) OpenStream(ctx context.Context, target string, waitAck bool) (*
 	return nil, net.ErrClosed
 }
 
-func (c *Client) OpenUDP(ctx context.Context, target string) (*UDPStream, error) {
-	for attempt := 0; attempt < 2; attempt++ {
-		sess, err := c.pickSession(ctx)
-		if err != nil {
-			return nil, err
-		}
-		us, err := sess.OpenUDP(ctx, target)
-		if err == nil {
-			return us, nil
-		}
-		if ctx.Err() != nil {
-			return nil, err
-		}
-		if attempt == 0 && sess.IsDraining() {
-			continue
-		}
-		return nil, err
-	}
-	return nil, net.ErrClosed
-}
-
 func (c *Client) pickSession(ctx context.Context) (*Session, error) {
 	for round := 0; round < 2; round++ {
 		c.mu.Lock()
@@ -445,7 +424,7 @@ func (c *Client) dialSessionOnce(ctx context.Context) (*Session, error) {
 
 	c.dials.Add(1)
 	var sess *Session
-	sess = newSession(raw, ciphers, true, nil, nil, func() {
+	sess = newSession(raw, ciphers, true, nil, func() {
 		c.mu.Lock()
 		for i, cur := range c.stripes {
 			if cur == sess {

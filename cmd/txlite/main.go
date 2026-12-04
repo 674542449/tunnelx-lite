@@ -107,8 +107,8 @@ func initialize(d lite.Dir, name string, port, panelPort int, inbound, outbound 
 			return err
 		}
 	}
-	fmt.Println("初始化完成（单 TCP 端口已同时启用自研 TXWarp、TCP Vision 与 iOS 小火箭 VLESS + REALITY）。")
-	fmt.Printf("面板密码：%s\n（只显示这一次；忘记后运行 txlite password 重置）\n", password)
+	fmt.Println("初始化完成（单 TCP 端口已启用 TXWarp、TCP Vision 与 VLESS + REALITY 多路复用）。")
+	fmt.Printf("管理面板密码：%s\n（该密码仅显示一次；如遗忘可执行 txlite password 重置）\n", password)
 	return nil
 }
 
@@ -146,7 +146,7 @@ func printLinks(d lite.Dir) error {
 	v4, v6 := lite.PublicIPs(ctx)
 	links := lite.Links(c, id, v4, v6)
 	if len(links) == 0 {
-		return errors.New("没有检测到公网地址；请在面板设置里填写自定义分享地址")
+		return errors.New("未检测到公网地址，请在管理面板设置中填写自定义分享地址")
 	}
 	for _, l := range links {
 		fmt.Printf("\n【%s 分享链接】\n%s\n", l.Label, l.URL)
@@ -163,17 +163,17 @@ func printInfo(d lite.Dir) error {
 	defer cancel()
 	v4, v6 := lite.PublicIPs(ctx)
 	if c.IsRealityEnabled() {
-		fmt.Printf("名称：%s\nTCP 代理端口：%d/TCP（TXWarp 自研 + Vision + iOS VLESS/REALITY 单端口复用）\n", c.Name, c.Port)
-		fmt.Printf("iOS 小火箭 (REALITY)：已启用（伪装域名 %s，xtls-rprx-vision）\n", c.RealitySNI)
+		fmt.Printf("节点名称：%s\nTCP 代理端口：%d/TCP（TXWarp + Vision + VLESS/REALITY 单端口复用）\n", c.Name, c.Port)
+		fmt.Printf("VLESS + REALITY：已启用（目标域名 %s，xtls-rprx-vision）\n", c.RealitySNI)
 	} else {
-		fmt.Printf("名称：%s\nTCP 代理端口：%d/TCP（TXWarp 自研 + Vision 单端口复用）\n", c.Name, c.Port)
-		fmt.Println("iOS 小火箭 (REALITY)：已关闭")
+		fmt.Printf("节点名称：%s\nTCP 代理端口：%d/TCP（TXWarp + Vision 单端口复用）\n", c.Name, c.Port)
+		fmt.Println("VLESS + REALITY：已停用")
 	}
-	fmt.Printf("面板端口：%d/TCP\n", c.PanelPort)
+	fmt.Printf("管理面板端口：%d/TCP\n", c.PanelPort)
 	for _, u := range panelURLs(c, v4, v6) {
-		fmt.Println("面板地址：" + u)
+		fmt.Println("管理面板地址：" + u)
 	}
-	fmt.Println("（面板使用自签证书；浏览器访问面板提示不安全时选择继续访问，客户端按公钥指纹自动校验）")
+	fmt.Println("（管理面板使用自签名证书；首次通过浏览器访问提示证书不受信任时请选择继续访问，客户端通过公钥指纹自动完成校验）")
 	return printLinks(d)
 }
 
@@ -189,7 +189,7 @@ func resetPassword(d lite.Dir, restart bool) error {
 	if err = lite.Save(d, c); err != nil {
 		return err
 	}
-	fmt.Println("新的面板密码：" + password)
+	fmt.Println("新的管理面板密码：" + password)
 	if restart {
 		return systemctl("restart")
 	}

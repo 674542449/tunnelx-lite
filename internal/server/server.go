@@ -16,7 +16,6 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -335,10 +334,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	addresses, status := s.resolve(ctx, host, target)
 	if status != 0 {
 		http.Error(w, http.StatusText(status), status)
-		return
-	}
-	if proto == "connect-udp" {
-		s.udp(w, r, addresses[0], p)
 		return
 	}
 	tcpNet := "tcp"
@@ -693,21 +688,6 @@ func (s *Server) relayVisionTCP(r *http.Request, target string, upstream net.Con
 	}
 }
 
-func UDPAddress(u *url.URL) (string, error) {
-	p := strings.Split(u.EscapedPath(), "/")
-	if len(p) != 7 || p[1] != ".well-known" || p[2] != "masque" || p[3] != "udp" || p[6] != "" {
-		return "", errors.New("bad UDP URI")
-	}
-	host, e := url.PathUnescape(p[4])
-	if e != nil || host == "" || strings.ContainsAny(host, "[]/%\\ \t\r\n") {
-		return "", errors.New("bad UDP host")
-	}
-	port, e := url.PathUnescape(p[5])
-	if e != nil {
-		return "", e
-	}
-	return net.JoinHostPort(host, port), nil
-}
 func (s *Server) resolve(ctx context.Context, host, target string) ([]net.IP, int) {
 	s.TargetAttempts.Add(1)
 	var ips []net.IP
@@ -849,106 +829,6 @@ func (c *idleConn) CloseWrite() error {
 	return nil
 }
 
-type pairRW struct {
-	io.Reader
-	io.Writer
-}
-
-func (s *Server) udp(w http.ResponseWriter, r *http.Request, ip net.IP, port int) {
-	udpNet := "udp"
-	if s.Config.OutboundIP == "ipv4" {
-		udpNet = "udp4"
-	} else if s.Config.OutboundIP == "ipv6" {
-		udpNet = "udp6"
-	}
-	conn, e := net.DialUDP(udpNet, nil, &net.UDPAddr{IP: ip, Port: port})
-	if e != nil {
-		http.Error(w, "Bad Gateway", 502)
-		return
-	}
-	defer conn.Close()
-	if s.Config.MaxLifetime > 0 {
-		lt := time.AfterFunc(time.Duration(s.Config.MaxLifetime)*time.Second, func() { conn.Close() })
-		defer lt.Stop()
-	}
-	w.Header().Set("Capsule-Protocol", "?1")
-	w.WriteHeader(200)
-	http.NewResponseController(w).Flush()
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
-	ps := wire.NewPacketStream(ctx, pairRW{Reader: r.Body, Writer: flushWriter{w}}, func() { r.Body.Close() })
-	defer ps.Close()
-	var once sync.Once
-	closeAll := func() { once.Do(func() { cancel(); conn.Close(); ps.Close() }) }
-	defer closeAll()
-	stop := context.AfterFunc(ctx, closeAll)
-	defer stop()
-	stopWrite := joinCancellation(ctx, func() { http.NewResponseController(w).SetWriteDeadline(time.Now()) })
-	defer stopWrite()
-	idle := time.Duration(s.Config.IdleTimeout) * time.Second
-	var lastActive atomic.Int64
-	lastActive.Store(time.Now().UnixNano())
-	upLimit, downLimit := s.limiters(r.Context())
-	go func() {
-		for {
-			b, e := ps.Receive(ctx)
-			if e != nil {
-				closeAll()
-				return
-			}
-			lastActive.Store(time.Now().UnixNano())
-			conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			if p := permit(ctx); p != nil {
-				if !p.Allowed() {
-					closeAll()
-					return
-				}
-				if charge(p, true, len(b)) != len(b) {
-					closeAll()
-					return
-				}
-			}
-			if upLimit.Wait(ctx, len(b)) != nil {
-				closeAll()
-				return
-			}
-			if _, e = conn.Write(b); e != nil {
-				closeAll()
-				return
-			}
-			s.Uploaded.Add(int64(len(b)))
-		}
-	}()
-	b := make([]byte, 65535)
-	for {
-		conn.SetReadDeadline(time.Now().Add(idle))
-		n, e := conn.Read(b)
-		if e != nil {
-			if idle > 0 && ctx.Err() == nil && isNetTimeout(e) {
-				if rem := idle - time.Since(time.Unix(0, lastActive.Load())); rem > 0 {
-					continue
-				}
-			}
-			return
-		}
-		lastActive.Store(time.Now().UnixNano())
-		if p := permit(ctx); p != nil {
-			if !p.Allowed() {
-				return
-			}
-			if charge(p, false, n) != n {
-				return
-			}
-		}
-		if downLimit.Wait(ctx, n) != nil {
-			return
-		}
-		if e = ps.Send(b[:n]); e != nil {
-			return
-		}
-		s.Downloaded.Add(int64(n))
-	}
-}
 func DefaultLookup(ctx context.Context, host string) ([]net.IP, error) {
 	addrs, e := net.DefaultResolver.LookupIPAddr(ctx, host)
 	var ips []net.IP

@@ -39,7 +39,7 @@ func Links(c Config, id Identity, v4, v6 string) []ShareLink {
 		}
 	}
 	out := []ShareLink{}
-	// 1. 全新自研二进制多路流 TCP 协议（txwarp://，首包零特征与主端口无损分流）
+	// 1. TXWarp 多路传输协议（txwarp://）
 	if c.WarpPrivateKey != "" {
 		if warpPub, err := warp.PublicKeyFromPrivate(c.WarpPrivateKey); err == nil && warpPub != "" {
 			for _, h := range hosts {
@@ -55,11 +55,11 @@ func Links(c Config, id Identity, v4, v6 string) []ShareLink {
 					Token:         c.Token,
 					WarpPublicKey: warpPub,
 				}
-				out = append(out, ShareLink{Label: h.label + " · TXWarp 自研 TCP", Protocol: share.WarpScheme, Host: h.host, URL: l.String()})
+				out = append(out, ShareLink{Label: h.label + " · TXWarp 协议", Protocol: share.WarpScheme, Host: h.host, URL: l.String()})
 			}
 		}
 	}
-	// 2. TCP Vision / ECH 链接（txlite://）
+	// 2. TCP Vision / ECH 协议（txlite://）
 	for _, h := range hosts {
 		name := c.Name
 		if len(hosts) > 1 && len(c.Hosts) == 0 {
@@ -77,16 +77,16 @@ func Links(c Config, id Identity, v4, v6 string) []ShareLink {
 		}
 		out = append(out, ShareLink{Label: h.label + " · TCP Vision", Protocol: share.Scheme, Host: h.host, URL: l.String()})
 	}
-	// 3. iOS 小火箭兼容链接（vless:// 标准 VLESS + REALITY + xtls-rprx-vision，复用 TCP 端口）
+	// 3. VLESS + REALITY 兼容协议（vless://，复用同一 TCP 端口）
 	if c.IsRealityEnabled() {
 		if pbk, err := vless.RealityPublicKey(c.RealityPrivateKey); err == nil && pbk != "" {
 			for _, h := range hosts {
-				name := c.Name + " iOS"
+				name := c.Name + " REALITY"
 				if len(hosts) > 1 && len(c.Hosts) == 0 {
-					name = c.Name + " " + h.label + " iOS"
+					name = c.Name + " " + h.label + " REALITY"
 				}
 				u := vless.ShareURL(c.RealityUUID, h.host, c.Port, c.RealitySNI, pbk, c.RealityShortID, name)
-				out = append(out, ShareLink{Label: h.label + " · iOS 小火箭 (REALITY)", Protocol: "vless", Host: h.host, URL: u})
+				out = append(out, ShareLink{Label: h.label + " · VLESS + REALITY", Protocol: "vless", Host: h.host, URL: u})
 			}
 		}
 	}

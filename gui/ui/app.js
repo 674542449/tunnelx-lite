@@ -28,14 +28,14 @@ let checkCat = 'all';
 let checkBusy = false;
 
 const stages = {
-  restoring_proxy: '恢复代理中',
+  restoring_proxy: '恢复网络设置',
   verifying_tls: '建立安全连接',
-  authenticating: '验证密钥中',
+  authenticating: '验证节点密钥',
   starting_proxy: '启动本地代理',
-  checking_tun_network: '检测 IPv6 出口',
-  starting_tun: '配置 TUN 网卡',
-  reconnecting: '网络变化重连中',
-  cancelling: '正在取消',
+  checking_tun_network: '检查出站网络',
+  starting_tun: '配置虚拟网卡',
+  reconnecting: '网络切换重连中',
+  cancelling: '正在取消连接',
 };
 
 const modeNames = { bypass_cn: '绕过大陆', global: '全局代理' };
@@ -200,14 +200,14 @@ function renderTable(active) {
     const isWarp = s.protocol === 'txwarp';
     const protoEl = el('span', isWarp ? 'TXWarp' : 'Vision', 'proto-pill ' + (isWarp ? 'txwarp' : 'txlite'));
     protoEl.title = isWarp
-      ? '全新自研 TXWarp 二进制多条带加密流 TCP 协议（首包零特征 · 双重 X25519 前向保密）'
-      : 'TCP Vision / H2 (TLS 1.3 + ECH)';
+      ? 'TXWarp 多路复用加密传输协议（X25519 前向保密）'
+      : 'TCP Vision 传输协议（TLS 1.3 + ECH）';
     famTd.append(protoEl, el('span', s.family, 'fam-pill'));
 
     const msTd = el('td', undefined, 'col-ms');
     const p = probes.get(s.id);
     if (p?.busy) {
-      msTd.append(el('span', '测速中…', 'ms-badge ms-busy'));
+      msTd.append(el('span', '测试中…', 'ms-badge ms-busy'));
     } else if (p?.error) {
       const b = el('span', p.error, 'ms-badge ms-bad');
       b.title = p.error;
@@ -245,7 +245,7 @@ function render() {
   const mode = pref.proxy_mode === 'global' ? 'global' : 'bypass_cn';
   const tun = status.tun || {};
 
-  $('brand-version').textContent = status.version || 'v0.8.2';
+  $('brand-version').textContent = status.version || 'v0.8.3';
   $('nav-node-count').textContent = String(servers.length);
   $('header-node-count').textContent = servers.length + ' 个节点';
 
@@ -263,7 +263,7 @@ function render() {
   $('active-node-name').textContent = currentNode ? currentNode.name : '未选择节点';
   $('active-node-name').title = currentNode ? currentNode.name + ' (' + currentNode.host + ':' + currentNode.port + ')' : '';
 
-  $('connect-label').textContent = on ? '断开连接' : going ? '连接中…' : '立即连接';
+  $('connect-label').textContent = on ? '断开连接' : going ? '连接中…' : '开始连接';
   $('connect-btn').classList.toggle('on', on);
   $('connect-btn').disabled = busy || going || (!on && !selected);
   $('cancel-btn').hidden = !going;
@@ -278,22 +278,22 @@ function render() {
     chip.textContent = actual === 'txwarp' ? 'TXWARP' : actual === 'vision' ? 'VISION' : actual === 'tcp' ? 'TCP' : 'H2';
     chip.className = 'transport-chip ' + actual;
     if (actual === 'txwarp') {
-      chip.title = '当前使用自研 TXWarp 二进制多条带加密流 TCP 协议（首包零特征 · 双重 X25519 前向保密 · 动态长度掩码）';
+      chip.title = '当前传输协议：TXWarp 多路复用加密传输（X25519 前向保密）';
     } else {
       chip.title = actual === 'vision'
-        ? '当前使用 TCP 直连 + Vision 零拷贝直通（TLS 1.3 内层直连，无双重加密）'
+        ? '当前传输协议：TCP Vision 直通传输（TLS 1.3 + ECH）'
         : actual === 'tcp'
-        ? '当前使用 TCP 直连多通道（更新服务端可启用 Vision 零拷贝）'
-        : '旧版服务端自动兼容模式（更新服务端可启用 Vision 极速直连）';
+        ? '当前传输协议：TCP 多通道传输（更新服务端可启用 Vision）'
+        : '当前传输协议：HTTP/2 兼容模式（更新服务端可启用 Vision）';
     }
   } else if (currentNode && currentNode.protocol === 'txwarp') {
     chip.textContent = 'TXWARP';
     chip.className = 'transport-chip txwarp';
-    chip.title = '所选节点使用自研 TXWarp 二进制多条带加密流 TCP 协议（首包零特征 · 双重 X25519 前向保密）';
+    chip.title = '所选节点协议：TXWarp 多路复用加密传输（X25519 前向保密）';
   } else {
     chip.textContent = 'VISION';
     chip.className = 'transport-chip';
-    chip.title = 'TCP 直连 + Vision 零拷贝（TLS 1.3 + ECH）';
+    chip.title = '所选节点协议：TCP Vision 传输（TLS 1.3 + ECH）';
   }
 
   // Orthogonal routing mode segmented control (hot-switchable while connected!)
@@ -312,22 +312,22 @@ function render() {
   const tunSub = $('tun-sub');
   if (tunActive) {
     tunSub.textContent = mode === 'global'
-      ? '已接管 · 全局单 IPv4'
-      : '已接管 · 国内直连 (IPv4 落地)';
+      ? '已启用 · 全局代理'
+      : '已启用 · 绕过大陆';
     tunSub.className = 'tun-sub ok';
   } else if (tunEnabled && tun.supported && !tun.elevated) {
-    tunSub.textContent = '需管理员权限运行';
+    tunSub.textContent = '需以管理员权限运行';
     tunSub.className = 'tun-sub warn';
   } else if (tunEnabled && tun.supported && !tun.assets_ready) {
-    tunSub.textContent = '缺少 TUN 组件';
+    tunSub.textContent = '缺少 TUN 运行组件';
     tunSub.className = 'tun-sub warn';
   } else if (on) {
-    tunSub.textContent = '断开后可切换';
+    tunSub.textContent = '断开连接后可切换';
     tunSub.className = 'tun-sub';
   } else {
     tunSub.textContent = tunEnabled
-      ? (mode === 'global' ? '下次连接全网单 IP 接管' : '下次连接启用（国内直连）')
-      : '接管全部 TCP/UDP（按规则分流）';
+      ? (mode === 'global' ? '下次连接生效（全局代理）' : '下次连接生效（绕过大陆）')
+      : '全局流量接管（仅 TCP）';
     tunSub.className = 'tun-sub';
   }
 
@@ -352,7 +352,7 @@ function render() {
     captureEl.textContent = 'Windows 系统代理 · ' + modeNames[mode];
     captureEl.className = 'metric-value ok';
   } else {
-    captureEl.textContent = '未接管（' + (tunEnabled ? 'TUN + ' : '') + modeNames[mode] + '）';
+    captureEl.textContent = '未启用（' + (tunEnabled ? 'TUN + ' : '') + modeNames[mode] + '）';
     captureEl.className = 'metric-value';
   }
 
@@ -380,13 +380,13 @@ function render() {
   renderCheckView();
 }
 
-const checkCatLabels = { ip: '测 IP', cn: '国内', global: '海外', custom: '自定义' };
+const checkCatLabels = { ip: 'IP 查询', cn: '国内网站', global: '海外网站', custom: '自定义' };
 
 function renderCheckView() {
   const btn = $('btn-check-sites');
   if (!btn) return;
   btn.disabled = checkBusy;
-  $('btn-check-label').textContent = checkBusy ? '检测中…' : '一键检测全部';
+  $('btn-check-label').textContent = checkBusy ? '正在检测…' : '开始全面检测';
   $('btn-check-custom').disabled = checkBusy;
   $('empty-check-start').disabled = checkBusy;
   $('check-progress').hidden = !checkBusy;
@@ -420,10 +420,10 @@ function renderCheckView() {
         proxyEl.className = 'metric-value warn';
       }
       if (exit.proxy_ipv6_blocked) {
-        ipv6El.textContent = '仅 IPv4 落地（已阻断）';
+        ipv6El.textContent = '仅限 IPv4 出站（IPv6 已阻断）';
         ipv6El.className = 'metric-value ok';
       } else {
-        ipv6El.textContent = exit.proxy_ipv6 ? ('检测到 IPv6：' + exit.proxy_ipv6) : '旧服务端允许 IPv6（建议升级）';
+        ipv6El.textContent = exit.proxy_ipv6 ? ('检测到 IPv6：' + exit.proxy_ipv6) : '服务端未阻断 IPv6（建议更新）';
         ipv6El.className = 'metric-value warn';
       }
     }
@@ -475,10 +475,10 @@ function renderCheckView() {
         tagText = '分流异常';
         tagCls = 'warn';
       } else if (item.exit_kind === 'proxy') {
-        tagText = item.verified_ip ? '实测节点' : '节点 IP';
+        tagText = item.verified_ip ? '实测代理' : '代理出口';
         tagCls = 'node';
       } else if (item.exit_kind === 'direct') {
-        tagText = item.verified_ip ? '实测本机' : '本机 IP';
+        tagText = item.verified_ip ? '实测本地' : '本地出口';
         tagCls = 'local';
       } else if (item.verified_ip) {
         tagText = '实测返回';
@@ -515,17 +515,17 @@ async function runSiteCheck() {
   if (checkBusy) return;
   checkBusy = true;
   renderCheckView();
-  log('正在执行常见网站分流与出口 IP 检测…');
+  log('正在执行分流规则与出口 IP 检测…');
   try {
     checkReport = await bridge().CheckSites();
     const ex = checkReport.exit || {};
     const parts = [];
-    if (ex.direct_ip) parts.push('本机直连 IPv4：' + ex.direct_ip);
-    if (checkReport.connected && ex.proxy_ip) parts.push('节点落地 IPv4：' + ex.proxy_ip);
-    if (checkReport.connected) parts.push(ex.proxy_ipv6_blocked ? 'IPv6 已阻断（仅 IPv4 落地）' : '警告：服务端未阻断 IPv6');
-    const summary = '分流检测完成' + (parts.length ? '（' + parts.join('，') + '）' : '');
+    if (ex.direct_ip) parts.push('本地直连 IPv4：' + ex.direct_ip);
+    if (checkReport.connected && ex.proxy_ip) parts.push('代理出口 IPv4：' + ex.proxy_ip);
+    if (checkReport.connected) parts.push(ex.proxy_ipv6_blocked ? 'IPv6 出站已阻断（仅限 IPv4）' : '提示：服务端未阻断 IPv6 出站');
+    const summary = '分流检测已完成' + (parts.length ? '（' + parts.join('，') + '）' : '');
     log(summary, 'ok');
-    toast('常见网站分流检测完成', 'ok');
+    toast('分流与出口检测已完成', 'ok');
   } catch (e) {
     const t = errText(e);
     log('分流检测失败：' + t, 'err');
@@ -577,12 +577,12 @@ function renderDirectPresets(disabled) {
     const titleRow = el('div', undefined, 'preset-rule-title-row');
     titleRow.append(
       el('span', p.name, 'preset-rule-name'),
-      el('span', (p.domains?.length || 0) + ' 条根域', 'preset-rule-count'),
+      el('span', (p.domains?.length || 0) + ' 个主域名', 'preset-rule-count'),
     );
     info.append(titleRow, el('span', p.description || '', 'preset-rule-desc'));
 
     const sw = el('label', undefined, 'switch');
-    sw.title = (isOn ? '关闭' : '启用') + '「' + p.name + '」';
+    sw.title = (isOn ? '停用' : '启用') + '「' + p.name + '」';
     const cb = el('input');
     cb.type = 'checkbox';
     cb.checked = isOn;
@@ -592,9 +592,9 @@ function renderDirectPresets(disabled) {
       const next = new Set(Array.isArray(status.direct_presets) ? status.direct_presets : []);
       if (cb.checked) next.add(p.id);
       else next.delete(p.id);
-      task((cb.checked ? '启用' : '关闭') + p.name, async () => {
+      task((cb.checked ? '启用' : '停用') + p.name, async () => {
         await bridge().SaveDirectPresets([...next]);
-        const msg = (cb.checked ? '已启用「' : '已关闭「') + p.name + '」' + (connected() ? '（已即时生效并重置旧连接）' : '');
+        const msg = (cb.checked ? '已启用「' : '已停用「') + p.name + '」' + (connected() ? '（已即时生效）' : '');
         log(msg, 'ok');
         toast(msg, 'ok');
       });
@@ -733,9 +733,9 @@ async function connectTo(id) {
     await bridge().Connect(id);
     const tunHint = tunEnabled
       ? (pref.proxy_mode === 'global'
-        ? 'TUN + 全局代理：全网统一单 IP 出口'
-        : 'TUN + 绕过大陆：国内站点直连，全网单 IP 请切「全局代理」')
-      : (modeLabel + '，已设置系统代理');
+        ? 'TUN 虚拟网卡 · 全局代理'
+        : 'TUN 虚拟网卡 · 绕过大陆')
+      : (modeLabel + ' · 已启用系统代理');
     const msg = '已连接 ' + name + '（' + tunHint + '）';
     log(msg, 'ok');
     toast('已连接 ' + name, 'ok');
@@ -884,10 +884,10 @@ async function command(cmd, id) {
     input.type = 'text';
     input.value = s.name;
     input.maxLength = 64;
-    return dialog('重命名服务器', [field('节点别名', input)], async () => {
+    return dialog('重命名节点', [field('节点名称', input)], async () => {
       await bridge().Rename(id, input.value);
       await refresh();
-      toast('已重命名', 'ok');
+      toast('节点名称已更新', 'ok');
     }, '保存');
   }
   if (cmd === 'remove') {
@@ -1100,7 +1100,7 @@ for (const btn of document.querySelectorAll('.close-action-btn')) {
       await bridge().SaveCloseAction(act);
       status.close_action = act;
       updateCloseActionButtons();
-      const labels = { ask: '每次询问', tray: '最小化到托盘', quit: '断开并退出' };
+      const labels = { ask: '每次询问', tray: '最小化至托盘', quit: '断开并退出' };
       toast('关闭窗口行为已设为「' + (labels[act] || act) + '」', 'ok');
     } catch (e) {
       toast(errText(e), 'err');
@@ -1161,6 +1161,6 @@ document.addEventListener('keydown', e => {
 });
 
 applyTheme(getStoredTheme());
-log('txlite 已就绪。复制服务器面板的 txwarp:// 或 txlite:// 分享链接后按 Ctrl+V 即可导入。');
+log('客户端已就绪。请从服务器管理面板复制 txwarp:// 或 txlite:// 分享链接，按 Ctrl+V 完成导入。');
 refresh();
 setInterval(() => { if (!busy) refresh(); }, 1000);

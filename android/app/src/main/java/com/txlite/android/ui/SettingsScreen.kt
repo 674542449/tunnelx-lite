@@ -70,7 +70,7 @@ fun SettingsScreen(
             Column {
                 Text("代理设置", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                 Text(
-                    "配置直连例外、防污染分流 DNS 与规则更新",
+                    "配置直连例外规则、防污染分流 DNS 与规则库更新",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -81,11 +81,11 @@ fun SettingsScreen(
         item {
             SettingsCard(
                 title = "直连例外与分流规则",
-                desc = "内置应用直连规则包与自定义例外在绕过大陆和全局模式下均实时生效",
+                desc = "内置服务直连规则与自定义例外在「绕过大陆」和「全局代理」模式下均立即生效",
             ) {
                 if (status.availableDirectPresets.isNotEmpty()) {
                     Text(
-                        text = "内置应用直连规则（自由开关）",
+                        text = "内置服务直连规则（按需启用）",
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.SemiBold,
                     )
@@ -109,7 +109,7 @@ fun SettingsScreen(
                                 ) {
                                     Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                                         Text(
-                                            text = "${preset.name}（${preset.domains.size} 条根域）",
+                                            text = "${preset.name}（${preset.domains.size} 个主域名）",
                                             style = MaterialTheme.typography.bodyMedium,
                                             fontWeight = FontWeight.SemiBold,
                                         )
@@ -182,7 +182,7 @@ fun SettingsScreen(
         item {
             SettingsCard(
                 title = "防污染 DNS 覆写",
-                desc = "国内域名走加密阿里 / 腾讯 DoH，海外走加密隧道远端 DNS",
+                desc = "国内域名采用阿里云与腾讯云加密 DoH 解析，海外域名通过加密代理隧道进行远端解析",
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -200,7 +200,7 @@ fun SettingsScreen(
                             dnsEnabled = true
                             domesticDns = "https://223.5.5.5/dns-query\nhttps://223.6.6.6/dns-query\nhttps://1.12.12.12/dns-query"
                         },
-                        label = { Text("阿里+腾讯") },
+                        label = { Text("阿里云+腾讯云") },
                     )
                     FilterChip(
                         selected = false,
@@ -216,7 +216,7 @@ fun SettingsScreen(
                             dnsEnabled = true
                             domesticDns = "https://1.12.12.12/dns-query\nhttps://120.53.53.53/dns-query"
                         },
-                        label = { Text("仅腾讯") },
+                        label = { Text("仅腾讯云") },
                     )
                 }
 
@@ -224,7 +224,7 @@ fun SettingsScreen(
                     value = domesticDns,
                     onValueChange = { domesticDns = it },
                     enabled = dnsEnabled,
-                    label = { Text("国内分流 DNS（留空用默认 DoH）") },
+                    label = { Text("国内分流 DNS（留空则使用默认 DoH）") },
                     placeholder = { Text("https://223.5.5.5/dns-query") },
                     minLines = 2,
                     maxLines = 4,
@@ -233,7 +233,7 @@ fun SettingsScreen(
                 OutlinedTextField(
                     value = remoteDns,
                     onValueChange = { remoteDns = it },
-                    label = { Text("海外远端 DNS（留空用 1.1.1.1 / 8.8.8.8）") },
+                    label = { Text("海外代理 DNS（留空则使用 1.1.1.1 与 8.8.8.8）") },
                     placeholder = { Text("1.1.1.1:53\n8.8.8.8:53") },
                     minLines = 2,
                     maxLines = 4,
@@ -250,10 +250,10 @@ fun SettingsScreen(
         item {
             SettingsCard(
                 title = "关于 txlite Android",
-                desc = "内核与桌面版同源，免 Root 整机接管",
+                desc = "采用与桌面端一致的核心引擎，无需 Root 权限即可接管系统网络流量",
             ) {
                 Text("版本：${status.version} (arm64-v8a)", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
-                Text("网络架构：入口支持 IPv4 / IPv6，落地仅限 IPv4；双协议支持全新自研 TXWarp 多条带加密流 TCP 与 TCP Vision (TLS 1.3 + ECH)", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("网络架构：入站支持 IPv4 与 IPv6，出站仅限 IPv4；支持 TXWarp 多路复用加密传输协议与 TCP Vision（TLS 1.3 + ECH），全链路仅使用 TCP 传输。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
     }

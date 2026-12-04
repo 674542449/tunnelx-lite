@@ -25,18 +25,6 @@ func (s *Server) DialTargetTCP(ctx context.Context, ips []net.IP, port string) (
 	return dialTarget(ctx, tcpNet, ips, port)
 }
 
-var errServerUDPDisabled = errors.New("server: UDP egress is disabled")
-
-// DialTargetUDP 拒绝创建出站 UDP Socket（全场景禁用代理 UDP 出站）。
-func (s *Server) DialTargetUDP(_ net.IP, _ int) (*net.UDPConn, error) {
-	return nil, errServerUDPDisabled
-}
-
-// ListenTargetUDP 拒绝创建未连接出站 UDP Socket（全场景禁用代理 UDP 出站）。
-func (s *Server) ListenTargetUDP() (*net.UDPConn, error) {
-	return nil, errServerUDPDisabled
-}
-
 func (s *Server) warpConfigured() bool {
 	return s.Config.WarpPrivateKey != "" && len(s.Config.Tokens) > 0
 }

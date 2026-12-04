@@ -54,11 +54,11 @@ func uplinkControl(ifV4, ifV6 uint32) func(network, address string, c syscall.Ra
 		var sockErr error
 		ctrlErr := c.Control(func(fd uintptr) {
 			switch network {
-			case "tcp4", "udp4":
+			case "tcp4":
 				if ifV4 != 0 {
 					sockErr = windows.SetsockoptInt(windows.Handle(fd), windows.IPPROTO_IP, ipUnicastIf, int(htonl(ifV4)))
 				}
-			case "tcp6", "udp6":
+			case "tcp6":
 				if ifV6 != 0 {
 					sockErr = windows.SetsockoptInt(windows.Handle(fd), windows.IPPROTO_IPV6, ipv6UnicastIf, int(ifV6))
 				}

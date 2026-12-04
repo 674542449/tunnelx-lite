@@ -125,7 +125,7 @@ func (e *Engine) Import(text string) (added int, updated int, err error) {
 		links = append(links, l)
 	}
 	if len(links) == 0 {
-		return 0, 0, errors.New("没有找到 txlite:// 或 txwarp:// 分享链接，请从服务器面板复制完整链接后再粘贴")
+		return 0, 0, errors.New("未识别到有效的 txlite:// 或 txwarp:// 分享链接，请从服务器管理面板复制完整链接后重试")
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -182,7 +182,7 @@ func (e *Engine) Remove(id string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.nodeID == id && (e.mux != nil || e.connecting || e.recovering) {
-		return errors.New("请先断开这个服务器再删除")
+		return errors.New("请先断开当前服务器连接后再执行删除操作")
 	}
 	list := make([]Server, 0, len(e.servers))
 	for _, s := range e.servers {

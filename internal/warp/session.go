@@ -15,7 +15,6 @@ import (
 const (
 	initialStreamWindow = 4 << 20 // 4 MiB 单流独立接收窗口（支持高延迟大带宽同时限制慢读端内存）
 	windowRefreshStep   = 1 << 20 // 每消费 1 MiB 自动回补窗口
-	maxBufferedPerUDP   = 256
 )
 
 var (
@@ -23,7 +22,7 @@ var (
 	frameBufPool = sync.Pool{New: func() any { b := make([]byte, 0, 65280); return &b }}
 )
 
-// Session 表示一条已通过双向认证的 TXWarp 加密多路承载连接。
+// Session 表示一条已通过双向认证的 TXWarp 纯 TCP 加密多路承载连接。
 type Session struct {
 	conn     net.Conn
 	isClient bool
@@ -34,7 +33,6 @@ type Session struct {
 
 	mu          sync.Mutex
 	streams     map[uint32]*Stream
-	udpStreams  map[uint32]*UDPStream
 	pings       map[uint64]chan struct{}
 	nextSID     uint32
 	draining    atomic.Bool
@@ -46,23 +44,20 @@ type Session struct {
 	lastRttNs  atomic.Int64
 
 	onTCPStream func(*Stream, bool)
-	onUDPStream func(*UDPStream)
 	onClosed    func()
 }
 
-func newSession(conn net.Conn, ciphers *sessionCiphers, isClient bool, onTCP func(*Stream, bool), onUDP func(*UDPStream), onClosed func()) *Session {
+func newSession(conn net.Conn, ciphers *sessionCiphers, isClient bool, onTCP func(*Stream, bool), onClosed func()) *Session {
 	s := &Session{
 		conn:        conn,
 		isClient:    isClient,
 		wCip:        ciphers.write,
 		rCip:        ciphers.read,
 		streams:     make(map[uint32]*Stream),
-		udpStreams:  make(map[uint32]*UDPStream),
 		pings:       make(map[uint64]chan struct{}),
 		nextSID:     1,
 		closedCh:    make(chan struct{}),
 		onTCPStream: onTCP,
-		onUDPStream: onUDP,
 		onClosed:    onClosed,
 	}
 	s.lastRecvNs.Store(time.Now().UnixNano())
@@ -75,7 +70,7 @@ func (s *Session) IsDraining() bool { return s.draining.Load() || s.closed.Load(
 
 func (s *Session) ActiveStreams() int {
 	s.mu.Lock()
-	n := len(s.streams) + len(s.udpStreams)
+	n := len(s.streams)
 	s.mu.Unlock()
 	return n
 }
@@ -115,12 +110,6 @@ func (s *Session) fail(err error) {
 	}
 	s.streams = make(map[uint32]*Stream)
 
-	udps := make([]*UDPStream, 0, len(s.udpStreams))
-	for _, us := range s.udpStreams {
-		udps = append(udps, us)
-	}
-	s.udpStreams = make(map[uint32]*UDPStream)
-
 	pings := s.pings
 	s.pings = make(map[uint64]chan struct{})
 	s.mu.Unlock()
@@ -131,9 +120,6 @@ func (s *Session) fail(err error) {
 	}
 	for _, st := range streams {
 		st.abortFromSession(err)
-	}
-	for _, us := range udps {
-		us.closeFromSession()
 	}
 	if s.onClosed != nil {
 		s.onClosed()
@@ -257,50 +243,10 @@ func (s *Session) OpenStream(ctx context.Context, target string, waitAck bool) (
 	}
 }
 
-func (s *Session) OpenUDP(ctx context.Context, target string) (*UDPStream, error) {
-	if s.IsDraining() {
-		return nil, net.ErrClosed
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	s.mu.Lock()
-	if s.IsDraining() {
-		s.mu.Unlock()
-		return nil, net.ErrClosed
-	}
-	sid := s.nextSID
-	s.nextSID += 2
-	us := newUDPStream(s, sid, target)
-	s.udpStreams[sid] = us
-	s.mu.Unlock()
-
-	fb := frameBufPool.Get().(*[]byte)
-	f := appendOpenUDPFrame((*fb)[:0], sid, target)
-	err := s.sendRawFrame(f, true)
-	*fb = f[:0]
-	frameBufPool.Put(fb)
-	if err != nil {
-		s.removeUDPStream(sid)
-		return nil, err
-	}
-	return us, nil
-}
-
 func (s *Session) removeStream(sid uint32) {
 	s.mu.Lock()
 	delete(s.streams, sid)
-	empty := len(s.streams) == 0 && len(s.udpStreams) == 0 && s.draining.Load()
-	s.mu.Unlock()
-	if empty {
-		_ = s.Close()
-	}
-}
-
-func (s *Session) removeUDPStream(sid uint32) {
-	s.mu.Lock()
-	delete(s.udpStreams, sid)
-	empty := len(s.streams) == 0 && len(s.udpStreams) == 0 && s.draining.Load()
+	empty := len(s.streams) == 0 && s.draining.Load()
 	s.mu.Unlock()
 	if empty {
 		_ = s.Close()
@@ -370,37 +316,10 @@ func (s *Session) dispatchFrame(f parsedFrame) error {
 	case frameReset:
 		s.mu.Lock()
 		st := s.streams[f.streamID]
-		us := s.udpStreams[f.streamID]
 		delete(s.streams, f.streamID)
-		delete(s.udpStreams, f.streamID)
 		s.mu.Unlock()
 		if st != nil {
 			st.abortFromPeer()
-		}
-		if us != nil {
-			us.closeFromSession()
-		}
-
-	case frameOpenUDP:
-		if s.isClient || s.onUDPStream == nil {
-			return errors.New("unexpected frameOpenUDP")
-		}
-		us := newUDPStream(s, f.streamID, f.target)
-		s.mu.Lock()
-		if _, dup := s.udpStreams[f.streamID]; dup {
-			s.mu.Unlock()
-			return nil
-		}
-		s.udpStreams[f.streamID] = us
-		s.mu.Unlock()
-		go s.onUDPStream(us)
-
-	case frameUDP:
-		s.mu.Lock()
-		us := s.udpStreams[f.streamID]
-		s.mu.Unlock()
-		if us != nil {
-			us.deliver(f.data)
 		}
 
 	case framePing:
@@ -795,99 +714,6 @@ func (st *Stream) SetWriteDeadline(t time.Time) error {
 	st.wmu.Unlock()
 	signalWake(st.writeWake)
 	return nil
-}
-
-// UDPStream 实现 TXWarp 原生数据报通道（无分片开销，单包最高 65000 字节）。
-type UDPStream struct {
-	sess     *Session
-	id       uint32
-	target   string
-	packets  chan []byte
-	closed   atomic.Bool
-	closedCh chan struct{}
-	once     sync.Once
-}
-
-func newUDPStream(sess *Session, id uint32, target string) *UDPStream {
-	return &UDPStream{
-		sess:     sess,
-		id:       id,
-		target:   target,
-		packets:  make(chan []byte, maxBufferedPerUDP),
-		closedCh: make(chan struct{}),
-	}
-}
-
-func (u *UDPStream) Target() string { return u.target }
-
-func (u *UDPStream) deliver(pkt []byte) {
-	if u.closed.Load() {
-		return
-	}
-	select {
-	case u.packets <- pkt:
-	default:
-	}
-}
-
-func (u *UDPStream) Send(b []byte) error {
-	if len(b) > maxUDPPayloadLen {
-		return errors.New("UDP datagram exceeds TXWarp limit")
-	}
-	if u.closed.Load() {
-		return net.ErrClosed
-	}
-	fb := frameBufPool.Get().(*[]byte)
-	f := appendUDPFrame((*fb)[:0], u.id, b)
-	err := u.sess.sendRawFrame(f, false)
-	*fb = f[:0]
-	frameBufPool.Put(fb)
-	return err
-}
-
-func (u *UDPStream) Receive(ctx context.Context) ([]byte, error) {
-	select {
-	case b := <-u.packets:
-		return b, nil
-	default:
-	}
-	select {
-	case b := <-u.packets:
-		return b, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-u.closedCh:
-		select {
-		case b := <-u.packets:
-			return b, nil
-		default:
-			return nil, io.EOF
-		}
-	case <-u.sess.closedCh:
-		select {
-		case b := <-u.packets:
-			return b, nil
-		default:
-			return nil, net.ErrClosed
-		}
-	}
-}
-
-func (u *UDPStream) Close() error {
-	u.once.Do(func() {
-		u.closed.Store(true)
-		close(u.closedCh)
-		u.sess.removeUDPStream(u.id)
-		_ = u.sess.sendRawFrame(appendResetFrame(nil, u.id), false)
-	})
-	return nil
-}
-
-func (u *UDPStream) closeFromSession() {
-	u.once.Do(func() {
-		u.closed.Store(true)
-		close(u.closedCh)
-	})
 }
 
 func signalWake(ch chan struct{}) {

@@ -107,9 +107,9 @@ func (r *Runtime) Run(ctx context.Context) error {
 	go func() { errs <- panel.ListenAndServeTLS("", "") }()
 	realityDesc := ""
 	if r.cfg.IsRealityEnabled() {
-		realityDesc = fmt.Sprintf(" + iOS REALITY(%s)", r.cfg.RealitySNI)
+		realityDesc = fmt.Sprintf(" + REALITY(%s)", r.cfg.RealitySNI)
 	}
-	log.Printf("txlite %s 已启动：单端口 %d/TCP（TXWarp 自研 + Vision%s），面板 %d/TCP", Version, r.cfg.Port, realityDesc, r.cfg.PanelPort)
+	log.Printf("txlite %s 已启动：代理端口 %d/TCP（TXWarp + Vision%s），管理面板端口 %d/TCP", Version, r.cfg.Port, realityDesc, r.cfg.PanelPort)
 	tick := time.NewTicker(30 * time.Second)
 	defer tick.Stop()
 	for {
@@ -125,7 +125,7 @@ func (r *Runtime) Run(ctx context.Context) error {
 			if e == nil {
 				e = errors.New("listener stopped")
 			}
-			msg := fmt.Sprintf("TCP 代理端口 %d 启动失败：%v。面板仍可使用，请在设置里更换端口或入站方式", r.cfg.Port, e)
+			msg := fmt.Sprintf("TCP 代理端口 %d 启动失败：%v。管理面板仍可正常访问，请在设置中更换端口或入站监听方式", r.cfg.Port, e)
 			r.proxyErr.Store(msg)
 			log.Print(msg)
 		case e = <-errs:

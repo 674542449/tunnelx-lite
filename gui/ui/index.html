@@ -26,7 +26,7 @@ try {
       </div>
       <div class="brand-info">
         <strong class="brand-name">txlite</strong>
-        <span class="brand-ver" id="brand-version">v0.8.2</span>
+        <span class="brand-ver" id="brand-version">v0.8.3</span>
       </div>
     </div>
 
@@ -86,9 +86,9 @@ try {
       <div class="tun-row">
         <div class="tun-meta">
           <span class="tun-title">TUN 虚拟网卡</span>
-          <span class="tun-sub" id="tun-sub">接管全部 TCP/UDP（按规则分流）</span>
+          <span class="tun-sub" id="tun-sub">全局流量接管（仅 TCP）</span>
         </div>
-        <label class="switch" title="开启后将接管系统全部应用流量；需全网统一单 IP 请将上方路由规则切换为「全局代理」">
+        <label class="switch" title="启用后将接管系统全部应用流量；如需全部流量统一经由代理出口，请将路由规则切换为「全局代理」">
           <input type="checkbox" id="tun-toggle" aria-label="开启 TUN 模式">
           <span class="switch-track"><span class="switch-thumb"></span></span>
         </label>
@@ -107,11 +107,11 @@ try {
     </section>
 
     <div class="sidebar-footer" aria-label="窗口与退出操作">
-      <button type="button" id="btn-hide-tray" class="sidebar-foot-btn" title="隐藏主界面到系统托盘（保持后台运行）">
+      <button type="button" id="btn-hide-tray" class="sidebar-foot-btn" title="将主窗口最小化至系统托盘并保持后台运行">
         <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="7 13 12 18 17 13"/><line x1="12" y1="6" x2="12" y2="18"/></svg>
-        <span>隐藏到托盘</span>
+        <span>最小化至托盘</span>
       </button>
-      <button type="button" id="btn-quit-app" class="sidebar-foot-btn quit" title="断开代理、恢复网络并彻底退出进程">
+      <button type="button" id="btn-quit-app" class="sidebar-foot-btn quit" title="断开代理连接、恢复系统网络设置并退出程序">
         <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
         <span>退出程序</span>
       </button>
@@ -137,13 +137,13 @@ try {
         <div class="header-actions">
           <div class="search-box">
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-            <input id="filter" type="search" placeholder="搜索别名或地址…" aria-label="筛选服务器">
+            <input id="filter" type="search" placeholder="搜索节点名称或地址…" aria-label="筛选服务器节点">
           </div>
-          <button id="probe-all" type="button" class="btn" title="测试全部服务器延迟">
+          <button id="probe-all" type="button" class="btn" title="测试全部服务器节点连接延迟">
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
-            <span>全部测速</span>
+            <span>延迟测试</span>
           </button>
-          <button id="import-manual" type="button" class="btn" title="手动输入或粘贴一个或多个链接">
+          <button id="import-manual" type="button" class="btn" title="手动输入或粘贴分享链接">
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
             <span>添加链接</span>
           </button>
@@ -156,8 +156,8 @@ try {
 
       <div class="metrics-strip">
         <div class="metric-card">
-          <span class="metric-label">接管方式</span>
-          <strong class="metric-value" id="metric-capture">未设置</strong>
+          <span class="metric-label">流量接管</span>
+          <strong class="metric-value" id="metric-capture">未启用</strong>
         </div>
         <div class="metric-card">
           <span class="metric-label">累计流量</span>
@@ -179,10 +179,10 @@ try {
             <thead>
               <tr>
                 <th class="col-status" aria-label="状态"></th>
-                <th class="col-name">节点别名</th>
+                <th class="col-name">节点名称</th>
                 <th class="col-host">服务器地址</th>
-                <th class="col-fam">协议栈</th>
-                <th class="col-ms">延迟</th>
+                <th class="col-fam">传输协议</th>
+                <th class="col-ms">连接延迟</th>
                 <th class="col-ops" aria-label="操作">操作</th>
               </tr>
             </thead>
@@ -192,11 +192,11 @@ try {
             <div class="empty-icon" aria-hidden="true">
               <svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L4 6v6c0 5.25 3.4 9.74 8 11 4.6-1.26 8-5.75 8-11V6l-8-4z"/><path d="M12 8v4"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
             </div>
-            <h2>还没有导入服务器</h2>
-            <p>在服务器管理面板复制 <code>txwarp://</code>（全新自研多路流 TCP）或 <code>txlite://</code>（TCP Vision）分享链接，按 <kbd>Ctrl</kbd>+<kbd>V</kbd> 即可导入。</p>
+            <h2>尚未添加服务器节点</h2>
+            <p>请从服务器管理面板复制 <code>txwarp://</code> 或 <code>txlite://</code> 分享链接，按 <kbd>Ctrl</kbd>+<kbd>V</kbd> 或点击下方按钮完成导入。</p>
             <div class="empty-actions">
               <button type="button" id="empty-paste" class="btn btn-accent">从剪贴板导入</button>
-              <button type="button" id="empty-manual" class="btn">手动粘贴链接</button>
+              <button type="button" id="empty-manual" class="btn">手动输入链接</button>
             </div>
           </div>
         </div>
@@ -204,35 +204,35 @@ try {
     </section>
 
     <!-- VIEW: SPLIT-ROUTING & IP CHECK -->
-    <section class="view" id="view-check" role="tabpanel" aria-label="分流与 IP 出口检查" hidden>
+    <section class="view" id="view-check" role="tabpanel" aria-label="分流与出口检测" hidden>
       <header class="view-header">
         <div class="view-title-group">
-          <h1>分流与 IP 出口检查</h1>
-          <span class="muted-sub" id="check-subtitle">检测本机直连 IPv4、节点单 IPv4 落地与常见网站实际分流去向</span>
+          <h1>分流与出口检测</h1>
+          <span class="muted-sub" id="check-subtitle">检测本地直连 IPv4、代理出口 IPv4 及常用网站实际分流路径</span>
         </div>
         <div class="header-actions">
           <button id="btn-check-sites" type="button" class="btn btn-accent">
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
-            <span id="btn-check-label">一键检测全部</span>
+            <span id="btn-check-label">开始全面检测</span>
           </button>
         </div>
       </header>
 
       <div class="metrics-strip">
         <div class="metric-card">
-          <span class="metric-label">本机直连 IPv4</span>
+          <span class="metric-label">本地直连 IPv4</span>
           <strong class="metric-value mono selectable" id="chk-direct-ip">未检测</strong>
         </div>
         <div class="metric-card">
-          <span class="metric-label">节点落地 IPv4</span>
+          <span class="metric-label">代理出口 IPv4</span>
           <strong class="metric-value mono selectable" id="chk-proxy-ip">未检测</strong>
         </div>
         <div class="metric-card">
-          <span class="metric-label">IPv6 落地防护</span>
-          <strong class="metric-value" id="chk-ipv6-guard">仅 IPv4 落地</strong>
+          <span class="metric-label">IPv6 出站策略</span>
+          <strong class="metric-value" id="chk-ipv6-guard">仅限 IPv4 出站</strong>
         </div>
         <div class="metric-card">
-          <span class="metric-label">分流汇总</span>
+          <span class="metric-label">分流结果汇总</span>
           <strong class="metric-value" id="chk-summary">点击右上角开始检测</strong>
         </div>
       </div>
@@ -240,14 +240,14 @@ try {
       <div class="check-toolbar">
         <div class="log-filters" role="group" aria-label="网站分类筛选">
           <button type="button" class="chip active" data-check-cat="all">全部</button>
-          <button type="button" class="chip" data-check-cat="ip">测 IP 站点</button>
-          <button type="button" class="chip" data-check-cat="cn">国内常见</button>
-          <button type="button" class="chip" data-check-cat="global">海外常见</button>
+          <button type="button" class="chip" data-check-cat="ip">IP 查询站点</button>
+          <button type="button" class="chip" data-check-cat="cn">国内常用网站</button>
+          <button type="button" class="chip" data-check-cat="global">海外常用网站</button>
         </div>
         <form id="check-domain-form" class="custom-check-form">
           <label for="check-custom-input" class="visually-hidden">自定义域名或网址</label>
-          <input id="check-custom-input" type="text" placeholder="输入任意域名或网址检查分流，如 cip.cc / netflix.com" autocomplete="off">
-          <button type="submit" id="btn-check-custom" class="btn">检查域名</button>
+          <input id="check-custom-input" type="text" placeholder="输入域名或网址检测分流规则，例如 cip.cc 或 netflix.com" autocomplete="off">
+          <button type="submit" id="btn-check-custom" class="btn">检测域名</button>
         </form>
       </div>
 
@@ -256,14 +256,14 @@ try {
       <div class="table-card">
         <div tabindex="0" role="region" aria-labelledby="check-table-caption" class="table-scroll check-table-wrap">
           <table id="check-table">
-            <caption id="check-table-caption" class="visually-hidden">常见网站分流规则与实测出口 IP 检查结果</caption>
+            <caption id="check-table-caption" class="visually-hidden">常用网站分流规则与实测出口 IP 检测结果</caption>
             <thead>
               <tr>
-                <th scope="col" class="chk-col-site">网站</th>
-                <th scope="col" class="chk-col-domain">域名</th>
+                <th scope="col" class="chk-col-site">站点名称</th>
+                <th scope="col" class="chk-col-domain">目标域名</th>
                 <th scope="col" class="chk-col-route">分流方向与命中规则</th>
                 <th scope="col" class="chk-col-ip">出口 IP</th>
-                <th scope="col" class="chk-col-status">连通耗时</th>
+                <th scope="col" class="chk-col-status">响应耗时</th>
               </tr>
             </thead>
             <tbody id="check-rows"></tbody>
@@ -272,10 +272,10 @@ try {
             <div class="empty-icon" aria-hidden="true">
               <svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
             </div>
-            <h2>常见网站分流与出口 IP 检查</h2>
-            <p>一键实测本机宽带 IPv4、节点落地 IPv4、IPv6 阻断状态，以及 19 个国内外常见网站和测 IP 站点的真实分流去向。</p>
+            <h2>分流规则与出口 IP 检测</h2>
+            <p>检测本地直连 IPv4、代理出口 IPv4、IPv6 出站阻断状态，并验证国内外常用网站与 IP 查询站点的实际分流路径。</p>
             <div class="empty-actions">
-              <button type="button" id="empty-check-start" class="btn btn-accent">立即检测全部</button>
+              <button type="button" id="empty-check-start" class="btn btn-accent">开始全面检测</button>
             </div>
           </div>
         </div>
@@ -287,7 +287,7 @@ try {
       <header class="view-header">
         <div class="view-title-group">
           <h1>代理设置</h1>
-          <span class="muted-sub">配置分流例外、防污染 DNS 与界面外观</span>
+          <span class="muted-sub">配置直连例外规则、防污染 DNS 及窗口交互行为</span>
         </div>
       </header>
 
@@ -297,20 +297,20 @@ try {
             <div class="card-head">
               <div>
                 <h2>直连例外与分流规则</h2>
-                <p class="card-desc">内置直连规则包与自定义域名在「绕过大陆」和「全局代理」模式下均直连，开关与保存实时生效。</p>
+                <p class="card-desc">内置服务直连规则与自定义域名在「绕过大陆」和「全局代理」模式下均采用直连连接，修改后立即生效。</p>
               </div>
               <button type="button" id="save-exceptions" class="btn btn-accent">保存例外</button>
             </div>
             <div class="preset-rules-block">
-              <span class="field-label">内置应用直连规则（自由开关，实时生效）</span>
+              <span class="field-label">内置服务直连规则（按需启用，修改后立即生效）</span>
               <div id="direct-presets-list" class="preset-rules-list"></div>
             </div>
             <label class="field">
-              <span class="field-label">自定义直连域名 / CIDR / IP（每行一条或逗号分隔）</span>
+              <span class="field-label">自定义直连域名 / CIDR / IP（每行一条或使用逗号分隔）</span>
               <textarea id="set-domains" rows="5" placeholder="例如：&#10;corp.example.com&#10;*.internal.cn&#10;10.20.0.0/16"></textarea>
             </label>
             <div class="rule-meta-row">
-              <div class="rule-meta-text" id="rule-info-text">分流规则加载中…</div>
+              <div class="rule-meta-text" id="rule-info-text">正在加载分流规则…</div>
               <button type="button" id="btn-update-rules" class="btn">更新分流规则</button>
             </div>
           </article>
@@ -319,40 +319,40 @@ try {
             <div class="card-head">
               <div>
                 <h2>防污染 DNS 覆写</h2>
-                <p class="card-desc">国内域名默认走加密阿里云 / 腾讯 DoH 防止运营商 UDP/53 劫持；海外与未知域名走加密隧道远端 DNS 彻底杜绝大陆 DNS 污染（支持实时生效）。</p>
+                <p class="card-desc">国内域名默认采用阿里云与腾讯云加密 DoH 解析，防止传统 DNS 劫持；海外及未知域名通过加密代理隧道进行远端解析，防止域名解析污染。</p>
               </div>
               <div class="card-head-actions">
-                <label class="switch" title="开启防污染分流 DNS 覆写">
+                <label class="switch" title="启用防污染分流 DNS 覆写">
                   <input type="checkbox" id="set-dns-override" checked aria-label="启用防污染 DNS 覆写">
                   <span class="switch-track"><span class="switch-thumb"></span></span>
                 </label>
-                <button type="button" id="save-dns" class="btn btn-accent">保存 DNS</button>
+                <button type="button" id="save-dns" class="btn btn-accent">保存设置</button>
               </div>
             </div>
             <div class="preset-row">
-              <span class="field-label">快捷预设：</span>
-              <button type="button" class="chip" data-dns-preset="ali-tencent">阿里 + 腾讯 DoH（默认）</button>
-              <button type="button" class="chip" data-dns-preset="ali">仅阿里云公共 DNS DoH</button>
-              <button type="button" class="chip" data-dns-preset="tencent">仅腾讯 DNSPod DoH</button>
+              <span class="field-label">常用预设：</span>
+              <button type="button" class="chip" data-dns-preset="ali-tencent">阿里云 + 腾讯云 DoH（默认）</button>
+              <button type="button" class="chip" data-dns-preset="ali">仅阿里云公共 DNS（DoH）</button>
+              <button type="button" class="chip" data-dns-preset="tencent">仅腾讯云 DNSPod（DoH）</button>
             </div>
             <div class="field-row">
               <label class="field">
-                <span class="field-label">国内分流 DNS（留空使用默认阿里云 + 腾讯 DoH）</span>
+                <span class="field-label">国内分流 DNS（留空则使用默认阿里云与腾讯云 DoH）</span>
                 <textarea id="set-domestic-dns" rows="3" placeholder="https://223.5.5.5/dns-query&#10;https://223.6.6.6/dns-query&#10;https://1.12.12.12/dns-query"></textarea>
               </label>
               <label class="field">
-                <span class="field-label">海外代理 DNS（经加密隧道，留空使用 Cloudflare + Google）</span>
+                <span class="field-label">海外代理 DNS（经加密隧道解析，留空则使用 Cloudflare 与 Google DNS）</span>
                 <textarea id="set-remote-dns" rows="3" placeholder="1.1.1.1:53&#10;8.8.8.8:53&#10;https://1.1.1.1/dns-query&#10;https://8.8.8.8/dns-query"></textarea>
               </label>
             </div>
-            <p class="field-note">支持 <code>https://…/dns-query</code>（加密 DoH，推荐）或纯 <code>IP[:端口]</code>。局域网域名（<code>*.local</code> / <code>*.lan</code> / 路由器）始终保留物理网卡原 DNS。</p>
+            <p class="field-note">支持填写 <code>https://…/dns-query</code>（加密 DoH，推荐）或 <code>IP[:端口]</code>。局域网域名（<code>*.local</code>、<code>*.lan</code> 等）始终使用物理网卡默认 DNS 解析。</p>
           </article>
 
           <article class="card">
             <div class="card-head">
               <div>
                 <h2>外观与窗口行为</h2>
-                <p class="card-desc">配置界面深浅色主题，以及代理运行期间点击窗口右上角关闭按钮（✕）时的默认动作。</p>
+                <p class="card-desc">配置界面色彩主题，以及代理连接运行期间点击窗口关闭按钮（✕）时的默认操作。</p>
               </div>
             </div>
             <div class="field">
@@ -364,13 +364,13 @@ try {
               </div>
             </div>
             <div class="field">
-              <span class="field-label">连接中点击右上角关闭（✕）时</span>
+              <span class="field-label">连接状态下点击关闭按钮（✕）时</span>
               <div class="theme-segmented" role="radiogroup" aria-label="连接中关闭窗口行为">
                 <button type="button" class="close-action-btn active" role="radio" aria-checked="true" data-close-action="ask">每次询问</button>
-                <button type="button" class="close-action-btn" role="radio" aria-checked="false" data-close-action="tray">最小化到托盘</button>
+                <button type="button" class="close-action-btn" role="radio" aria-checked="false" data-close-action="tray">最小化至托盘</button>
                 <button type="button" class="close-action-btn" role="radio" aria-checked="false" data-close-action="quit">断开并退出</button>
               </div>
-              <p class="field-note">未连接状态下点击右上角 ✕ 将直接彻底退出程序，绝不驻留后台。</p>
+              <p class="field-note">未连接状态下点击关闭按钮将直接退出程序，不会驻留后台。</p>
             </div>
           </article>
 
@@ -378,7 +378,7 @@ try {
             <div class="card-head">
               <div>
                 <h2>网络维护与诊断</h2>
-                <p class="card-desc">本地代理端口、数据存储位置及一键网络恢复。</p>
+                <p class="card-desc">查看本地监听端口、数据存储目录，或执行系统网络设置恢复与诊断报告导出。</p>
               </div>
             </div>
             <dl class="kv-list">
@@ -456,11 +456,11 @@ try {
     <p class="close-dialog-desc">当前代理连接正在运行，请选择关闭窗口时的操作：</p>
     <label class="close-remember-row">
       <input type="checkbox" id="close-remember">
-      <span>记住我的选择（可在「代理设置」随时修改）</span>
+      <span>记住本次选择（可在「代理设置」中随时修改）</span>
     </label>
     <div class="dialog-actions">
-      <button type="submit" value="tray" class="btn" autofocus>最小化到托盘</button>
-      <button type="submit" value="quit" class="btn btn-danger">断开并彻底退出</button>
+      <button type="submit" value="tray" class="btn" autofocus>最小化至托盘</button>
+      <button type="submit" value="quit" class="btn btn-danger">断开连接并退出</button>
     </div>
   </form>
 </dialog>

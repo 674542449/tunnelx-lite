@@ -113,20 +113,6 @@ func (m *Mux) openWarpTCP(ctx context.Context, target string, waitAck bool) (*Tu
 	return t, nil
 }
 
-func (m *Mux) openWarpUDP(ctx context.Context, target string) (PacketTransport, error) {
-	wc, err := m.warpClient()
-	if err != nil {
-		return nil, err
-	}
-	u, err := wc.OpenUDP(ctx, target)
-	if err != nil {
-		return nil, err
-	}
-	m.Stats.WarpDials.Store(wc.DialCount())
-	flowFrom(ctx).openedOn(&Tunnel{transport: "txwarp", carrierID: "warp"})
-	return u, nil
-}
-
 func (m *Mux) resetWarpCarriers() {
 	m.warpMu.Lock()
 	wc := m.warp

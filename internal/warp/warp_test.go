@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -42,10 +41,6 @@ func (localTestDialer) ResolveTarget(_ context.Context, host, _ string) ([]net.I
 func (localTestDialer) DialTargetTCP(ctx context.Context, ips []net.IP, port string) (net.Conn, error) {
 	var d net.Dialer
 	return d.DialContext(ctx, "tcp", net.JoinHostPort(ips[0].String(), port))
-}
-
-func (localTestDialer) DialTargetUDP(ip net.IP, port int) (*net.UDPConn, error) {
-	return net.DialUDP("udp", nil, &net.UDPAddr{IP: ip, Port: port})
 }
 
 func randToken(t *testing.T) string {
@@ -302,24 +297,7 @@ func TestMultiplexedStripesFastOpenFlowControlAndUDP(t *testing.T) {
 		}
 	}()
 
-	// 2. 启动本地 UDP Echo 上游（支持大包）
-	udpEcho, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer udpEcho.Close()
-	go func() {
-		buf := make([]byte, 65535)
-		for {
-			n, addr, err := udpEcho.ReadFromUDP(buf)
-			if err != nil {
-				return
-			}
-			_, _ = udpEcho.WriteToUDP(buf[:n], addr)
-		}
-	}()
-
-	// 3. 启动 TXWarp Server
+	// 2. 启动 TXWarp 纯 TCP Server
 	privB64, pubB64, err := GenerateKeyPair()
 	if err != nil {
 		t.Fatal(err)
@@ -439,23 +417,9 @@ func TestMultiplexedStripesFastOpenFlowControlAndUDP(t *testing.T) {
 		t.Fatalf("expected multi-stripe auto-scaling to dial >=2 carriers under concurrent load, got %d", cli.DialCount())
 	}
 
-	// 7. 原生 UDP 数据报通道（包含 16 KiB 大包原子收发）
-	udpTarget := net.JoinHostPort("127.0.0.1", strconv.Itoa(udpEcho.LocalAddr().(*net.UDPAddr).Port))
-	us, err := cli.OpenUDP(pctx, udpTarget)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer us.Close()
-	for _, sz := range []int{53, 1400, 16384} {
-		pkt := make([]byte, sz)
-		_, _ = rand.Read(pkt)
-		if err := us.Send(pkt); err != nil {
-			t.Fatalf("UDP Send(%d) failed: %v", sz, err)
-		}
-		echoed, err := us.Receive(pctx)
-		if err != nil || !bytes.Equal(echoed, pkt) {
-			t.Fatalf("UDP Receive(%d) mismatch: got=%d err=%v", sz, len(echoed), err)
-		}
+	// 7. 验证已移除的旧 UDP 帧类型 (0x06 / 0x07) 会被协议解析器直接拒绝
+	if err := walkFrames([]byte{0x06, 0, 0, 0, 1}, func(parsedFrame) error { return nil }); err == nil {
+		t.Fatal("expected legacy UDP frame type 0x06 to be rejected")
 	}
 
 	// 8. 网络切换 ResetCarriers 后无缝重连恢复

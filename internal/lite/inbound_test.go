@@ -19,9 +19,9 @@ func TestInboundFamilyShapesListenerAndLinks(t *testing.T) {
 		network string
 		labels  string
 	}{
-		"":     {"", "IPv4 · TXWarp 自研 TCP,IPv6 · TXWarp 自研 TCP,IPv4 · TCP Vision,IPv6 · TCP Vision,"},
-		"ipv4": {"tcp4", "IPv4 · TXWarp 自研 TCP,IPv4 · TCP Vision,"},
-		"ipv6": {"tcp6", "IPv6 · TXWarp 自研 TCP,IPv6 · TCP Vision,"},
+		"":     {"", "IPv4 · TXWarp 协议,IPv6 · TXWarp 协议,IPv4 · TCP Vision,IPv6 · TCP Vision,"},
+		"ipv4": {"tcp4", "IPv4 · TXWarp 协议,IPv4 · TCP Vision,"},
+		"ipv6": {"tcp6", "IPv6 · TXWarp 协议,IPv6 · TCP Vision,"},
 	} {
 		c.Inbound = inbound
 		if e := c.Validate(); e != nil {

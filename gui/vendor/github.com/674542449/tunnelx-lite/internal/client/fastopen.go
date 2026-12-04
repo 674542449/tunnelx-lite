@@ -47,7 +47,7 @@ func (m *Mux) OpenTCPFast(ctx context.Context, target string) (*Tunnel, error) {
 		flowFrom(ctx).failure("open_tcp", e)
 		return nil, e
 	}
-	r := request(m, target, false)
+	r := request(m, target)
 	reader, writer := io.Pipe()
 	r.Body = reader
 	r.ContentLength = -1
@@ -66,7 +66,7 @@ func (m *Mux) OpenTCPFast(ctx context.Context, target string) (*Tunnel, error) {
 		timeout.Stop()
 		stopCaller()
 		if e == nil {
-			if e = checkResponse(res, false); e != nil {
+			if e = checkResponse(res); e != nil {
 				res.Body.Close()
 			}
 		}

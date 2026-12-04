@@ -185,18 +185,18 @@ func verifyGateway(ctx context.Context, m *client.Mux) error {
 		}
 		if err != nil {
 			if client.IsSecurityError(err) || attempt == 1 {
-				return errors.New("无法与服务器建立安全连接：请检查地址和端口是否放行，或分享链接是否来自这台服务器")
+				return errors.New("无法与服务器建立安全连接：请确认服务器地址与端口已放行，并核对分享链接与目标服务器是否一致")
 			}
 			continue
 		}
 		if res.StatusCode != 200 {
 			if attempt == 1 {
-				return errors.New("无法与服务器建立安全连接：请检查地址和端口是否放行，或分享链接是否来自这台服务器")
+				return errors.New("无法与服务器建立安全连接：请确认服务器地址与端口已放行，并核对分享链接与目标服务器是否一致")
 			}
 			continue
 		}
 		if !m.LastECH.Load() {
-			return errors.New("服务器没有接受 ECH 加密握手，请确认分享链接与服务器一致")
+			return errors.New("服务器未接受 ECH 加密握手，请确认分享链接与服务器配置一致")
 		}
 
 		admit, stopAdmit := context.WithTimeout(ctx, 10*time.Second)
@@ -214,10 +214,10 @@ func verifyGateway(ctx context.Context, m *client.Mux) error {
 			return nil
 		}
 		if errors.As(err, &rejected) {
-			return errors.New("密钥认证失败：服务器的密钥可能已被重置，请从面板复制新的分享链接重新导入")
+			return errors.New("密钥认证失败：服务器密钥可能已重置，请从管理面板复制最新分享链接后重新导入")
 		}
 		if client.IsSecurityError(err) {
-			return errors.New("无法与服务器建立安全连接：请检查地址和端口是否放行，或分享链接是否来自这台服务器")
+			return errors.New("无法与服务器建立安全连接：请确认服务器地址与端口已放行，并核对分享链接与目标服务器是否一致")
 		}
 	}
 	return errors.New("服务器响应超时，请稍后重试或更换服务器")
@@ -269,11 +269,11 @@ func (e *Engine) connect(id string, systemProxy bool, recovery uint64, externalT
 	alreadyConnecting := recovery == 0 && e.connecting
 	e.mu.Unlock()
 	if alreadyConnecting {
-		return errors.New("正在连接中，请勿重复点击")
+		return errors.New("正在建立连接，请勿重复操作")
 	}
 	// 客户端刚启动恢复残留代理或刚点击断开时 lifecycle 可能短暂占用数秒，平滑排队等待而非立即报错失败
 	if !e.lifecycle.LockTimeout(12 * time.Second) {
-		return errors.New("正在处理连接，请稍后重试")
+		return errors.New("正在处理连接请求，请稍后重试")
 	}
 	defer e.lifecycle.Unlock()
 	if e.shuttingDown.Load() {
@@ -291,7 +291,7 @@ func (e *Engine) connect(id string, systemProxy bool, recovery uint64, externalT
 	server := e.findLocked(id)
 	if server == nil {
 		e.mu.Unlock()
-		return errors.New("请先选择一个服务器")
+		return errors.New("请先选择服务器节点")
 	}
 	link := server.Link
 	ctx, cancel := context.WithCancel(context.Background())

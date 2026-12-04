@@ -291,7 +291,7 @@ func (r *Runtime) api(w http.ResponseWriter, req *http.Request, api, session, pr
 			}
 			c.RealityShortID = vless.GenerateShortID()
 			return true
-		}, "全部协议密钥（TXWarp / Vision / iOS REALITY）已重置，旧分享链接已失效")
+		}, "全部协议密钥（TXWarp / Vision / REALITY）已重置，原有分享链接已失效")
 	case api == "password" && req.Method == "POST":
 		var b struct {
 			Current string `json:"current"`
@@ -348,7 +348,7 @@ func (r *Runtime) saveSettings(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	if math.IsNaN(b.BandwidthMbps) || b.BandwidthMbps < 0 || b.BandwidthMbps > 8589 {
-		fail(w, 400, "限速需在 0–8589 Mbps 之间")
+		fail(w, 400, "带宽限速须介于 0–8589 Mbps 之间")
 		return
 	}
 	old := r.config()
@@ -366,9 +366,9 @@ func (r *Runtime) saveSettings(w http.ResponseWriter, req *http.Request) {
 		l, e := net.Listen(network, addr)
 		if e != nil {
 			if b.Port != old.Port {
-				fail(w, 400, "TCP 端口 "+strconv.Itoa(b.Port)+" 已被占用或无权使用")
+				fail(w, 400, "TCP 端口 "+strconv.Itoa(b.Port)+" 已被占用或无权限监听")
 			} else {
-				fail(w, 400, "本机系统不支持所选的入站方式")
+				fail(w, 400, "当前系统不支持所选入站监听方式")
 			}
 			return
 		}
@@ -382,7 +382,7 @@ func (r *Runtime) saveSettings(w http.ResponseWriter, req *http.Request) {
 	}
 	// Outbound egress is strictly IPv4-only; inbound stays selectable (dual / ipv4 / ipv6).
 	if b.OutboundIP != "" && b.OutboundIP != "ipv4" {
-		fail(w, 400, "出站落地仅支持 IPv4")
+		fail(w, 400, "出站连接策略仅支持 IPv4")
 		return
 	}
 	b.OutboundIP = "ipv4"
@@ -393,7 +393,7 @@ func (r *Runtime) saveSettings(w http.ResponseWriter, req *http.Request) {
 		_, v6 := detectIPs(ctx)
 		cancel()
 		if v6 == "" {
-			fail(w, 400, "没有检测到可用的公网 IPv6，不能设为仅 IPv6 入站；如确有 IPv6，请先在自定义分享地址填写")
+			fail(w, 400, "未检测到可用的公网 IPv6 地址，无法设为仅限 IPv6 入站；若服务器具备公网 IPv6，请先在自定义分享地址中填写")
 			return
 		}
 	}

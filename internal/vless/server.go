@@ -22,14 +22,13 @@ type Limiter interface {
 	Wait(ctx context.Context, n int) error
 }
 
-// TargetDialer 由主 server.Server 提供，复用同一套仅 IPv4 落地出站、私网目标防护与 DNS 缓存。
+// TargetDialer 由主 server.Server 提供，复用同一套仅 IPv4 落地纯 TCP 出站、私网目标防护与 DNS 缓存。
 type TargetDialer interface {
 	ResolveTarget(ctx context.Context, host, target string) ([]net.IP, int)
 	DialTargetTCP(ctx context.Context, ips []net.IP, port string) (net.Conn, error)
-	DialTargetUDP(ip net.IP, port int) (*net.UDPConn, error)
 }
 
-// ServerConfig 配置内置 VLESS + REALITY + Vision 服务端。
+// ServerConfig 配置内置 VLESS + REALITY + Vision 纯 TCP 服务端。
 type ServerConfig struct {
 	UUID        string
 	PrivateKey  string
@@ -49,12 +48,7 @@ type ServerConfig struct {
 	DialDest func(ctx context.Context, network, address string) (net.Conn, error)
 }
 
-// UnconnectedUDPDialer 为可选扩展接口：允许服务端为 XUDP (cmd=3) 创建支持 Full-Cone 多目标收发的未连接 UDP Socket。
-type UnconnectedUDPDialer interface {
-	ListenTargetUDP() (*net.UDPConn, error)
-}
-
-// Server 处理 SNI 分流后的标准 VLESS + REALITY + Vision 连接。
+// Server 处理 SNI 分流后的标准 VLESS + REALITY + Vision 纯 TCP 连接。
 type Server struct {
 	cfg     ServerConfig
 	uuid    [16]byte
@@ -525,6 +519,11 @@ func (s *Server) serveUDPDNSOverTCP(ctx context.Context, rc *reality.Conn, req *
 }
 
 func (s *Server) serveUDP(ctx context.Context, rc *reality.Conn, req *Request) {
+	// 全场景禁用代理 UDP 出站：仅当 iOS 小火箭发送 :53 DNS 报文时桥接至纯 TCP :53，其余 UDP 请求一律直接关闭。
+	if req.Port != 53 {
+		_ = rc.Close()
+		return
+	}
 	target := req.Target()
 	if target == "" {
 		_ = rc.Close()
@@ -537,108 +536,11 @@ func (s *Server) serveUDP(ctx context.Context, rc *reality.Conn, req *Request) {
 		_ = rc.Close()
 		return
 	}
-	uc, err := s.cfg.Dialer.DialTargetUDP(ips[0], int(req.Port))
-	if err != nil {
-		if req.Port == 53 {
-			s.serveUDPDNSOverTCP(ctx, rc, req, ips)
-			return
-		}
-		_ = rc.Close()
-		return
-	}
-	defer uc.Close()
-
-	respConn := &responseConn{Conn: rc}
-	var stream io.ReadWriteCloser = respConn
-	if req.Flow == FlowVision || req.Flow == FlowVisionUDP443 {
-		vc, err := NewVisionConn(respConn, rc, req.UUID)
-		if err != nil {
-			_ = rc.Close()
-			return
-		}
-		stream = vc
-	}
-	defer stream.Close()
-
-	stop := context.AfterFunc(ctx, func() {
-		_ = uc.Close()
-		_ = stream.Close()
-	})
-	defer stop()
-
-	var lastActive atomic.Int64
-	lastActive.Store(time.Now().UnixNano())
-
-	var writeMu sync.Mutex
-	downDone := make(chan struct{})
-	go func() {
-		defer close(downDone)
-		buf := make([]byte, 65535)
-		for {
-			_ = uc.SetReadDeadline(time.Now().Add(s.cfg.IdleTimeout))
-			n, rerr := uc.Read(buf)
-			if rerr != nil {
-				var ne net.Error
-				if errors.As(rerr, &ne) && ne.Timeout() && ctx.Err() == nil && time.Since(time.Unix(0, lastActive.Load())) < s.cfg.IdleTimeout {
-					continue
-				}
-				return
-			}
-			lastActive.Store(time.Now().UnixNano())
-			if s.cfg.DownLimit != nil {
-				if err := s.cfg.DownLimit.Wait(ctx, n); err != nil {
-					return
-				}
-			}
-			frame := make([]byte, 2+n)
-			binary.BigEndian.PutUint16(frame[0:2], uint16(n))
-			copy(frame[2:], buf[:n])
-			writeMu.Lock()
-			_, werr := stream.Write(frame)
-			writeMu.Unlock()
-			if werr != nil {
-				return
-			}
-			s.cfg.Downloaded.Add(int64(n))
-		}
-	}()
-
-	var lenBuf [2]byte
-	pktBuf := make([]byte, 65535)
-	for {
-		_ = rc.SetReadDeadline(time.Now().Add(s.cfg.IdleTimeout))
-		if _, err := io.ReadFull(stream, lenBuf[:]); err != nil {
-			var ne net.Error
-			if errors.As(err, &ne) && ne.Timeout() && ctx.Err() == nil && time.Since(time.Unix(0, lastActive.Load())) < s.cfg.IdleTimeout {
-				continue
-			}
-			break
-		}
-		plen := int(binary.BigEndian.Uint16(lenBuf[:]))
-		if plen == 0 {
-			continue
-		}
-		if _, err := io.ReadFull(stream, pktBuf[:plen]); err != nil {
-			break
-		}
-		lastActive.Store(time.Now().UnixNano())
-		if s.cfg.UpLimit != nil {
-			if err := s.cfg.UpLimit.Wait(ctx, plen); err != nil {
-				break
-			}
-		}
-		_ = uc.SetWriteDeadline(time.Now().Add(10 * time.Second))
-		if _, err := uc.Write(pktBuf[:plen]); err != nil {
-			break
-		}
-		s.cfg.Uploaded.Add(int64(plen))
-	}
-	_ = uc.Close()
-	<-downDone
+	s.serveUDPDNSOverTCP(ctx, rc, req, ips)
 }
 
-// serveMux 实现标准 Full-Cone VLESS XUDP / Mux (CommandMux = 0x03)，
-// 支持单会话多目标动态地址切换（STUN / WebRTC / QUIC / 联机游戏）与空闲超时回收。
+// serveMux 在全场景禁用 UDP 出站下，仅兼容处理 iOS 小火箭通过 XUDP (CommandMux = 0x03) 发来的 :53 DNS 查询（内部转纯 TCP :53），
+// 其余一切非 53 端口的 XUDP 子流立即回写 End 关闭，绝不创建任何 UDP Socket。
 func (s *Server) serveMux(ctx context.Context, rc *reality.Conn, req *Request) {
 	respConn := &responseConn{Conn: rc}
 	var stream io.ReadWriteCloser = respConn
@@ -661,69 +563,11 @@ func (s *Server) serveMux(ctx context.Context, rc *reality.Conn, req *Request) {
 		muxNetUDP          byte = 2
 	)
 
-	type muxUDP struct {
-		conn    *net.UDPConn
-		cancel  context.CancelFunc
-		mu      sync.Mutex
-		defAddr *net.UDPAddr
-		cache   map[string]*net.UDPAddr
-	}
-
-	listenUDP := func() (*net.UDPConn, error) {
-		if ud, ok := s.cfg.Dialer.(UnconnectedUDPDialer); ok {
-			return ud.ListenTargetUDP()
-		}
-		return net.ListenUDP("udp4", nil)
-	}
-
-	resolveUDPAddr := func(u *muxUDP, host string, port uint16) (*net.UDPAddr, bool) {
-		key := net.JoinHostPort(host, strconv.Itoa(int(port)))
-		u.mu.Lock()
-		if cached, ok := u.cache[key]; ok {
-			u.defAddr = cached
-			u.mu.Unlock()
-			return cached, true
-		}
-		u.mu.Unlock()
-
-		dialCtx, cancel := context.WithTimeout(ctx, s.cfg.DialTimeout)
-		ips, st := s.cfg.Dialer.ResolveTarget(dialCtx, host, key)
-		cancel()
-		if st != 0 || len(ips) == 0 {
-			return nil, false
-		}
-		ua := &net.UDPAddr{IP: ips[0], Port: int(port)}
-		u.mu.Lock()
-		if len(u.cache) >= 64 {
-			clear(u.cache)
-		}
-		u.cache[key] = ua
-		u.defAddr = ua
-		u.mu.Unlock()
-		return ua, true
-	}
-
 	var lastActive atomic.Int64
 	lastActive.Store(time.Now().UnixNano())
 
 	var writeMu sync.Mutex
-	var mapMu sync.Mutex
-	sessions := map[uint16]*muxUDP{}
-	closeAll := func() {
-		mapMu.Lock()
-		for id, u := range sessions {
-			delete(sessions, id)
-			u.cancel()
-			_ = u.conn.Close()
-		}
-		mapMu.Unlock()
-	}
-	defer closeAll()
-
-	stop := context.AfterFunc(ctx, func() {
-		closeAll()
-		_ = stream.Close()
-	})
+	stop := context.AfterFunc(ctx, func() { _ = stream.Close() })
 	defer stop()
 
 	writeMuxEnd := func(sid uint16) {
@@ -750,7 +594,6 @@ func (s *Server) serveMux(ctx context.Context, rc *reality.Conn, req *Request) {
 		lastActive.Store(time.Now().UnixNano())
 		metaLen := int(binary.BigEndian.Uint16(hdr[0:2]))
 		if metaLen < 4 {
-			// 非法 metaLen 会导致后续字节错位，直接中止连接
 			return
 		}
 		sid := binary.BigEndian.Uint16(hdr[2:4])
@@ -789,158 +632,36 @@ func (s *Server) serveMux(ctx context.Context, rc *reality.Conn, req *Request) {
 		}
 
 		switch status {
-		case muxStatusKeepAlive:
-			continue
-		case muxStatusEnd:
-			mapMu.Lock()
-			if u, ok := sessions[sid]; ok {
-				delete(sessions, sid)
-				u.cancel()
-				_ = u.conn.Close()
-			}
-			mapMu.Unlock()
+		case muxStatusKeepAlive, muxStatusEnd:
 			continue
 		case muxStatusNew:
-			if netType != muxNetUDP || dstHost == "" || dstPort == 0 {
-				writeMuxEnd(sid)
-				continue
-			}
-			uc, err := listenUDP()
-			if err != nil {
-				if dstPort == 53 && len(payload) > 0 {
-					dialCtx, cancel := context.WithTimeout(ctx, s.cfg.DialTimeout)
-					ips, st := s.cfg.Dialer.ResolveTarget(dialCtx, dstHost, net.JoinHostPort(dstHost, "53"))
-					cancel()
-					if st == 0 && len(ips) > 0 {
-						s.cfg.Uploaded.Add(int64(len(payload)))
-						if reply, rerr := s.exchangeDNSOverTCP(ctx, ips, payload); rerr == nil {
-							if addrBytes, aerr := appendPortThenAddress(nil, ips[0].String(), 53); aerr == nil {
-								metaBodyLen := 2 + 1 + 1 + 1 + len(addrBytes)
-								frame := make([]byte, 0, 2+metaBodyLen+2+len(reply))
-								frame = binary.BigEndian.AppendUint16(frame, uint16(metaBodyLen))
-								frame = binary.BigEndian.AppendUint16(frame, sid)
-								frame = append(frame, muxStatusKeep, muxOptData, muxNetUDP)
-								frame = append(frame, addrBytes...)
-								frame = binary.BigEndian.AppendUint16(frame, uint16(len(reply)))
-								frame = append(frame, reply...)
-								writeMu.Lock()
-								_, _ = stream.Write(frame)
-								writeMu.Unlock()
-								s.cfg.Downloaded.Add(int64(len(reply)))
-							}
-						}
-					}
-					payload = nil
-				}
-				writeMuxEnd(sid)
-				continue
-			}
-			uctx, ucancel := context.WithCancel(ctx)
-			ent := &muxUDP{conn: uc, cancel: ucancel, cache: make(map[string]*net.UDPAddr, 4)}
-			if _, ok := resolveUDPAddr(ent, dstHost, dstPort); !ok {
-				ucancel()
-				_ = uc.Close()
-				writeMuxEnd(sid)
-				continue
-			}
-			mapMu.Lock()
-			if old, ok := sessions[sid]; ok {
-				old.cancel()
-				_ = old.conn.Close()
-			}
-			if len(sessions) >= 128 {
-				mapMu.Unlock()
-				ucancel()
-				_ = uc.Close()
-				writeMuxEnd(sid)
-				continue
-			}
-			sessions[sid] = ent
-			mapMu.Unlock()
-
-			go func(id uint16, u *muxUDP) {
-				defer func() {
-					mapMu.Lock()
-					if cur, ok := sessions[id]; ok && cur == u {
-						delete(sessions, id)
-					}
-					mapMu.Unlock()
-					u.cancel()
-					_ = u.conn.Close()
-				}()
-				buf := make([]byte, 65535)
-				for {
-					_ = u.conn.SetReadDeadline(time.Now().Add(s.cfg.IdleTimeout))
-					n, raddr, rerr := u.conn.ReadFromUDP(buf)
-					if rerr != nil || uctx.Err() != nil {
-						return
-					}
-					lastActive.Store(time.Now().UnixNano())
-					if s.cfg.DownLimit != nil {
-						if err := s.cfg.DownLimit.Wait(uctx, n); err != nil {
-							return
-						}
-					}
-					srcHost := ""
-					srcPort := uint16(0)
-					if raddr != nil {
-						srcHost = raddr.IP.String()
-						srcPort = uint16(raddr.Port)
-					}
-					addrBytes, err := appendPortThenAddress(nil, srcHost, srcPort)
-					if err != nil {
-						return
-					}
-					metaBodyLen := 2 + 1 + 1 + 1 + len(addrBytes)
-					frame := make([]byte, 0, 2+metaBodyLen+2+n)
-					frame = binary.BigEndian.AppendUint16(frame, uint16(metaBodyLen))
-					frame = binary.BigEndian.AppendUint16(frame, id)
-					frame = append(frame, muxStatusKeep, muxOptData, muxNetUDP)
-					frame = append(frame, addrBytes...)
-					frame = binary.BigEndian.AppendUint16(frame, uint16(n))
-					frame = append(frame, buf[:n]...)
-					writeMu.Lock()
-					_, werr := stream.Write(frame)
-					writeMu.Unlock()
-					if werr != nil {
-						return
-					}
-					s.cfg.Downloaded.Add(int64(n))
-				}
-			}(sid, ent)
-		}
-
-		if len(payload) > 0 {
-			mapMu.Lock()
-			u := sessions[sid]
-			mapMu.Unlock()
-			if u != nil {
-				var targetAddr *net.UDPAddr
-				if status == muxStatusKeep && dstHost != "" && dstPort != 0 {
-					// Full-Cone XUDP：同一 sid 在 Keep 帧中切换到新目标地址（经私网拦截与 IPv4 策略校验）
-					var ok bool
-					targetAddr, ok = resolveUDPAddr(u, dstHost, dstPort)
-					if !ok {
-						continue
-					}
-				} else {
-					u.mu.Lock()
-					targetAddr = u.defAddr
-					u.mu.Unlock()
-				}
-				if targetAddr == nil {
-					continue
-				}
-				if s.cfg.UpLimit != nil {
-					if err := s.cfg.UpLimit.Wait(ctx, len(payload)); err != nil {
-						return
-					}
-				}
-				_ = u.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-				if _, err := u.conn.WriteToUDP(payload, targetAddr); err == nil {
+			if netType == muxNetUDP && dstHost != "" && dstPort == 53 && len(payload) > 0 {
+				dialCtx, cancel := context.WithTimeout(ctx, s.cfg.DialTimeout)
+				ips, st := s.cfg.Dialer.ResolveTarget(dialCtx, dstHost, net.JoinHostPort(dstHost, "53"))
+				cancel()
+				if st == 0 && len(ips) > 0 {
 					s.cfg.Uploaded.Add(int64(len(payload)))
+					if reply, rerr := s.exchangeDNSOverTCP(ctx, ips, payload); rerr == nil {
+						if addrBytes, aerr := appendPortThenAddress(nil, ips[0].String(), 53); aerr == nil {
+							metaBodyLen := 2 + 1 + 1 + 1 + len(addrBytes)
+							frame := make([]byte, 0, 2+metaBodyLen+2+len(reply))
+							frame = binary.BigEndian.AppendUint16(frame, uint16(metaBodyLen))
+							frame = binary.BigEndian.AppendUint16(frame, sid)
+							frame = append(frame, muxStatusKeep, muxOptData, muxNetUDP)
+							frame = append(frame, addrBytes...)
+							frame = binary.BigEndian.AppendUint16(frame, uint16(len(reply)))
+							frame = append(frame, reply...)
+							writeMu.Lock()
+							_, _ = stream.Write(frame)
+							writeMu.Unlock()
+							s.cfg.Downloaded.Add(int64(len(reply)))
+						}
+					}
 				}
 			}
+			writeMuxEnd(sid)
+		default:
+			writeMuxEnd(sid)
 		}
 	}
 }

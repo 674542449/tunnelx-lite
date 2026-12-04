@@ -102,7 +102,7 @@ class MainActivity : ComponentActivity() {
         if (result.resultCode == RESULT_OK && !id.isNullOrEmpty()) {
             TxliteVpnService.start(applicationContext, id)
         } else {
-            onToastMessage?.invoke("未授予 VPN 权限，无法启动接管")
+            onToastMessage?.invoke("未授予 VPN 权限，无法建立连接")
         }
     }
 
@@ -136,7 +136,7 @@ class MainActivity : ComponentActivity() {
                         onQrResult = callback
                         val opts = ScanOptions().apply {
                             setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                            setPrompt("对准服务器面板生成的 txwarp:// 或 txlite:// 二维码")
+                            setPrompt("请对准服务器管理面板中的 txwarp:// 或 txlite:// 二维码")
                             setBeepEnabled(false)
                             setOrientationLocked(false)
                         }
@@ -222,7 +222,7 @@ private fun TxliteRootApp(
 
     fun importText(text: String) {
         if (text.isBlank()) {
-            showMessage("内容为空，未找到 txwarp:// 或 txlite:// 链接")
+            showMessage("输入内容为空，未识别到有效的分享链接")
             return
         }
         scope.launch {
@@ -314,8 +314,8 @@ private fun TxliteRootApp(
                                     CoreBridge.saveProxyMode(nextMode, status.directDomains.joinToString("\n"))
                                 }
                                 refreshState()
-                                val label = if (nextMode == "global") "全局代理（单 IPv4）" else "绕过大陆"
-                                showMessage("已切换为「$label」" + if (status.connected) "，旧连接已重置" else "")
+                                val label = if (nextMode == "global") "全局代理" else "绕过大陆"
+                                showMessage("已切换为「$label」" + if (status.connected) "（已即时生效）" else "")
                             } catch (e: Throwable) {
                                 showMessage(e.message ?: "切换失败")
                             }
@@ -342,7 +342,7 @@ private fun TxliteRootApp(
                             probes = probes + list.associateBy { it.id }
                             probingIds = emptySet()
                             val ok = list.count { it.error.isEmpty() && it.ms > 0 }
-                            showMessage("测速完成：$ok / ${list.size} 个可用")
+                            showMessage("延迟测试完成：$ok / ${list.size} 个可用")
                         }
                     },
                     onCopyLink = { id ->
@@ -388,7 +388,7 @@ private fun TxliteRootApp(
                             checkBusy = true
                             try {
                                 checkReport = withContext(Dispatchers.IO) { CoreBridge.checkSites() }
-                                showMessage("常见网站分流与出口 IP 检测完成")
+                                showMessage("分流规则与出口 IP 检测已完成")
                             } catch (e: Throwable) {
                                 showMessage(e.message ?: "检测失败")
                             } finally {
@@ -429,7 +429,7 @@ private fun TxliteRootApp(
                                 .onSuccess {
                                     refreshState()
                                     val presetName = status.availableDirectPresets.find { it.id == presetId }?.name ?: presetId
-                                    showMessage((if (enabled) "已启用「" else "已关闭「") + presetName + "」" + if (status.connected) "并立即生效" else "")
+                                    showMessage((if (enabled) "已启用「" else "已停用「") + presetName + "」" + if (status.connected) "（已即时生效）" else "")
                                 }
                                 .onFailure { showMessage(it.message ?: "规则切换失败") }
                         }

@@ -12,8 +12,6 @@ const (
 	frameData    byte = 0x03
 	frameWindow  byte = 0x04
 	frameReset   byte = 0x05
-	frameOpenUDP byte = 0x06
-	frameUDP     byte = 0x07
 	framePing    byte = 0x08
 	framePong    byte = 0x09
 	frameGoAway  byte = 0x0A
@@ -29,7 +27,6 @@ const (
 
 	maxFrameTargetLen = 512
 	maxDataChunkLen   = 32768
-	maxUDPPayloadLen  = 65000
 )
 
 // OpenStreamError 表示服务端在建立目标连接阶段返回的明确拒绝状态（如 403 私网拦截 / 502 / 504）。
@@ -104,22 +101,6 @@ func appendWindowFrame(dst []byte, streamID uint32, delta uint32) []byte {
 func appendResetFrame(dst []byte, streamID uint32) []byte {
 	dst = append(dst, frameReset)
 	dst = binary.BigEndian.AppendUint32(dst, streamID)
-	return dst
-}
-
-func appendOpenUDPFrame(dst []byte, streamID uint32, target string) []byte {
-	dst = append(dst, frameOpenUDP)
-	dst = binary.BigEndian.AppendUint32(dst, streamID)
-	dst = binary.BigEndian.AppendUint16(dst, uint16(len(target)))
-	dst = append(dst, target...)
-	return dst
-}
-
-func appendUDPFrame(dst []byte, streamID uint32, pkt []byte) []byte {
-	dst = append(dst, frameUDP)
-	dst = binary.BigEndian.AppendUint32(dst, streamID)
-	dst = binary.BigEndian.AppendUint16(dst, uint16(len(pkt)))
-	dst = append(dst, pkt...)
 	return dst
 }
 
@@ -213,38 +194,6 @@ func walkFrames(buf []byte, fn func(parsedFrame) error) error {
 			sid := binary.BigEndian.Uint32(buf[0:4])
 			buf = buf[4:]
 			if err := fn(parsedFrame{typ: typ, streamID: sid}); err != nil {
-				return err
-			}
-
-		case frameOpenUDP:
-			if len(buf) < 6 {
-				return errors.New("short frameOpenUDP")
-			}
-			sid := binary.BigEndian.Uint32(buf[0:4])
-			tlen := int(binary.BigEndian.Uint16(buf[4:6]))
-			buf = buf[6:]
-			if tlen == 0 || tlen > maxFrameTargetLen || len(buf) < tlen {
-				return errors.New("invalid frameOpenUDP target")
-			}
-			target := string(buf[:tlen])
-			buf = buf[tlen:]
-			if err := fn(parsedFrame{typ: typ, streamID: sid, target: target}); err != nil {
-				return err
-			}
-
-		case frameUDP:
-			if len(buf) < 6 {
-				return errors.New("short frameUDP")
-			}
-			sid := binary.BigEndian.Uint32(buf[0:4])
-			plen := int(binary.BigEndian.Uint16(buf[4:6]))
-			buf = buf[6:]
-			if len(buf) < plen {
-				return errors.New("short frameUDP payload")
-			}
-			pktCopy := append([]byte(nil), buf[:plen]...)
-			buf = buf[plen:]
-			if err := fn(parsedFrame{typ: typ, streamID: sid, data: pktCopy}); err != nil {
 				return err
 			}
 

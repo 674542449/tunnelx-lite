@@ -186,7 +186,7 @@ class TxliteVpnService : VpnService() {
     }
 
     private fun startVpnSession(nodeId: String) {
-        promoteForeground("txlite 正在连接", "建立加密隧道与虚拟网卡…")
+        promoteForeground("txlite 正在连接", "正在建立安全连接与虚拟网卡…")
         workJob?.cancel()
         workJob = scope.launch {
             sessionMutex.withLock {
@@ -341,7 +341,7 @@ class TxliteVpnService : VpnService() {
             while (isActive && _state.value.running) {
                 runCatching {
                     val st = CoreBridge.status()
-                    val modeText = if (st.proxyMode == "global") "全局单 IPv4" else "绕过大陆"
+                    val modeText = if (st.proxyMode == "global") "全局代理" else "绕过大陆"
                     val proto = st.activeTransport.uppercase()
                     val title = "${st.nodeName.ifBlank { "txlite" }} · $proto · $modeText"
                     val text = "↑ ${formatBytes(st.uploadRate)}/s   ↓ ${formatBytes(st.downloadRate)}/s"

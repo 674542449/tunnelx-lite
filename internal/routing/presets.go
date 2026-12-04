@@ -16,8 +16,8 @@ type DirectPreset struct {
 var builtinDirectPresets = []DirectPreset{
 	{
 		ID:          "netease",
-		Name:        "网易系直连",
-		Description: "网易云音乐、网易游戏、国服战网、邮箱、有道、网易云信、LOFTER 及 CDN 资源",
+		Name:        "网易服务直连",
+		Description: "涵盖网易云音乐、网易游戏、暴雪战网中国区、网易邮箱、有道、网易云信、LOFTER 及内容分发域名",
 		Domains: []string{
 			"163.com",
 			"126.com",
@@ -46,8 +46,8 @@ var builtinDirectPresets = []DirectPreset{
 	},
 	{
 		ID:          "tencent",
-		Name:        "腾讯系直连",
-		Description: "微信/WeChat、QQ、QQ 音乐、腾讯视频、腾讯会议、WeGame/腾讯游戏、微信支付及腾讯云 CDN",
+		Name:        "腾讯服务直连",
+		Description: "涵盖微信、WeChat、QQ、QQ 音乐、腾讯视频、腾讯会议、腾讯游戏、微信支付及腾讯云内容分发域名",
 		Domains: []string{
 			"qq.com",
 			"qqmail.com",
@@ -111,8 +111,8 @@ var builtinDirectPresets = []DirectPreset{
 	},
 	{
 		ID:          "alibaba",
-		Name:        "阿里系直连",
-		Description: "淘宝、天猫、支付宝、闲鱼、1688、钉钉、阿里云盘、夸克、高德地图、饿了么、优酷、通义千问及阿里云 CDN",
+		Name:        "阿里巴巴服务直连",
+		Description: "涵盖淘宝、天猫、支付宝、闲鱼、1688、钉钉、阿里云盘、夸克、高德地图、饿了么、优酷、通义千问及阿里云内容分发域名",
 		Domains: []string{
 			"taobao.com",
 			"taobaocdn.com",

@@ -165,28 +165,6 @@ func (p *Proxy) openTCPWithHint(ctx context.Context, target, routeTarget string)
 	return t, nil
 }
 
-type packetTransport = PacketTransport
-type directPackets struct {
-	c    net.Conn
-	stop func() bool
-}
-
-func (d *directPackets) Send(b []byte) error {
-	d.c.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	_, e := d.c.Write(b)
-	return e
-}
-func (d *directPackets) Receive(ctx context.Context) ([]byte, error) {
-	if e := ctx.Err(); e != nil {
-		return nil, e
-	}
-	d.c.SetReadDeadline(time.Now().Add(120 * time.Second))
-	b := make([]byte, 65535)
-	n, e := d.c.Read(b)
-	return b[:n], e
-}
-func (d *directPackets) Close() error { d.stop(); return d.c.Close() }
-
 var errUDPDisabled = errors.New("UDP 已全局禁用")
 
 func (p *Proxy) openUDP(ctx context.Context, target string) (PacketTransport, error) {

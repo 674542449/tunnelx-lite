@@ -495,16 +495,9 @@ func (e *RequestError) Error() string {
 	}
 	return fmt.Sprintf("proxy request failed: HTTP %d", e.Status)
 }
-func request(m *Mux, target string, udp bool) *http.Request {
+func request(m *Mux, target string) *http.Request {
 	u := &url.URL{Scheme: "https", Host: m.authority()}
 	r := &http.Request{Method: "CONNECT", URL: u, Host: target, Header: make(http.Header)}
-	if udp {
-		h, p, _ := net.SplitHostPort(target)
-		u.Path = "/.well-known/masque/udp/" + h + "/" + p + "/"
-		u.RawPath = "/.well-known/masque/udp/" + url.PathEscape(h) + "/" + url.PathEscape(p) + "/"
-		r.Host = m.authority()
-		r.Header.Set("Capsule-Protocol", "?1")
-	}
 	r.Header.Set("Authorization", "Bearer "+m.Config.Token)
 	r.Header.Set("Tunnelx-Version", config.Version)
 	if m.Config.DeviceID != "" {
@@ -513,16 +506,13 @@ func request(m *Mux, target string, udp bool) *http.Request {
 	r.Header.Set("Priority", "u=3, i")
 	return r
 }
-func checkResponse(r *http.Response, udp bool) error {
+func checkResponse(r *http.Response) error {
 	if r.StatusCode != 200 || r.Header.Get("Tunnelx-Version") != config.Version {
 		return &RequestError{Status: r.StatusCode, Known: r.Header.Get("Tunnelx-Version") == config.Version}
 	}
-	if udp && r.Header.Get("Capsule-Protocol") != "?1" {
-		return errors.New("server did not negotiate Capsule protocol")
-	}
 	return nil
 }
-func (m *Mux) open(ctx context.Context, target string, udp bool) (*Tunnel, error) {
+func (m *Mux) open(ctx context.Context, target string) (*Tunnel, error) {
 	if _, p, e := net.SplitHostPort(target); e != nil || p == "" {
 		return nil, errors.New("invalid target")
 	}
@@ -532,7 +522,7 @@ func (m *Mux) open(ctx context.Context, target string, udp bool) (*Tunnel, error
 	if e != nil {
 		return nil, e
 	}
-	t, openErr := m.openH2(ctx, h, request(m, target, udp), udp)
+	t, openErr := m.openH2(ctx, h, request(m, target))
 	if openErr == nil {
 		return t, nil
 	}
@@ -555,17 +545,14 @@ func (m *Mux) open(ctx context.Context, target string, udp bool) (*Tunnel, error
 	if e != nil {
 		return nil, e
 	}
-	t, openErr = m.openH2(ctx, h, request(m, target, udp), udp)
+	t, openErr = m.openH2(ctx, h, request(m, target))
 	if openErr != nil && m.failedH2Carrier(ctx, h, openErr) {
 		m.retireH2(h)
 	}
 	return t, openErr
 }
 
-func (m *Mux) openH2(ctx context.Context, h *http2.ClientConn, r *http.Request, udp bool) (*Tunnel, error) {
-	if udp {
-		r.Header.Set(":protocol", "connect-udp")
-	}
+func (m *Mux) openH2(ctx context.Context, h *http2.ClientConn, r *http.Request) (*Tunnel, error) {
 	reader, writer := io.Pipe()
 	r.Body = reader
 	r.ContentLength = -1
@@ -603,7 +590,7 @@ func (m *Mux) openH2(ctx context.Context, h *http2.ClientConn, r *http.Request, 
 		cleanup()
 		return nil, res.e
 	}
-	if e := checkResponse(res.r, udp); e != nil {
+	if e := checkResponse(res.r); e != nil {
 		cleanup()
 		res.r.Body.Close()
 		return nil, e
@@ -642,7 +629,7 @@ func (m *Mux) OpenTCP(ctx context.Context, target string) (*Tunnel, error) {
 			return t, e
 		}
 	}
-	t, e := m.open(ctx, target, false)
+	t, e := m.open(ctx, target)
 	if e == nil {
 		flowFrom(ctx).openedOn(t)
 		m.LastTCP.Store(2)

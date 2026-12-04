@@ -75,9 +75,9 @@ fun CheckScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("分流与 IP 出口检查", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                    Text("分流与出口检测", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                     Text(
-                        "实测本机直连 IPv4、节点落地 IPv4 与 19 个常见站分流",
+                        "检测本地直连 IPv4、代理出口 IPv4 及常用网站实际分流路径",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -85,7 +85,7 @@ fun CheckScreen(
                 Button(onClick = onRunAll, enabled = !busy) {
                     Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text(if (busy) "检测中" else "一键检测")
+                    Text(if (busy) "正在检测" else "全面检测")
                 }
             }
         }
@@ -102,7 +102,7 @@ fun CheckScreen(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     SummaryCard(
-                        title = "本机直连 IPv4",
+                        title = "本地直连 IPv4",
                         value = when {
                             ex == null -> "未检测"
                             ex.directIp.isNotEmpty() -> ex.directIp
@@ -113,7 +113,7 @@ fun CheckScreen(
                         modifier = Modifier.weight(1f),
                     )
                     SummaryCard(
-                        title = "节点落地 IPv4",
+                        title = "代理出口 IPv4",
                         value = when {
                             report == null -> "未检测"
                             !report.connected -> "未连接节点"
@@ -128,11 +128,11 @@ fun CheckScreen(
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     val v6Warn = report?.connected == true && ex?.proxyIpv6Blocked == false
                     SummaryCard(
-                        title = "IPv6 落地防护",
+                        title = "IPv6 出站策略",
                         value = when {
-                            report == null || !report.connected -> "仅 IPv4 落地"
-                            ex?.proxyIpv6Blocked == true -> "仅 IPv4（已阻断）"
-                            else -> "旧服务端未阻断 IPv6"
+                            report == null || !report.connected -> "仅限 IPv4 出站"
+                            ex?.proxyIpv6Blocked == true -> "仅限 IPv4（已阻断）"
+                            else -> "服务端未阻断 IPv6"
                         },
                         highlight = report?.connected == true && ex?.proxyIpv6Blocked == true,
                         warn = v6Warn,
@@ -141,9 +141,9 @@ fun CheckScreen(
                     )
                     val directCount = allItems.count { it.route == "direct" }
                     val proxyCount = allItems.count { it.route == "proxy" }
-                    val modeName = if ((report?.proxyMode ?: status.proxyMode) == "global") "全局" else "绕过大陆"
+                    val modeName = if ((report?.proxyMode ?: status.proxyMode) == "global") "全局代理" else "绕过大陆"
                     SummaryCard(
-                        title = "分流汇总",
+                        title = "分流结果汇总",
                         value = if (allItems.isEmpty()) "待检测" else "$modeName · 直连 $directCount / 代理 $proxyCount",
                         highlight = allItems.isNotEmpty(),
                         mono = false,
@@ -163,7 +163,7 @@ fun CheckScreen(
                 OutlinedTextField(
                     value = customInput,
                     onValueChange = { customInput = it },
-                    placeholder = { Text("输入任意域名检查，如 cip.cc / netflix.com") },
+                    placeholder = { Text("输入域名检测分流规则，例如 cip.cc 或 netflix.com") },
                     singleLine = true,
                     modifier = Modifier.weight(1f),
                 )
@@ -179,7 +179,7 @@ fun CheckScreen(
                 ) {
                     Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("检查")
+                    Text("检测")
                 }
             }
         }
@@ -187,7 +187,7 @@ fun CheckScreen(
         // Category filter chips
         item {
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                val cats = listOf("all" to "全部", "ip" to "测 IP 站点", "cn" to "国内常见", "global" to "海外常见")
+                val cats = listOf("all" to "全部", "ip" to "IP 查询站点", "cn" to "国内常用网站", "global" to "海外常用网站")
                 items(cats) { (key, label) ->
                     FilterChip(
                         selected = category == key,
@@ -213,9 +213,9 @@ fun CheckScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text("点击「一键检测」开始实测", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        Text("点击右上角「全面检测」开始验证", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                         Text(
-                            "支持检查当前是否只暴露唯一节点 IPv4，以及国内外常见网站实际走直连还是走节点。",
+                            "检测当前连接是否仅使用唯一代理出口 IPv4，并验证国内外常用网站实际采用直连或代理转发。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -332,8 +332,8 @@ private fun SiteResultCard(item: SiteCheckEntry) {
                         Text(item.exitIp, style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace)
                         val tag = when {
                             isLeak -> "分流异常"
-                            item.exitKind == "proxy" -> if (item.verifiedIp) "实测节点" else "节点"
-                            item.exitKind == "direct" -> if (item.verifiedIp) "实测本机" else "本机"
+                            item.exitKind == "proxy" -> if (item.verifiedIp) "实测代理" else "代理"
+                            item.exitKind == "direct" -> if (item.verifiedIp) "实测本地" else "本地"
                             item.verifiedIp -> "实测"
                             else -> ""
                         }

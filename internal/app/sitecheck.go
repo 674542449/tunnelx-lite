@@ -67,9 +67,9 @@ type siteTarget struct {
 
 var builtinCheckSites = []siteTarget{
 	// IP echo sites: parse real returned exit IP directly from HTTP response.
-	{name: "IPIP.net（国内测 IP）", category: "ip", domain: "myip.ipip.net", url: "https://myip.ipip.net/ip", ipEcho: true},
+	{name: "IPIP.net（国内 IP 查询）", category: "ip", domain: "myip.ipip.net", url: "https://myip.ipip.net/ip", ipEcho: true},
 	{name: "IPW.cn（国内 IPv4）", category: "ip", domain: "4.ipw.cn", url: "https://4.ipw.cn", ipEcho: true},
-	{name: "ipify（海外测 IP）", category: "ip", domain: "api.ipify.org", url: "https://api.ipify.org", ipEcho: true},
+	{name: "ipify（海外 IP 查询）", category: "ip", domain: "api.ipify.org", url: "https://api.ipify.org", ipEcho: true},
 	{name: "Cloudflare Trace", category: "ip", domain: "www.cloudflare.com", url: "https://www.cloudflare.com/cdn-cgi/trace", ipEcho: true},
 	{name: "IP.SB（海外 IPv4）", category: "ip", domain: "api-ipv4.ip.sb", url: "https://api-ipv4.ip.sb/ip", ipEcho: true},
 
@@ -135,11 +135,11 @@ func ruleReasonLabel(reason string, direct bool) string {
 	case "proxy_domain":
 		return "海外代理域名"
 	case "domain_direct":
-		return "大陆/例外域名直连"
+		return "大陆及例外域名直连"
 	case "preset_direct":
-		return "内置直连规则（网易/腾讯）"
+		return "内置服务直连规则"
 	case "ip_direct":
-		return "大陆/内网 IP 直连"
+		return "大陆及内网 IP 直连"
 	case "resolved_cn_ip":
 		return "解析为大陆 IP 直连"
 	case "resolved_private_ip", "local_network":

@@ -30,30 +30,30 @@ async function refreshStatus() {
   if (prev && now > prev.at) { const sec = (now - prev.at) / 1000; $('up-rate').textContent = bytes((s.uploaded - prev.up) / sec) + '/s'; $('down-rate').textContent = bytes((s.downloaded - prev.down) / sec) + '/s'; }
   prev = { at: now, up: s.uploaded, down: s.downloaded };
   const sys = s.system || {}, rows = [
-    ['系统', sys.os || '—'], ['内核', sys.kernel || '—'], ['负载', sys.load || '—'],
-    ['内存', sys.mem_total ? bytes(sys.mem_total - sys.mem_available) + ' / ' + bytes(sys.mem_total) : '—'],
-    ['磁盘', sys.disk_total ? bytes(sys.disk_total - sys.disk_free) + ' / ' + bytes(sys.disk_total) : '—'],
+    ['操作系统', sys.os || '—'], ['内核版本', sys.kernel || '—'], ['系统负载', sys.load || '—'],
+    ['内存占用', sys.mem_total ? bytes(sys.mem_total - sys.mem_available) + ' / ' + bytes(sys.mem_total) : '—'],
+    ['磁盘占用', sys.disk_total ? bytes(sys.disk_total - sys.disk_free) + ' / ' + bytes(sys.disk_total) : '—'],
     ['拥塞控制', (sys.congestion || '—') + (sys.qdisc ? ' + ' + sys.qdisc : '')],
     ['公网 IPv4', s.ipv4 || '未检测到'], ['公网 IPv6', s.ipv6 || '未检测到'],
-    ['TCP 代理端口', s.port + ' / TCP（TXWarp 自研 + Vision' + (s.reality_enabled ? ' + iOS REALITY 共用' : ' 共用') + '）'],
-    ['TXWarp 自研协议', s.warp_enabled === false ? '未就绪' : '已启用（首包零特征 · 多条带流复用）'],
-    ['iOS 小火箭 (REALITY)', s.reality_enabled ? '已启用（伪装 ' + (s.reality_sni || 'itunes.apple.com') + '）' : '已关闭'],
-    ['面板端口', s.panel_port + ' / TCP'],
-    ['入口入站', { '': '双栈（IPv4 + IPv6）', ipv4: '仅 IPv4', ipv6: '仅 IPv6' }[s.inbound || '']],
-    ['落地出站', '仅 IPv4（固定）'],
+    ['TCP 代理端口', s.port + ' / TCP（TXWarp + Vision' + (s.reality_enabled ? ' + REALITY 复用' : ' 复用') + '）'],
+    ['TXWarp 协议', s.warp_enabled === false ? '未就绪' : '已启用（多路流复用）'],
+    ['VLESS + REALITY', s.reality_enabled ? '已启用（目标域名 ' + (s.reality_sni || 'itunes.apple.com') + '）' : '已停用'],
+    ['管理面板端口', s.panel_port + ' / TCP'],
+    ['入站监听方式', { '': '双栈监听（IPv4 + IPv6）', ipv4: '仅限 IPv4', ipv6: '仅限 IPv6' }[s.inbound || '']],
+    ['出站连接策略', '仅限 IPv4（固定）'],
   ];
   $('system').replaceChildren(...rows.flatMap(([k, v]) => [el('dt', k), el('dd', v)]));
 }
 
 async function loadLinks() {
   const links = await api('links');
-  if (!links.length) { $('links').replaceChildren(el('p', '没有检测到公网地址，请在设置里填写自定义分享地址。', 'muted')); return; }
+  if (!links.length) { $('links').replaceChildren(el('p', '未检测到公网地址，请在服务设置中填写自定义分享地址。', 'muted')); return; }
   $('links').replaceChildren(...links.map((l, i) => {
     const row = el('div', undefined, 'link'), code = el('code', l.url), buttons = el('div', undefined, 'buttons');
     code.title = l.url;
     const copy = el('button', '复制'), qr = el('button', '二维码');
     copy.type = qr.type = 'button';
-    copy.onclick = async () => { try { await navigator.clipboard.writeText(l.url); notice('已复制 ' + l.label + ' 分享链接'); } catch { prompt('复制下面的分享链接：', l.url); } };
+    copy.onclick = async () => { try { await navigator.clipboard.writeText(l.url); notice('已复制 ' + l.label + ' 分享链接'); } catch { prompt('请复制以下分享链接：', l.url); } };
     qr.onclick = () => { const old = row.querySelector('img'); if (old) { old.remove(); return; } const img = el('img', undefined, 'qr'); img.alt = l.label + ' 二维码'; img.src = 'api/qr?i=' + i + '&t=' + Date.now(); row.append(img); };
     buttons.append(copy, qr); row.append(el('span', l.label, 'tag'), code, buttons); return row;
   }));
@@ -74,10 +74,10 @@ async function guard(button, fn) { button.disabled = true; try { await fn(); } c
 
 $('login-form').onsubmit = async e => { e.preventDefault(); $('login-error').textContent = ''; try { await api('login', { password: $('password').value }); $('password').value = ''; await showApp(); } catch (err) { $('login-error').textContent = err.message; } };
 $('settings').onsubmit = e => { e.preventDefault(); const f = e.target; guard(f.querySelector('button'), async () => afterChange(await api('settings', { name: f.name.value, port: Number(f.port.value), reality_enabled: f.reality_enabled.value === 'true', reality_sni: f.reality_sni.value.trim(), inbound: f.inbound.value, outbound_ip: 'ipv4', bandwidth_mbps: Number(f.bandwidth_mbps.value), hosts: f.hosts.value.split(/\s+/).filter(Boolean) }))); };
-$('password-form').onsubmit = e => { e.preventDefault(); const f = e.target; guard(f.querySelector('button'), async () => { await api('password', { current: f.current.value, new: f.new.value }); f.reset(); notice('面板密码已修改，其他已登录的浏览器需要重新登录'); }); };
-$('reset-token').onclick = e => { if (!confirm('重置后所有旧分享链接立即失效，客户端需要重新导入新链接。确定重置？')) return; guard(e.target, async () => afterChange(await api('token/reset', {}))); };
-$('reset-traffic').onclick = e => { if (!confirm('确定清零累计流量统计？')) return; guard(e.target, async () => { notice((await api('traffic/reset', {})).message); prev = null; await refreshStatus(); }); };
-$('restart').onclick = e => { if (!confirm('确定重启服务？当前连接会短暂中断。')) return; guard(e.target, async () => afterChange(await api('restart', {}))); };
+$('password-form').onsubmit = e => { e.preventDefault(); const f = e.target; guard(f.querySelector('button'), async () => { await api('password', { current: f.current.value, new: f.new.value }); f.reset(); notice('面板密码已修改，其他已登录会话需重新登录'); }); };
+$('reset-token').onclick = e => { if (!confirm('重置密钥后原有分享链接将立即失效，客户端需重新导入新链接。是否确认重置？')) return; guard(e.target, async () => afterChange(await api('token/reset', {}))); };
+$('reset-traffic').onclick = e => { if (!confirm('是否确认清零累计流量统计数据？')) return; guard(e.target, async () => { notice((await api('traffic/reset', {})).message); prev = null; await refreshStatus(); }); };
+$('restart').onclick = e => { if (!confirm('是否确认重启服务？现有连接将短暂中断。')) return; guard(e.target, async () => afterChange(await api('restart', {}))); };
 $('refresh-logs').onclick = e => guard(e.target, loadLogs);
 $('logout').onclick = async () => { try { await api('logout', {}); } catch {} showLogin(); };
 

@@ -108,7 +108,7 @@ fun NodesScreen(
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
-                        text = "${status.version} · 入口支持 IPv4/IPv6 · 落地仅 IPv4",
+                        text = "${status.version} · 入站支持 IPv4/IPv6 · 出站仅限 IPv4",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -166,8 +166,8 @@ fun NodesScreen(
                             Column {
                                 Text(
                                     text = when {
-                                        isConnecting -> "正在建立安全隧道…"
-                                        isConnected -> "已接管 · ${if (status.proxyMode == "global") "全局单 IPv4" else "绕过大陆"}"
+                                        isConnecting -> "正在建立安全连接…"
+                                        isConnected -> "已启用 · ${if (status.proxyMode == "global") "全局代理" else "绕过大陆"}"
                                         else -> "未连接"
                                     },
                                     style = MaterialTheme.typography.titleMedium,
@@ -231,7 +231,7 @@ fun NodesScreen(
                             .padding(4.dp),
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        val modes = listOf("bypass_cn" to "绕过大陆（国内直连）", "global" to "全局代理（单 IPv4）")
+                        val modes = listOf("bypass_cn" to "绕过大陆", "global" to "全局代理")
                         modes.forEach { (key, label) ->
                             val selected = status.proxyMode == key
                             Surface(
@@ -275,7 +275,7 @@ fun NodesScreen(
                             text = when {
                                 isConnecting -> "取消连接"
                                 isConnected -> "断开 VPN 连接"
-                                else -> "一键连接 VPN"
+                                else -> "连接 VPN"
                             },
                             fontWeight = FontWeight.SemiBold,
                         )
@@ -315,7 +315,7 @@ fun NodesScreen(
                 ) {
                     Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("手动", maxLines = 1)
+                    Text("添加", maxLines = 1)
                 }
                 OutlinedButton(
                     onClick = onProbeAll,
@@ -325,7 +325,7 @@ fun NodesScreen(
                 ) {
                     Icon(painterResource(R.drawable.ic_speed), contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("测速", maxLines = 1)
+                    Text("延迟", maxLines = 1)
                 }
             }
         }
@@ -353,9 +353,9 @@ fun NodesScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text("还没有导入服务器", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        Text("尚未添加服务器节点", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                         Text(
-                            "点击上方「扫码」扫描服务端面板二维码，或复制 txwarp:// / txlite:// 分享链接后点「剪贴板」即可一键导入。",
+                            "请点击上方「扫码」扫描服务器管理面板二维码，或复制 txwarp://、txlite:// 分享链接后点击「剪贴板」完成导入。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -449,7 +449,7 @@ fun NodesScreen(
 
                         // Latency pill
                         val latencyText = when {
-                            probing -> "测速中"
+                            probing -> "测试中"
                             probe == null -> "—"
                             probe.error.isNotEmpty() -> "超时"
                             else -> "${probe.ms} ms"

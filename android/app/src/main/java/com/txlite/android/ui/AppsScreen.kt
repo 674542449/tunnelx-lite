@@ -104,7 +104,7 @@ fun AppsScreen(
             Column {
                 Text("分应用代理", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                 Text(
-                    "控制哪些应用经过 VPN 虚拟网卡（txlite 自身已自动排除防环路）",
+                    "管理经过 VPN 虚拟网卡的应用程序（本客户端已自动排除以防止回环）",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -114,7 +114,7 @@ fun AppsScreen(
         item {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 val modes = listOf(
-                    PerAppConfig.MODE_ALL to "全部接管",
+                    PerAppConfig.MODE_ALL to "全部代理",
                     PerAppConfig.MODE_BYPASS to "绕过所选",
                     PerAppConfig.MODE_ONLY to "仅代理所选",
                 )
@@ -137,9 +137,9 @@ fun AppsScreen(
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 ) {
                     Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("当前为「全部接管」模式", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                        Text("当前为「全部代理」模式", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                         Text(
-                            "本机除 txlite 外的所有应用流量都将进入 VPN，并按「绕过大陆」或「全局代理」规则处理。如需让银行/国内 App 直接不经 VPN，可切换上方「绕过所选」并勾选对应应用。",
+                            "除本客户端外的所有应用流量均将进入 VPN 虚拟网卡，并按照「绕过大陆」或「全局代理」规则进行分流。如需指定特定应用直接联网而不经过 VPN，请切换至「绕过所选」并勾选相应应用。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )

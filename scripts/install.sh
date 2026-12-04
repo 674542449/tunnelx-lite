@@ -162,8 +162,8 @@ open_firewall(){
     for r in $(rules); do ufw allow "${r#*:}/${r%%:*}" >/dev/null && echo "ufw 已放行 ${r#*:}/${r%%:*}"; done
   fi
   iptables_ports insert
-  local hint="TCP $port（TXWarp 自研 + Vision + iOS REALITY 单端口复用）、TCP $panel（面板）"
-  echo "如果使用云服务器，请在安全组放行：$hint。"
+  local hint="TCP $port（TXWarp + Vision + REALITY 单端口复用）、TCP $panel（管理面板）"
+  echo "若使用云服务器，请在安全组中放行以下端口：$hint。"
 }
 
 install_all(){
@@ -190,17 +190,17 @@ install_all(){
   green "安装完成。"
   "$BIN" -dir "$DIR" info || true
   if test -f "$DIR/.first-run"; then grep "面板密码" "$DIR/.first-run" || true; rm -f "$DIR/.first-run"; fi
-  echo; echo "以后输入 txlite 打开管理菜单。"
+  echo; echo "后续可执行 txlite 命令打开管理菜单。"
 }
 
 case "${1:-install}" in
   install) install_all ;;
   update)
     test -x "$BIN" || die "尚未安装"
-    download; enable_bbr; write_unit; systemctl daemon-reload; systemctl restart txlite; sleep 2; open_firewall; green "已更新到 $("$BIN" version)" ;;
+    download; enable_bbr; write_unit; systemctl daemon-reload; systemctl restart txlite; sleep 2; open_firewall; green "已更新至 $("$BIN" version)" ;;
   uninstall)
-    read -rp "确定卸载 txlite？配置和密钥会一并删除，旧分享链接永久失效 [y/N]: " ok </dev/tty
-    case "$ok" in y|Y) ;; *) echo "已取消"; exit 0;; esac
+    read -rp "是否确认卸载 txlite？配置文件与密钥将一并删除，原有分享链接将永久失效 [y/N]: " ok </dev/tty
+    case "$ok" in y|Y) ;; *) echo "已取消操作"; exit 0;; esac
     systemctl disable --now txlite >/dev/null 2>&1 || true
     if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
       for r in $(rules); do ufw delete allow "${r#*:}/${r%%:*}" >/dev/null 2>&1 || true; done
@@ -210,6 +210,6 @@ case "${1:-install}" in
     systemctl daemon-reload
     rm -rf "$DIR"
     userdel txlite 2>/dev/null || true
-    green "已卸载。BBR 设置会在重启后恢复系统默认。" ;;
+    green "卸载完成。BBR 内核参数将在系统重启后恢复默认值。" ;;
   *) die "用法：install.sh [install|update|uninstall]" ;;
 esac

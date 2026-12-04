@@ -61,7 +61,9 @@ func selfSignedTLSConfig(t *testing.T, dnsName string) *tls.Config {
 	}
 }
 
-type loopbackDialer struct{}
+type loopbackDialer struct {
+	dnsTCPPort string
+}
 
 func (loopbackDialer) ResolveTarget(_ context.Context, host, _ string) ([]net.IP, int) {
 	if ip := net.ParseIP(host); ip != nil {
@@ -70,13 +72,12 @@ func (loopbackDialer) ResolveTarget(_ context.Context, host, _ string) ([]net.IP
 	return []net.IP{net.ParseIP("127.0.0.1")}, 0
 }
 
-func (loopbackDialer) DialTargetTCP(ctx context.Context, ips []net.IP, port string) (net.Conn, error) {
+func (l loopbackDialer) DialTargetTCP(ctx context.Context, ips []net.IP, port string) (net.Conn, error) {
+	if port == "53" && l.dnsTCPPort != "" {
+		port = l.dnsTCPPort
+	}
 	d := &net.Dialer{Timeout: 5 * time.Second}
 	return d.DialContext(ctx, "tcp4", net.JoinHostPort(ips[0].String(), port))
-}
-
-func (loopbackDialer) DialTargetUDP(ip net.IP, port int) (*net.UDPConn, error) {
-	return net.DialUDP("udp4", nil, &net.UDPAddr{IP: ip, Port: port})
 }
 
 // dialRealityTestClient 使用标准 uTLS 构建完整 REALITY 客户端握手（支持 Chrome PQ 与 iOS X25519），
@@ -397,24 +398,42 @@ func TestEndToEndRealityVisionTCPUDPAndFallback(t *testing.T) {
 	}()
 	upTCPPort := uint16(upTCPLn.Addr().(*net.TCPAddr).Port)
 
-	upUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	upTCPDNSLn, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer upUDP.Close()
+	defer upTCPDNSLn.Close()
 	go func() {
-		buf := make([]byte, 4096)
 		for {
-			n, raddr, err := upUDP.ReadFromUDP(buf)
+			c, err := upTCPDNSLn.Accept()
 			if err != nil {
 				return
 			}
-			_, _ = upUDP.WriteToUDP(append([]byte("UDP:"), buf[:n]...), raddr)
+			go func(conn net.Conn) {
+				defer conn.Close()
+				var lenHdr [2]byte
+				for {
+					if _, err := io.ReadFull(conn, lenHdr[:]); err != nil {
+						return
+					}
+					n := int(binary.BigEndian.Uint16(lenHdr[:]))
+					q := make([]byte, n)
+					if _, err := io.ReadFull(conn, q); err != nil {
+						return
+					}
+					resp := append([]byte("TCPDNS:"), q...)
+					out := binary.BigEndian.AppendUint16(nil, uint16(len(resp)))
+					out = append(out, resp...)
+					if _, err := conn.Write(out); err != nil {
+						return
+					}
+				}
+			}(c)
 		}
 	}()
-	upUDPPort := uint16(upUDP.LocalAddr().(*net.UDPAddr).Port)
+	dnsTCPPort := strconv.Itoa(upTCPDNSLn.Addr().(*net.TCPAddr).Port)
 
-	// 3. 创建 VLESS + REALITY 服务端
+	// 3. 创建 VLESS + REALITY 纯 TCP 服务端
 	uidStr := GenerateUUID()
 	uidBytes, _ := ParseUUID(uidStr)
 	priv, pub, err := GenerateRealityKeyPair()
@@ -429,7 +448,7 @@ func TestEndToEndRealityVisionTCPUDPAndFallback(t *testing.T) {
 		ShortID:     sid,
 		Dest:        destAddr,
 		ServerNames: []string{sni},
-		Dialer:      loopbackDialer{},
+		Dialer:      loopbackDialer{dnsTCPPort: dnsTCPPort},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -527,14 +546,39 @@ func TestEndToEndRealityVisionTCPUDPAndFallback(t *testing.T) {
 		})
 	}
 
-	// 5. 测试 VLESS UDP (cmd=2)
-	t.Run("REALITY_UDP_cmd2", func(t *testing.T) {
+	// 5. 测试 VLESS UDP (cmd=2)：非 53 端口必须立即拒绝，仅 :53 DNS 桥接至纯 TCP
+	t.Run("REALITY_UDP_Blocked_Except_TCP_DNS53", func(t *testing.T) {
+		// 5a. 非 53 端口 (如 QUIC 443) 必须被立即关闭
+		rcBlocked, err := dialRealityTestClient(t, ln.Addr().String(), sni, pub, sid, utls.HelloChrome_Auto)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rcBlocked.Close()
+		_ = rcBlocked.SetDeadline(time.Now().Add(3 * time.Second))
+		quicPkt := []byte("QUIC_CLIENT_HELLO_PAYLOAD")
+		var quicFramed bytes.Buffer
+		_ = binary.Write(&quicFramed, binary.BigEndian, uint16(len(quicPkt)))
+		quicFramed.Write(quicPkt)
+		_ = WriteRequest(rcBlocked, Request{
+			UUID:    uidBytes,
+			Command: CommandUDP,
+			Host:    "127.0.0.1",
+			Port:    443,
+		}, quicFramed.Bytes())
+		if err := ReadResponse(rcBlocked); err == nil {
+			var dummy [1]byte
+			if _, rerr := rcBlocked.Read(dummy[:]); rerr == nil {
+				t.Fatal("expected non-53 VLESS UDP (QUIC 443) to be rejected")
+			}
+		}
+
+		// 5b. :53 DNS 查询（>= 12 字节）自动桥接至纯 TCP
 		rc, err := dialRealityTestClient(t, ln.Addr().String(), sni, pub, sid, utls.HelloChrome_Auto)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer rc.Close()
-		pkt := []byte("PING_UDP_CMD2")
+		pkt := []byte("DNS_QUERY_12B_OK")
 		var framed bytes.Buffer
 		_ = binary.Write(&framed, binary.BigEndian, uint16(len(pkt)))
 		framed.Write(pkt)
@@ -542,7 +586,7 @@ func TestEndToEndRealityVisionTCPUDPAndFallback(t *testing.T) {
 			UUID:    uidBytes,
 			Command: CommandUDP,
 			Host:    "127.0.0.1",
-			Port:    upUDPPort,
+			Port:    53,
 		}, framed.Bytes()); err != nil {
 			t.Fatal(err)
 		}
@@ -557,99 +601,86 @@ func TestEndToEndRealityVisionTCPUDPAndFallback(t *testing.T) {
 		if _, err := io.ReadFull(rc, got); err != nil {
 			t.Fatal(err)
 		}
-		if string(got) != "UDP:PING_UDP_CMD2" {
-			t.Fatalf("udp echo got %q", got)
+		if string(got) != "TCPDNS:DNS_QUERY_12B_OK" {
+			t.Fatalf("tcp-bridged dns echo got %q", got)
 		}
 	})
 
-	// 6. 测试 VLESS XUDP / Mux (cmd=3，含 8 字节 GlobalID + Full-Cone 同 sid 动态切换目标地址)
-	t.Run("REALITY_XUDP_cmd3", func(t *testing.T) {
-		upUDP2, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer upUDP2.Close()
-		go func() {
-			buf := make([]byte, 4096)
-			for {
-				n, raddr, err := upUDP2.ReadFromUDP(buf)
-				if err != nil {
-					return
-				}
-				_, _ = upUDP2.WriteToUDP(append([]byte("UDP2:"), buf[:n]...), raddr)
-			}
-		}()
-		upUDP2Port := uint16(upUDP2.LocalAddr().(*net.UDPAddr).Port)
-
+	// 6. 测试 VLESS XUDP / Mux (cmd=3)：非 53 端口直接返回 End 关闭，仅 :53 DNS 桥接至纯 TCP
+	t.Run("REALITY_XUDP_Blocked_Except_TCP_DNS53", func(t *testing.T) {
 		rc, err := dialRealityTestClient(t, ln.Addr().String(), sni, pub, sid, utls.HelloIOS_Auto)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer rc.Close()
-		addrBytes, _ := appendPortThenAddress(nil, "127.0.0.1", upUDPPort)
+
+		// 6a. 非 53 端口 (443) 立即收到 muxStatusEnd (3)
+		addrBlocked, _ := appendPortThenAddress(nil, "127.0.0.1", 443)
 		globalID := [8]byte{1, 2, 3, 4, 5, 6, 7, 8}
-		metaBody := make([]byte, 0, 2+1+1+1+len(addrBytes)+len(globalID))
-		metaBody = binary.BigEndian.AppendUint16(metaBody, 1) // sid=1
-		metaBody = append(metaBody, 1, 1, 2)                  // status=New, opt=Data, net=UDP
-		metaBody = append(metaBody, addrBytes...)
-		metaBody = append(metaBody, globalID[:]...)
-		payload := []byte("PING_XUDP")
-		var muxFrame bytes.Buffer
-		_ = binary.Write(&muxFrame, binary.BigEndian, uint16(len(metaBody)))
-		muxFrame.Write(metaBody)
-		_ = binary.Write(&muxFrame, binary.BigEndian, uint16(len(payload)))
-		muxFrame.Write(payload)
+		metaBlocked := make([]byte, 0, 2+1+1+1+len(addrBlocked)+len(globalID))
+		metaBlocked = binary.BigEndian.AppendUint16(metaBlocked, 1) // sid=1
+		metaBlocked = append(metaBlocked, 1, 1, 2)                  // status=New, opt=Data, net=UDP
+		metaBlocked = append(metaBlocked, addrBlocked...)
+		metaBlocked = append(metaBlocked, globalID[:]...)
+		pBlocked := []byte("QUIC_XUDP_443")
+		var muxBlocked bytes.Buffer
+		_ = binary.Write(&muxBlocked, binary.BigEndian, uint16(len(metaBlocked)))
+		muxBlocked.Write(metaBlocked)
+		_ = binary.Write(&muxBlocked, binary.BigEndian, uint16(len(pBlocked)))
+		muxBlocked.Write(pBlocked)
 
 		if err := WriteRequest(rc, Request{
 			UUID:    uidBytes,
 			Command: CommandMux,
-		}, muxFrame.Bytes()); err != nil {
+		}, muxBlocked.Bytes()); err != nil {
 			t.Fatal(err)
 		}
 		if err := ReadResponse(rc); err != nil {
 			t.Fatal(err)
 		}
-		readMuxReply := func() string {
-			t.Helper()
-			var mlen uint16
-			if err := binary.Read(rc, binary.BigEndian, &mlen); err != nil {
-				t.Fatal(err)
-			}
-			meta := make([]byte, mlen)
-			if _, err := io.ReadFull(rc, meta); err != nil {
-				t.Fatal(err)
-			}
-			var plen uint16
-			if err := binary.Read(rc, binary.BigEndian, &plen); err != nil {
-				t.Fatal(err)
-			}
-			got := make([]byte, plen)
-			if _, err := io.ReadFull(rc, got); err != nil {
-				t.Fatal(err)
-			}
-			return string(got)
-		}
-		if got := readMuxReply(); got != "UDP:PING_XUDP" {
-			t.Fatalf("xudp echo #1 got %q", got)
-		}
-
-		// 在同一 sid=1 上发送 muxStatusKeep (2) 且携带第 2 个 UDP 目标地址（模拟 QUIC/STUN 多目标 Full-Cone XUDP）
-		addr2Bytes, _ := appendPortThenAddress(nil, "127.0.0.1", upUDP2Port)
-		keepMeta := make([]byte, 0, 2+1+1+1+len(addr2Bytes))
-		keepMeta = binary.BigEndian.AppendUint16(keepMeta, 1) // sid=1
-		keepMeta = append(keepMeta, 2, 1, 2)                  // status=Keep, opt=Data, net=UDP
-		keepMeta = append(keepMeta, addr2Bytes...)
-		payload2 := []byte("SECOND_TARGET")
-		var keepFrame bytes.Buffer
-		_ = binary.Write(&keepFrame, binary.BigEndian, uint16(len(keepMeta)))
-		keepFrame.Write(keepMeta)
-		_ = binary.Write(&keepFrame, binary.BigEndian, uint16(len(payload2)))
-		keepFrame.Write(payload2)
-		if _, err := rc.Write(keepFrame.Bytes()); err != nil {
+		var endHdr [6]byte
+		if _, err := io.ReadFull(rc, endHdr[:]); err != nil {
 			t.Fatal(err)
 		}
-		if got := readMuxReply(); got != "UDP2:SECOND_TARGET" {
-			t.Fatalf("xudp Full-Cone second target got %q, want UDP2:SECOND_TARGET", got)
+		if endHdr[4] != 3 {
+			t.Fatalf("expected muxStatusEnd (3) for blocked XUDP port 443, got %d", endHdr[4])
+		}
+
+		// 6b. :53 DNS 查询通过纯 TCP 桥接返回响应并结束子流
+		addrDNS, _ := appendPortThenAddress(nil, "127.0.0.1", 53)
+		metaBody := make([]byte, 0, 2+1+1+1+len(addrDNS)+len(globalID))
+		metaBody = binary.BigEndian.AppendUint16(metaBody, 2) // sid=2
+		metaBody = append(metaBody, 1, 1, 2)                  // status=New, opt=Data, net=UDP
+		metaBody = append(metaBody, addrDNS...)
+		metaBody = append(metaBody, globalID[:]...)
+		payload := []byte("XUDP_DNS_QUERY_16")
+		var muxFrame bytes.Buffer
+		_ = binary.Write(&muxFrame, binary.BigEndian, uint16(len(metaBody)))
+		muxFrame.Write(metaBody)
+		_ = binary.Write(&muxFrame, binary.BigEndian, uint16(len(payload)))
+		muxFrame.Write(payload)
+		if _, err := rc.Write(muxFrame.Bytes()); err != nil {
+			t.Fatal(err)
+		}
+
+		var mlen uint16
+		if err := binary.Read(rc, binary.BigEndian, &mlen); err != nil {
+			t.Fatal(err)
+		}
+		meta := make([]byte, mlen)
+		if _, err := io.ReadFull(rc, meta); err != nil {
+			t.Fatal(err)
+		}
+		var plen uint16
+		if err := binary.Read(rc, binary.BigEndian, &plen); err != nil {
+			t.Fatal(err)
+		}
+		got := make([]byte, plen)
+		if _, err := io.ReadFull(rc, got); err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != "TCPDNS:XUDP_DNS_QUERY_16" {
+			t.Fatalf("xudp tcp-dns echo got %q", got)
 		}
 	})
 

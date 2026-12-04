@@ -22,7 +22,7 @@ import (
 	"github.com/674542449/tunnelx-lite/internal/warp"
 )
 
-const Version = "v0.8.2"
+const Version = "v0.8.3"
 
 type Config struct {
 	Name              string   `json:"name"`
@@ -123,10 +123,10 @@ func (c *Config) Validate() error {
 	case "", "ipv4":
 		c.OutboundIP = "ipv4"
 	default:
-		return errors.New("出站落地仅支持 IPv4")
+		return errors.New("出站连接策略仅支持 IPv4")
 	}
 	if c.BandwidthLimit != 0 && (c.BandwidthLimit < 1024 || c.BandwidthLimit > 1<<30) {
-		return errors.New("限速需为 0（不限）或 0.01–8589 Mbps")
+		return errors.New("带宽限速须为 0（不限速）或 0.01–8589 Mbps")
 	}
 	return nil
 }
