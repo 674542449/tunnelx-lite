@@ -9,7 +9,6 @@ import (
 	"github.com/674542449/tunnelx-lite/internal/config"
 	"github.com/674542449/tunnelx-lite/internal/diagnostics"
 	"github.com/674542449/tunnelx-lite/internal/warp"
-	"github.com/674542449/tunnelx-lite/internal/wire"
 	"golang.org/x/net/http2"
 	"io"
 	"net"
@@ -656,27 +655,13 @@ func (m *Mux) OpenTCP(ctx context.Context, target string) (*Tunnel, error) {
 	return t, e
 }
 func (m *Mux) OpenUDP(ctx context.Context, target string) (PacketTransport, error) {
-	if m.IsWarp() {
-		u, e := m.openWarpUDP(ctx, target)
-		if e != nil {
-			fields := errorFields(e)
-			fields["stage"] = "open_udp"
-			m.event(ctx, "connection_open_failed", fields)
-			flowFrom(ctx).failure("open_udp", e)
-			return nil, e
-		}
-		return u, nil
-	}
-	t, e := m.open(ctx, target, true)
-	if e != nil {
-		fields := errorFields(e)
-		fields["stage"] = "open_udp"
-		m.event(ctx, "connection_open_failed", fields)
-		flowFrom(ctx).failure("open_udp", e)
-		return nil, e
-	}
-	flowFrom(ctx).openedOn(t)
-	return wire.NewPacketStream(context.Background(), t, func() { t.Close() }), nil
+	_ = target
+	m.Stats.UDPDropped.Add(1)
+	fields := errorFields(errUDPDisabled)
+	fields["stage"] = "open_udp"
+	m.event(ctx, "connection_open_failed", fields)
+	flowFrom(ctx).failure("open_udp", errUDPDisabled)
+	return nil, errUDPDisabled
 }
 func (m *Mux) Close() error {
 	m.mu.Lock()

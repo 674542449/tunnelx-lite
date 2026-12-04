@@ -435,6 +435,95 @@ func spliceTCP(dst, src *net.TCPConn, idle time.Duration, lastActive *atomic.Int
 	}
 }
 
+func (s *Server) exchangeDNSOverTCP(ctx context.Context, ips []net.IP, query []byte) ([]byte, error) {
+	if len(query) < 12 || len(query) > 65535 {
+		return nil, errors.New("invalid DNS query length")
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, s.cfg.DialTimeout)
+	tc, err := s.cfg.Dialer.DialTargetTCP(dialCtx, ips, "53")
+	cancel()
+	if err != nil {
+		return nil, err
+	}
+	defer tc.Close()
+	_ = tc.SetDeadline(time.Now().Add(5 * time.Second))
+	frame := binary.BigEndian.AppendUint16(nil, uint16(len(query)))
+	frame = append(frame, query...)
+	if _, err := tc.Write(frame); err != nil {
+		return nil, err
+	}
+	var rlenBuf [2]byte
+	if _, err := io.ReadFull(tc, rlenBuf[:]); err != nil {
+		return nil, err
+	}
+	rlen := int(binary.BigEndian.Uint16(rlenBuf[:]))
+	if rlen < 12 {
+		return nil, errors.New("short TCP DNS reply")
+	}
+	reply := make([]byte, rlen)
+	if _, err := io.ReadFull(tc, reply); err != nil {
+		return nil, err
+	}
+	return reply, nil
+}
+
+// serveUDPDNSOverTCP 在服务端已禁用出站 UDP 时，为 iOS 小火箭发来的 :53 DNS 报文无缝桥接至纯 TCP :53，
+// 保证零 UDP 出站的前提下不影响手机端域名解析。
+func (s *Server) serveUDPDNSOverTCP(ctx context.Context, rc *reality.Conn, req *Request, ips []net.IP) {
+	respConn := &responseConn{Conn: rc}
+	var stream io.ReadWriteCloser = respConn
+	if req.Flow == FlowVision || req.Flow == FlowVisionUDP443 {
+		vc, err := NewVisionConn(respConn, rc, req.UUID)
+		if err != nil {
+			_ = rc.Close()
+			return
+		}
+		stream = vc
+	}
+	defer stream.Close()
+
+	stop := context.AfterFunc(ctx, func() { _ = stream.Close() })
+	defer stop()
+
+	var lenBuf [2]byte
+	pktBuf := make([]byte, 65535)
+	for {
+		_ = rc.SetReadDeadline(time.Now().Add(s.cfg.IdleTimeout))
+		if _, err := io.ReadFull(stream, lenBuf[:]); err != nil {
+			return
+		}
+		plen := int(binary.BigEndian.Uint16(lenBuf[:]))
+		if plen == 0 {
+			continue
+		}
+		if _, err := io.ReadFull(stream, pktBuf[:plen]); err != nil {
+			return
+		}
+		if s.cfg.UpLimit != nil {
+			if err := s.cfg.UpLimit.Wait(ctx, plen); err != nil {
+				return
+			}
+		}
+		s.cfg.Uploaded.Add(int64(plen))
+		reply, err := s.exchangeDNSOverTCP(ctx, ips, pktBuf[:plen])
+		if err != nil {
+			return
+		}
+		if s.cfg.DownLimit != nil {
+			if err := s.cfg.DownLimit.Wait(ctx, len(reply)); err != nil {
+				return
+			}
+		}
+		out := make([]byte, 2+len(reply))
+		binary.BigEndian.PutUint16(out[0:2], uint16(len(reply)))
+		copy(out[2:], reply)
+		if _, err := stream.Write(out); err != nil {
+			return
+		}
+		s.cfg.Downloaded.Add(int64(len(reply)))
+	}
+}
+
 func (s *Server) serveUDP(ctx context.Context, rc *reality.Conn, req *Request) {
 	target := req.Target()
 	if target == "" {
@@ -450,6 +539,10 @@ func (s *Server) serveUDP(ctx context.Context, rc *reality.Conn, req *Request) {
 	}
 	uc, err := s.cfg.Dialer.DialTargetUDP(ips[0], int(req.Port))
 	if err != nil {
+		if req.Port == 53 {
+			s.serveUDPDNSOverTCP(ctx, rc, req, ips)
+			return
+		}
 		_ = rc.Close()
 		return
 	}
@@ -714,6 +807,31 @@ func (s *Server) serveMux(ctx context.Context, rc *reality.Conn, req *Request) {
 			}
 			uc, err := listenUDP()
 			if err != nil {
+				if dstPort == 53 && len(payload) > 0 {
+					dialCtx, cancel := context.WithTimeout(ctx, s.cfg.DialTimeout)
+					ips, st := s.cfg.Dialer.ResolveTarget(dialCtx, dstHost, net.JoinHostPort(dstHost, "53"))
+					cancel()
+					if st == 0 && len(ips) > 0 {
+						s.cfg.Uploaded.Add(int64(len(payload)))
+						if reply, rerr := s.exchangeDNSOverTCP(ctx, ips, payload); rerr == nil {
+							if addrBytes, aerr := appendPortThenAddress(nil, ips[0].String(), 53); aerr == nil {
+								metaBodyLen := 2 + 1 + 1 + 1 + len(addrBytes)
+								frame := make([]byte, 0, 2+metaBodyLen+2+len(reply))
+								frame = binary.BigEndian.AppendUint16(frame, uint16(metaBodyLen))
+								frame = binary.BigEndian.AppendUint16(frame, sid)
+								frame = append(frame, muxStatusKeep, muxOptData, muxNetUDP)
+								frame = append(frame, addrBytes...)
+								frame = binary.BigEndian.AppendUint16(frame, uint16(len(reply)))
+								frame = append(frame, reply...)
+								writeMu.Lock()
+								_, _ = stream.Write(frame)
+								writeMu.Unlock()
+								s.cfg.Downloaded.Add(int64(len(reply)))
+							}
+						}
+					}
+					payload = nil
+				}
 				writeMuxEnd(sid)
 				continue
 			}

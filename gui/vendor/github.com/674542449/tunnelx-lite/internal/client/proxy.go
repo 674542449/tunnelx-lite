@@ -290,6 +290,12 @@ func (p *Proxy) socksConn(c net.Conn) {
 		socksReply(c, 0, "0.0.0.0:0")
 		p.relayFlow(c, c, t, flow)
 	case 3:
+		// 非 TUN 模式下直接按 RFC 1928 回复 0x07（Command not supported）彻底禁用 SOCKS5 UDP；
+		// TUN 模式下仅保留本机虚拟网卡 :53 DNS 报文内存拦截（上游走纯 TCP/DoH），其余全部非 53 端口 UDP 一律丢弃阻断。
+		if !p.TUN {
+			socksReply(c, 7, "0.0.0.0:0")
+			return
+		}
 		p.udpAssociate(context.WithValue(p.ctx, ownerKey{}, owner), c, target)
 	default:
 		socksReply(c, 7, "0.0.0.0:0")
@@ -681,6 +687,10 @@ func (p *Proxy) udpAssociate(parent context.Context, control net.Conn, requested
 		}
 		target, raw, e := readAddress(bytes.NewReader(buf[3:n]))
 		if e != nil {
+			continue
+		}
+		if _, dstPort, perr := net.SplitHostPort(target); perr != nil || !p.TUN || dstPort != "53" {
+			p.Mux.Stats.UDPDropped.Add(1)
 			continue
 		}
 		payload := append([]byte(nil), buf[3+len(raw):n]...)

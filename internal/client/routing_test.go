@@ -104,44 +104,68 @@ func TestBypassHTTPAndSOCKSReachOriginWithoutTunnel(t *testing.T) {
 		t.Fatal("global mode bypassed tunnel")
 	}
 }
-func TestBypassUDPAndShutdown(t *testing.T) {
-	cfg := poolServer(t, func(w http.ResponseWriter, r *http.Request) { t.Error("UDP direct used tunnel"); w.WriteHeader(502) })
+func TestUDPDisabledUnderAllModes(t *testing.T) {
+	cfg := poolServer(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Error("disabled UDP reached upstream server")
+		w.WriteHeader(502)
+	})
 	m, e := New(cfg)
 	if e != nil {
 		t.Fatal(e)
 	}
+	m.Config.SOCKSListen = "127.0.0.1:0"
+	m.Config.HTTPListen = "127.0.0.1:0"
 	p := NewProxy(m)
-	defer p.Close()
 	rules, _ := routing.Builtin()
 	p.Router, _ = routing.New(rules, "")
-	origin, e := net.ListenPacket("udp", "127.0.0.1:0")
-	if e != nil {
+	if e = p.Start(); e != nil {
 		t.Fatal(e)
 	}
-	defer origin.Close()
-	go func() {
-		b := make([]byte, 2048)
-		n, a, e := origin.ReadFrom(b)
-		if e == nil {
-			origin.WriteTo(b[:n], a)
-		}
-	}()
+	defer p.Close()
+
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	stream, e := p.openUDP(ctx, origin.LocalAddr().String())
-	if e != nil {
-		t.Fatal(e)
+
+	// 1. 绕过大陆直连目标：UDP 必须被拒绝
+	if _, err := p.openUDP(ctx, "223.5.5.5:443"); err != errUDPDisabled {
+		t.Fatalf("expected bypass non-DNS UDP to fail with errUDPDisabled, got %v", err)
 	}
-	defer stream.Close()
-	if e = stream.Send([]byte("dns-like-payload")); e != nil {
-		t.Fatal(e)
+	// 2. 海外代理目标：UDP 必须被拒绝
+	if _, err := p.openUDP(ctx, "1.1.1.1:443"); err != errUDPDisabled {
+		t.Fatalf("expected proxy non-DNS UDP to fail with errUDPDisabled, got %v", err)
 	}
-	b, e := stream.Receive(ctx)
-	if e != nil || string(b) != "dns-like-payload" {
-		t.Fatal(string(b), e)
+	// 3. Mux.OpenUDP：直接调用也必须被拒绝
+	if _, err := m.OpenUDP(ctx, "8.8.8.8:443"); err != errUDPDisabled {
+		t.Fatalf("expected Mux.OpenUDP to fail with errUDPDisabled, got %v", err)
 	}
-	cancel()
-	if _, e = stream.Receive(ctx); e == nil {
-		t.Fatal("cancellation ignored")
+	// 4. 非 TUN 模式下 SOCKS5 UDP ASSOCIATE (cmd=3) 必须直接返回 0x07 (Command not supported)
+	sc, err := net.DialTimeout("tcp", p.socks.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer sc.Close()
+	sc.SetDeadline(time.Now().Add(2 * time.Second))
+	sc.Write([]byte{5, 1, 0})
+	authReply := make([]byte, 2)
+	if _, err = io.ReadFull(sc, authReply); err != nil {
+		t.Fatal(err)
+	}
+	sc.Write([]byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0})
+	assocReply := make([]byte, 10)
+	if _, err = io.ReadFull(sc, assocReply); err != nil {
+		t.Fatal(err)
+	}
+	if assocReply[1] != 7 {
+		t.Fatalf("expected SOCKS5 UDP ASSOCIATE reply=7 (Command not supported), got %d", assocReply[1])
+	}
+	// 5. TUN 模式下非 53 端口同样拒绝，仅虚拟网卡本地 :53 DNS 拦截保留（上游走 TCP/DoH）
+	p.TUN = true
+	if _, err := p.openUDP(ctx, "1.1.1.1:443"); err != errUDPDisabled {
+		t.Fatalf("expected TUN QUIC UDP:443 to fail with errUDPDisabled, got %v", err)
+	}
+	dnsStream, err := p.openUDP(ctx, "1.1.1.1:53")
+	if err != nil {
+		t.Fatalf("expected TUN local :53 DNS interceptor to remain available, got %v", err)
+	}
+	dnsStream.Close()
 }

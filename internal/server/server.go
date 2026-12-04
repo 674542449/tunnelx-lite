@@ -317,20 +317,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer s.Active.Add(-1)
 	target := r.Host
 	if proto != "" {
-		if proto != "connect-udp" {
-			http.Error(w, "Not Implemented", 501)
+		if proto == "connect-udp" {
+			http.Error(w, "UDP Disabled", http.StatusForbidden)
 			return
 		}
-		var e error
-		target, e = UDPAddress(r.URL)
-		if e != nil {
-			http.Error(w, "Bad Request", 400)
-			return
-		}
-		if r.Header.Get("Capsule-Protocol") != "?1" {
-			http.Error(w, "Bad Request", 400)
-			return
-		}
+		http.Error(w, "Not Implemented", 501)
+		return
 	}
 	host, port, e := net.SplitHostPort(target)
 	p, pe := strconv.Atoi(port)

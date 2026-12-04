@@ -187,45 +187,22 @@ func (d *directPackets) Receive(ctx context.Context) ([]byte, error) {
 }
 func (d *directPackets) Close() error { d.stop(); return d.c.Close() }
 
+var errUDPDisabled = errors.New("UDP 已全局禁用")
+
 func (p *Proxy) openUDP(ctx context.Context, target string) (PacketTransport, error) {
 	if p.TUN {
 		if _, port, _ := net.SplitHostPort(target); port == "53" {
 			return p.dnsUDP(ctx), nil
 		}
-	}
-	routeTarget := target
-	if p.TUN {
-		if h, port, err := net.SplitHostPort(target); err == nil {
-			if ip, err := netip.ParseAddr(h); err == nil {
-				if rev := p.lookupReverseDNS(ip); rev != "" {
-					routeTarget = net.JoinHostPort(rev, port)
-				}
-			}
-		}
-	}
-	d := p.route(ctx, routeTarget)
-	if !d.Direct {
-		proxyTarget := target
-		if routeTarget != "" && routeTarget != target {
-			proxyTarget = routeTarget
-		}
-		if p.TUN && p.unsupportedIPv6(proxyTarget) {
+		if p.unsupportedIPv6(target) {
 			flowFrom(ctx).failure("tun_ipv6_unavailable", errTUNIPv6Unavailable)
 			return nil, errTUNIPv6Unavailable
 		}
-		return p.Mux.OpenUDP(ctx, proxyTarget)
 	}
-	dialAddr := d.Address
-	if p.TUN {
-		dialAddr = target
-	}
-	c, e := p.dialDirectContext(ctx, "udp", dialAddr, 5*time.Second)
-	if e != nil {
-		flowFrom(ctx).failure("direct_udp_dial", e)
-		return nil, e
-	}
-	flowFrom(ctx).openedOn(&Tunnel{transport: "direct"})
-	return &directPackets{c: c, stop: context.AfterFunc(ctx, func() { c.Close() })}, nil
+	// 无论绕过大陆（直连）还是全局代理、无论 TUN 还是普通代理，全面禁用非本地虚拟 DNS 的全部 UDP 流量。
+	p.Mux.Stats.UDPDropped.Add(1)
+	flowFrom(ctx).failure("udp_disabled", errUDPDisabled)
+	return nil, errUDPDisabled
 }
 
 var errTUNIPv6Unavailable = errors.New("节点 IPv6 出口不可用，使用 IPv4 连接")

@@ -25,26 +25,16 @@ func (s *Server) DialTargetTCP(ctx context.Context, ips []net.IP, port string) (
 	return dialTarget(ctx, tcpNet, ips, port)
 }
 
-// DialTargetUDP 复用主服务端的出站 IPv4-only UDP 落地策略。
-func (s *Server) DialTargetUDP(ip net.IP, port int) (*net.UDPConn, error) {
-	udpNet := "udp"
-	if s.Config.OutboundIP == "ipv4" {
-		udpNet = "udp4"
-	} else if s.Config.OutboundIP == "ipv6" {
-		udpNet = "udp6"
-	}
-	return net.DialUDP(udpNet, nil, &net.UDPAddr{IP: ip, Port: port})
+var errServerUDPDisabled = errors.New("server: UDP egress is disabled")
+
+// DialTargetUDP 拒绝创建出站 UDP Socket（全场景禁用代理 UDP 出站）。
+func (s *Server) DialTargetUDP(_ net.IP, _ int) (*net.UDPConn, error) {
+	return nil, errServerUDPDisabled
 }
 
-// ListenTargetUDP 创建未绑定远端地址的出站 UDP Socket（供 VLESS XUDP Full-Cone 多目标收发使用）。
+// ListenTargetUDP 拒绝创建未连接出站 UDP Socket（全场景禁用代理 UDP 出站）。
 func (s *Server) ListenTargetUDP() (*net.UDPConn, error) {
-	udpNet := "udp"
-	if s.Config.OutboundIP == "ipv4" {
-		udpNet = "udp4"
-	} else if s.Config.OutboundIP == "ipv6" {
-		udpNet = "udp6"
-	}
-	return net.ListenUDP(udpNet, nil)
+	return nil, errServerUDPDisabled
 }
 
 func (s *Server) warpConfigured() bool {

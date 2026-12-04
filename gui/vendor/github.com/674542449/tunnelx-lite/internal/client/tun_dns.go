@@ -269,7 +269,8 @@ func (p *Proxy) exchangeDNS(ctx context.Context, query []byte) []byte {
 	if e != nil {
 		return nil
 	}
-	if !p.TUNIPv6.Load() && (q.Type == dnsmessage.TypeAAAA || q.Type == dnsmessage.Type(64) || q.Type == dnsmessage.Type(65)) {
+	// 始终拦截 SVCB/HTTPS (Type 64/65) 记录以屏蔽 HTTP/3 (h3/QUIC) 提示，让浏览器零等待直接走纯 TCP；非 IPv6 出口同时拦截 AAAA。
+	if q.Type == dnsmessage.Type(64) || q.Type == dnsmessage.Type(65) || (!p.TUNIPv6.Load() && q.Type == dnsmessage.TypeAAAA) {
 		return dnsAnswer(h, q, dnsmessage.RCodeSuccess)
 	}
 	if cached := p.lookupDNSCache(h, q); cached != nil {
@@ -475,7 +476,11 @@ func isStrictlyLocalDNSName(name string) bool {
 }
 
 func (p *Proxy) dialDirectUDPQuery(ctx context.Context, target string, query []byte) ([]byte, error) {
-	c, err := p.directDialer(2*time.Second).DialContext(ctx, "udp", target)
+	if len(query) > 65535 {
+		return nil, errors.New("DNS packet too large")
+	}
+	// 全场景禁用出站 UDP：即便是本地/直连兜底 DNS 查询，也统一按 RFC 1035 Section 4.2.2 走纯 TCP 53 端口。
+	c, err := p.directDialer(2*time.Second).DialContext(ctx, "tcp", target)
 	if err != nil {
 		return nil, err
 	}
@@ -485,15 +490,24 @@ func (p *Proxy) dialDirectUDPQuery(ctx context.Context, target string, query []b
 	} else {
 		c.SetDeadline(time.Now().Add(2 * time.Second))
 	}
-	if _, err = c.Write(query); err != nil {
+	frame := binary.BigEndian.AppendUint16(nil, uint16(len(query)))
+	frame = append(frame, query...)
+	if _, err = c.Write(frame); err != nil {
 		return nil, err
 	}
-	buf := make([]byte, 4096)
-	n, err := c.Read(buf)
-	if err != nil {
+	var lenHdr [2]byte
+	if _, err = io.ReadFull(c, lenHdr[:]); err != nil {
 		return nil, err
 	}
-	return buf[:n], nil
+	n := int(binary.BigEndian.Uint16(lenHdr[:]))
+	if n < 12 {
+		return nil, errors.New("short DNS reply")
+	}
+	resp := make([]byte, n)
+	if _, err = io.ReadFull(c, resp); err != nil {
+		return nil, err
+	}
+	return resp, nil
 }
 
 func (p *Proxy) queryResolver(ctx context.Context, index int, query []byte) ([]byte, error) {
@@ -510,7 +524,8 @@ func (p *Proxy) exchangeDNSWith(ctx context.Context, query []byte, resolve func(
 	if e != nil {
 		return nil
 	}
-	if !p.TUNIPv6.Load() && (q.Type == dnsmessage.TypeAAAA || q.Type == dnsmessage.Type(64) || q.Type == dnsmessage.Type(65)) {
+	// 始终拦截 SVCB/HTTPS (Type 64/65) 记录以屏蔽 HTTP/3 (h3/QUIC) 提示，让浏览器零等待直接走纯 TCP；非 IPv6 出口同时拦截 AAAA。
+	if q.Type == dnsmessage.Type(64) || q.Type == dnsmessage.Type(65) || (!p.TUNIPv6.Load() && q.Type == dnsmessage.TypeAAAA) {
 		return dnsAnswer(h, q, dnsmessage.RCodeSuccess)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
