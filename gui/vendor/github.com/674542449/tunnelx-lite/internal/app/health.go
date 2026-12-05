@@ -100,19 +100,36 @@ func (e *Engine) applyLayers(m *client.Mux, checked int64, kinds [3]string) {
 	}
 }
 
+func nextHealthInterval(base time.Duration, consecutiveFailures int) time.Duration {
+	if base <= 0 {
+		base = 30 * time.Second
+	}
+	switch {
+	case consecutiveFailures <= 1:
+		return base
+	case consecutiveFailures == 2:
+		return base * 3 / 2
+	default:
+		return base * 2
+	}
+}
+
 // Health checks only prove reachability of this TLS/ECH gateway endpoint.
 // They deliberately make no claim about every possible upstream destination.
 func (e *Engine) startHealth(ctx context.Context, m *client.Mux) <-chan struct{} {
 	done := make(chan struct{})
 	interval, timeout := e.healthInterval, e.healthTimeout
-	degradedInterval := interval / 3
 	p := e.proxy
 	go func() {
 		defer close(done)
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		first := true
-		degraded := false
+		currentInterval := interval
+		consecutiveFailures := 0
+		layerFailures := false
+		healthyCycle := 0
+		var lastDNSKind, lastEgressKind string
 		for {
 			if !first || p == nil {
 				select {
@@ -121,57 +138,85 @@ func (e *Engine) startHealth(ctx context.Context, m *client.Mux) <-chan struct{}
 				case <-ticker.C:
 				}
 			}
+			isFirst := first
 			first = false
 			if p != nil {
-				check, cancel := context.WithTimeout(ctx, 9*time.Second)
-				results := make(chan struct {
-					index int
-					kind  string
-				}, 3)
-				for i, f := range []func(context.Context) string{func(c context.Context) string { return probeHealth(c, m) }, p.CheckDNS, p.CheckEgress} {
-					go func(i int, f func(context.Context) string) {
-						results <- struct {
-							index int
-							kind  string
-						}{i, f(check)}
-					}(i, f)
-				}
-				var kinds [3]string
-				for i := 0; i < 3; i++ {
-					r := <-results
-					kinds[r.index] = r.kind
-				}
-				cancel()
+				probeBase := client.WithHealthProbeScope(ctx)
+				gwCtx, gwCancel := context.WithTimeout(probeBase, timeout)
+				gwKind := probeHealth(gwCtx, m)
+				gwCancel()
 				if ctx.Err() != nil {
 					return
 				}
+				var kinds [3]string
+				kinds[0] = gwKind
+				if gwKind != "" {
+					// 网关本身不可达时跳过 DNS/出口探活，避免在受限阶段向服务器发送多余握手请求。
+					kinds[1] = "gateway_unavailable"
+					kinds[2] = "gateway_unavailable"
+				} else {
+					needLayerCheck := isFirst || layerFailures || healthyCycle%2 == 0
+					if needLayerCheck {
+						layerCtx, layerCancel := context.WithTimeout(probeBase, 7*time.Second)
+						results := make(chan struct {
+							index int
+							kind  string
+						}, 2)
+						for idx, fn := range []func(context.Context) string{p.CheckDNS, p.CheckEgress} {
+							go func(idx int, fn func(context.Context) string) {
+								results <- struct {
+									index int
+									kind  string
+								}{idx, fn(layerCtx)}
+							}(idx, fn)
+						}
+						for i := 0; i < 2; i++ {
+							r := <-results
+							if r.index == 0 {
+								lastDNSKind = r.kind
+							} else {
+								lastEgressKind = r.kind
+							}
+						}
+						layerCancel()
+						if ctx.Err() != nil {
+							return
+						}
+					}
+					kinds[1] = lastDNSKind
+					kinds[2] = lastEgressKind
+				}
 				e.applyLayers(m, time.Now().Unix(), kinds)
 				nowDegraded := kinds[0] != "" || kinds[1] != "" || kinds[2] != ""
-				if nowDegraded != degraded {
-					degraded = nowDegraded
-					if degraded {
-						ticker.Reset(degradedInterval)
-					} else {
-						ticker.Reset(interval)
-					}
+				layerFailures = kinds[1] != "" || kinds[2] != ""
+				if nowDegraded {
+					consecutiveFailures++
+					healthyCycle = 0
+				} else {
+					consecutiveFailures = 0
+					healthyCycle++
+				}
+				if targetInterval := nextHealthInterval(interval, consecutiveFailures); targetInterval != currentInterval {
+					currentInterval = targetInterval
+					ticker.Reset(currentInterval)
 				}
 				continue
 			}
-			check, cancel := context.WithTimeout(ctx, timeout)
+			check, cancel := context.WithTimeout(client.WithHealthProbeScope(ctx), timeout)
 			kind := probeHealth(check, m)
 			cancel()
 			if ctx.Err() != nil {
 				return
 			}
 			e.applyHealth(m, time.Now().Unix(), kind)
-			nowDegraded := kind != ""
-			if nowDegraded != degraded {
-				degraded = nowDegraded
-				if degraded {
-					ticker.Reset(degradedInterval)
-				} else {
-					ticker.Reset(interval)
-				}
+			if kind != "" {
+				consecutiveFailures++
+			} else {
+				consecutiveFailures = 0
+			}
+			if targetInterval := nextHealthInterval(interval, consecutiveFailures); targetInterval != currentInterval {
+				currentInterval = targetInterval
+				ticker.Reset(currentInterval)
 			}
 		}
 	}()

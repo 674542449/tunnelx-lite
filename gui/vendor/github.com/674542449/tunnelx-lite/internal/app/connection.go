@@ -2,12 +2,15 @@ package app
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/674542449/tunnelx-lite/internal/client"
@@ -120,10 +123,55 @@ func sleepWithContext(ctx context.Context, d time.Duration) bool {
 	}
 }
 
+func describeGatewayError(err error, externalTUN string, isWarp bool) string {
+	var echErr *tls.ECHRejectionError
+	if errors.As(err, &echErr) {
+		return "ECH 加密握手被服务器拒绝：服务器密钥可能已更新，请从管理面板复制最新分享链接后重新导入"
+	}
+	var pinErr *config.CertPinError
+	if errors.As(err, &pinErr) || client.IsSecurityError(err) {
+		return "服务器证书校验未通过：分享链接与目标服务器不匹配，请核对后重新导入"
+	}
+
+	var errno syscall.Errno
+	hasErrno := errors.As(err, &errno)
+	if hasErrno && (uint32(errno) == 10061 || uint32(errno) == 111) {
+		return "目标端口拒绝连接：请确认服务端已正常启动并监听对应端口"
+	}
+
+	var msg string
+	var ne net.Error
+	switch {
+	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()) || (hasErrno && (uint32(errno) == 10060 || uint32(errno) == 110)):
+		if isWarp {
+			msg = "TXWarp 握手超时：无法在规定时间内建立安全会话，请确认服务器地址与端口已放行，并核对最新分享链接"
+		} else {
+			msg = "TLS 握手超时：无法在规定时间内收到服务器响应，请确认服务器地址与端口已放行；若该线路长期受限，建议从管理面板改用 TXWarp 分享链接"
+		}
+	case errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || (hasErrno && (uint32(errno) == 10054 || uint32(errno) == 104 || uint32(errno) == 10053 || uint32(errno) == 103)):
+		if isWarp {
+			msg = "TXWarp 会话连接被远端或中间网络重置：请确认分享链接与服务器一致后稍后重试"
+		} else {
+			msg = "安全连接被远端或中间网络重置：当前链路可能存在干扰或限流，请稍后重试，或从管理面板改用 TXWarp 分享链接"
+		}
+	default:
+		if isWarp {
+			msg = "无法建立 TXWarp 安全连接：请确认服务器端口已放行，并从管理面板复制最新分享链接"
+		} else {
+			msg = "无法与服务器建立安全连接：请确认服务器地址与端口已放行，并核对分享链接与目标服务器是否一致"
+		}
+	}
+
+	if externalTUN != "" {
+		msg += fmt.Sprintf("（检测到第三方虚拟网卡 %s 正在运行，建议先关闭其他代理软件的 TUN 模式后重试）", externalTUN)
+	}
+	return msg
+}
+
 // verifyGateway proves identity, key authentication and server data-plane readiness.
 // Transient packet drops or connection resets are retried once automatically; security
 // or authentication rejections fail immediately without retry.
-func verifyGateway(ctx context.Context, m *client.Mux) error {
+func verifyGateway(ctx context.Context, m *client.Mux, externalTUN string) error {
 	if m.IsWarp() {
 		var lastStage string
 		var lastErr error
@@ -160,12 +208,16 @@ func verifyGateway(ctx context.Context, m *client.Mux) error {
 			}
 			lastStage, lastErr = "admit", err
 		}
-		if lastStage == "session" && lastErr != nil {
-			return errors.New("无法建立 TXWarp 安全连接：请确认服务器端口已放行，或重新从面板复制最新分享链接（" + lastErr.Error() + "）")
+		if lastErr != nil && lastStage == "session" {
+			return errors.New(describeGatewayError(lastErr, externalTUN, true))
+		}
+		if lastErr != nil {
+			return errors.New(describeGatewayError(lastErr, externalTUN, true))
 		}
 		return errors.New("TXWarp 通道验证超时，请检查服务器网络连通性")
 	}
 
+	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
 		if attempt > 0 {
 			m.ResetCarriers()
@@ -184,14 +236,15 @@ func verifyGateway(ctx context.Context, m *client.Mux) error {
 			return ctx.Err()
 		}
 		if err != nil {
+			lastErr = err
 			if client.IsSecurityError(err) || attempt == 1 {
-				return errors.New("无法与服务器建立安全连接：请确认服务器地址与端口已放行，并核对分享链接与目标服务器是否一致")
+				return errors.New(describeGatewayError(err, externalTUN, false))
 			}
 			continue
 		}
 		if res.StatusCode != 200 {
 			if attempt == 1 {
-				return errors.New("无法与服务器建立安全连接：请确认服务器地址与端口已放行，并核对分享链接与目标服务器是否一致")
+				return errors.New(describeGatewayError(nil, externalTUN, false))
 			}
 			continue
 		}
@@ -216,9 +269,13 @@ func verifyGateway(ctx context.Context, m *client.Mux) error {
 		if errors.As(err, &rejected) {
 			return errors.New("密钥认证失败：服务器密钥可能已重置，请从管理面板复制最新分享链接后重新导入")
 		}
+		lastErr = err
 		if client.IsSecurityError(err) {
-			return errors.New("无法与服务器建立安全连接：请确认服务器地址与端口已放行，并核对分享链接与目标服务器是否一致")
+			return errors.New(describeGatewayError(err, externalTUN, false))
 		}
+	}
+	if lastErr != nil {
+		return errors.New(describeGatewayError(lastErr, externalTUN, false))
 	}
 	return errors.New("服务器响应超时，请稍后重试或更换服务器")
 }
@@ -376,10 +433,24 @@ func (e *Engine) connect(id string, systemProxy bool, recovery uint64, externalT
 	if m, err = client.New(c); err != nil {
 		return err
 	}
+	var uplink client.PhysicalUplink
+	extTUN := ""
+	if !externalTUN {
+		uplink = client.DetectPhysicalUplink()
+		if uplink.ExternalTUN {
+			extTUN = uplink.ExternalTUNName
+			if extTUN == "" {
+				extTUN = "第三方虚拟网卡"
+			}
+			if uplink.IfIndexV4 != 0 || uplink.IfIndexV6 != 0 {
+				m.SetUplinkInterface(uplink.IfIndexV4, uplink.IfIndexV6)
+			}
+		}
+	}
 	if err = e.connectionStage(ctx, attempt, "authenticating"); err != nil {
 		return err
 	}
-	if err = verifyGateway(ctx, m); err != nil {
+	if err = verifyGateway(ctx, m, extTUN); err != nil {
 		return err
 	}
 	checked := time.Now().Unix()
@@ -389,6 +460,9 @@ func (e *Engine) connect(id string, systemProxy bool, recovery uint64, externalT
 	p = client.NewProxy(m)
 	p.EnableDNSCache()
 	p.SetDNSConfig(dnsCfg)
+	if !tunEnabled && !externalTUN && uplink.ExternalTUN && (uplink.IfIndexV4 != 0 || uplink.IfIndexV6 != 0) {
+		p.SetUplink(uplink.IfIndexV4, uplink.IfIndexV6, nil)
+	}
 	if tunEnabled || externalTUN {
 		p.TUN = true
 		p.ExternalTUN = externalTUN
@@ -583,6 +657,8 @@ func (e *Engine) Probe(id string) (int64, error) {
 	defer m.Close()
 	if tun != nil {
 		uplink := tun.Uplink()
+		m.SetUplinkInterface(uplink.IfIndexV4, uplink.IfIndexV6)
+	} else if uplink := client.DetectPhysicalUplink(); uplink.ExternalTUN && (uplink.IfIndexV4 != 0 || uplink.IfIndexV6 != 0) {
 		m.SetUplinkInterface(uplink.IfIndexV4, uplink.IfIndexV6)
 	}
 	if m.IsWarp() {

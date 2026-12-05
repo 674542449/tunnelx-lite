@@ -276,3 +276,89 @@ func TestVisionEndToEndInnerTLS13DirectSpliceAndServerFirst(t *testing.T) {
 		t.Fatal("plaintext server-first flow must not switch to direct raw TCP")
 	}
 }
+
+func TestDirectTCPHealthProbeSkipsReplenishAndFailCooldown(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, e := ln.Accept()
+			if e != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	link := tcpTestServer(t, ln.Addr().String())
+	m := tcpTestMux(t, link, "tcp")
+	m.prewarmed.Store(true)
+
+	// 1. health_probe 作用域调用 acquireDirectTLS 不应触发待机连接池补货。
+	probeCtx, cancel := context.WithTimeout(WithHealthProbeScope(context.Background()), 5*time.Second)
+	defer cancel()
+	entry, fromPool, err := m.acquireDirectTLS(probeCtx)
+	if err != nil {
+		t.Fatalf("acquireDirectTLS with health_probe scope failed: %v", err)
+	}
+	if fromPool {
+		t.Fatal("health_probe must not consume standby prewarmed pool")
+	}
+	_ = entry.conn.Close()
+	time.Sleep(80 * time.Millisecond)
+
+	m.direct.mu.Lock()
+	idleAfterProbe := len(m.direct.idle)
+	dialingAfterProbe := m.direct.dialing
+	m.direct.mu.Unlock()
+	if idleAfterProbe != 0 || dialingAfterProbe != 0 {
+		t.Fatalf("health_probe triggered standby replenishment: idle=%d dialing=%d", idleAfterProbe, dialingAfterProbe)
+	}
+
+	// 2. 拨号失败进入冷却期后，replenishDirectPool 不应继续在后台发起握手。
+	lnFail, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadAddr := lnFail.Addr().String()
+	_ = lnFail.Close()
+
+	_, portStr, _ := net.SplitHostPort(deadAddr)
+	var deadPort int
+	for _, ch := range portStr {
+		deadPort = deadPort*10 + int(ch-'0')
+	}
+	cfg := m.Config
+	cfg.Port = deadPort
+	cfg.ConnectTimeout = 1
+	failMux, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer failMux.Close()
+
+	failCtx, failCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	_, err = failMux.dialDirectTLSOnce(failCtx)
+	failCancel()
+	if err == nil {
+		t.Fatal("expected dialDirectTLSOnce to closed port to fail")
+	}
+	if failMux.direct.cooldownUntil.Load() <= time.Now().UnixNano() {
+		t.Fatal("expected cooldownUntil to be set after dial failure")
+	}
+	dialsBefore := failMux.Stats.TCPDials.Load()
+	failMux.replenishDirectPool(directPoolTarget)
+	time.Sleep(60 * time.Millisecond)
+	failMux.direct.mu.Lock()
+	dialingDuringCooldown := failMux.direct.dialing
+	failMux.direct.mu.Unlock()
+	if dialingDuringCooldown != 0 || failMux.Stats.TCPDials.Load() != dialsBefore {
+		t.Fatalf("replenishDirectPool dialed during failure cooldown: dialing=%d", dialingDuringCooldown)
+	}
+}

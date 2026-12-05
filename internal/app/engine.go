@@ -22,7 +22,7 @@ import (
 	"github.com/674542449/tunnelx-lite/internal/tunmode"
 )
 
-const Version = "v0.8.3"
+const Version = "v0.8.4"
 
 type Settings struct {
 	SOCKS string `json:"socks_listen"`
@@ -147,6 +147,8 @@ type Engine struct {
 	recovering                           bool
 	recoveryAttempt                      int
 	connLogs                             []ConnLog
+	extTUNCheckedAt                      time.Time
+	extTUNConflict                       string
 	shuttingDown                         atomic.Bool
 	shutdownOnce                         sync.Once
 	shutdownErr                          error
@@ -233,7 +235,33 @@ func (e *Engine) SavePreferences(id string) error {
 
 func (e *Engine) Settings() Settings { e.mu.Lock(); defer e.mu.Unlock(); return e.settings }
 
+func (e *Engine) externalTUNConflict() string {
+	e.mu.Lock()
+	if !e.extTUNCheckedAt.IsZero() && time.Since(e.extTUNCheckedAt) < 3*time.Second {
+		cached := e.extTUNConflict
+		e.mu.Unlock()
+		return cached
+	}
+	e.mu.Unlock()
+
+	uplink := client.DetectPhysicalUplink()
+	conflict := ""
+	if uplink.ExternalTUN {
+		conflict = uplink.ExternalTUNName
+		if conflict == "" {
+			conflict = "第三方虚拟网卡"
+		}
+	}
+
+	e.mu.Lock()
+	e.extTUNCheckedAt = time.Now()
+	e.extTUNConflict = conflict
+	e.mu.Unlock()
+	return conflict
+}
+
 func (e *Engine) Status() map[string]any {
+	extTunConflict := e.externalTUNConflict()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	state := "disconnected"
@@ -256,6 +284,7 @@ func (e *Engine) Status() map[string]any {
 	s := map[string]any{"version": Version, "connected": e.mux != nil, "connection_state": state, "connection_stage": e.stage, "health": e.health, "preferences": e.preferences, "startup_warning": e.startupWarning, "node_name": e.nodeName, "node_id": e.nodeID, "system_proxy": e.system.Enabled(), "system_proxy_taken": systemProxyTaken, "tun_proxy_conflict": tunProxyConflict, "socks": e.settings.SOCKS, "http": e.settings.HTTP, "logs": filepath.Join(e.root, "logs"), "proxy_recovery_error": e.proxyRecoveryError, "server_count": len(e.servers)}
 	s["routing_rules"] = e.ruleInfo
 	s["direct_presets"] = append([]string(nil), e.preferences.DirectPresets...)
+	s["external_tun_conflict"] = extTunConflict
 	s["available_direct_presets"] = routing.BuiltinDirectPresets()
 	s["close_action"] = e.closeActionLocked()
 	s["transport_preference"] = e.preferences.transport()

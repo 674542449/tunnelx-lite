@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
@@ -17,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -382,5 +384,29 @@ func TestConnectWaitsForStartupLifecycleAndRetriesTransientDrop(t *testing.T) {
 	}
 	if accepts.Load() < 2 {
 		t.Fatalf("expected verifyGateway retry after dropped first conn, accepts=%d", accepts.Load())
+	}
+}
+
+func TestDescribeGatewayErrorClassification(t *testing.T) {
+	if got := describeGatewayError(context.DeadlineExceeded, "Mihomo", false); !strings.Contains(got, "TLS 握手超时") || !strings.Contains(got, "Mihomo") {
+		t.Fatalf("unexpected timeout classification: %q", got)
+	}
+	if got := describeGatewayError(context.DeadlineExceeded, "", true); !strings.Contains(got, "TXWarp 握手超时") {
+		t.Fatalf("unexpected txwarp timeout classification: %q", got)
+	}
+	if got := describeGatewayError(io.EOF, "", false); !strings.Contains(got, "连接被远端或中间网络重置") {
+		t.Fatalf("unexpected EOF classification: %q", got)
+	}
+	if got := describeGatewayError(syscall.Errno(10054), "Clash", false); !strings.Contains(got, "连接被远端或中间网络重置") || !strings.Contains(got, "Clash") {
+		t.Fatalf("unexpected reset errno classification: %q", got)
+	}
+	if got := describeGatewayError(&tls.ECHRejectionError{}, "Mihomo", false); !strings.Contains(got, "ECH 加密握手被服务器拒绝") || strings.Contains(got, "Mihomo") {
+		t.Fatalf("unexpected ECH rejection classification: %q", got)
+	}
+	if got := describeGatewayError(&config.CertPinError{}, "Mihomo", false); !strings.Contains(got, "服务器证书校验未通过") || strings.Contains(got, "Mihomo") {
+		t.Fatalf("unexpected cert pin classification: %q", got)
+	}
+	if got := describeGatewayError(syscall.Errno(10061), "Mihomo", false); !strings.Contains(got, "目标端口拒绝连接") || strings.Contains(got, "Mihomo") {
+		t.Fatalf("unexpected connection refused classification: %q", got)
 	}
 }

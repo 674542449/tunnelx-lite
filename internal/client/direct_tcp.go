@@ -18,10 +18,11 @@ import (
 )
 
 const (
-	directPoolTarget     = 6
-	directPoolMaxAge     = 6 * time.Second
-	directPoolMaxDialing = 4
-	directMaxHeaderBytes = 8 << 10
+	directPoolTarget       = 2
+	directPoolMaxAge       = 20 * time.Second
+	directPoolMaxDialing   = 2
+	directPoolFailCooldown = 15 * time.Second
+	directMaxHeaderBytes   = 8 << 10
 )
 
 var errDirectUnsupported = errors.New("server requires HTTP/2 CONNECT")
@@ -34,10 +35,11 @@ type directEntry struct {
 }
 
 type directPoolState struct {
-	mu      sync.Mutex
-	idle    []directEntry
-	dialing int
-	reaper  *time.Timer
+	mu            sync.Mutex
+	idle          []directEntry
+	dialing       int
+	reaper        *time.Timer
+	cooldownUntil atomic.Int64
 }
 
 func (m *Mux) wantsDirectTCP() bool {
@@ -72,7 +74,7 @@ func (m *Mux) Prewarm() {
 	if !m.wantsDirectTCP() {
 		return
 	}
-	m.replenishDirectPool(4)
+	m.replenishDirectPool(directPoolTarget)
 }
 
 func (m *Mux) closeDirectPool() {
@@ -127,6 +129,12 @@ func (m *Mux) replenishDirectPool(target int) {
 	if !m.wantsDirectTCP() {
 		return
 	}
+	if target > directPoolTarget {
+		target = directPoolTarget
+	}
+	if until := m.direct.cooldownUntil.Load(); until > 0 && time.Now().UnixNano() < until {
+		return
+	}
 	m.mu.Lock()
 	closed := m.closed
 	m.mu.Unlock()
@@ -150,7 +158,7 @@ func (m *Mux) replenishDirectPool(target int) {
 	for i := 0; i < need; i++ {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), scopeKey{}, "carrier"), m.Config.Timeout())
-			entry, err := m.dialDirectTLS(ctx)
+			entry, err := m.dialDirectTLSOnce(ctx)
 			cancel()
 
 			p.mu.Lock()
@@ -201,6 +209,14 @@ func (m *Mux) popDirectTLS() (directEntry, bool) {
 }
 
 func (m *Mux) dialDirectTLS(ctx context.Context) (directEntry, error) {
+	return m.dialDirectTLSWithRace(ctx, true)
+}
+
+func (m *Mux) dialDirectTLSOnce(ctx context.Context) (directEntry, error) {
+	return m.dialDirectTLSWithRace(ctx, false)
+}
+
+func (m *Mux) dialDirectTLSWithRace(ctx context.Context, race bool) (directEntry, error) {
 	if m.tls == nil {
 		return directEntry{}, errors.New("TLS configuration unavailable for this transport")
 	}
@@ -208,7 +224,7 @@ func (m *Mux) dialDirectTLS(ctx context.Context) (directEntry, error) {
 		tc *tls.Conn
 		ec *wire.ExactRecordConn
 	}
-	res, e := raceStaggered(ctx, tlsHappyEyeballsDelay, func(actx context.Context) (pair, error) {
+	dialOne := func(actx context.Context) (pair, error) {
 		t := m.tls.Clone()
 		t.NextProtos = []string{"http/1.1"}
 		nd := &net.Dialer{LocalAddr: m.bindAddr, KeepAlive: 30 * time.Second, Control: m.dynamicUplinkControl()}
@@ -224,18 +240,31 @@ func (m *Mux) dialDirectTLS(ctx context.Context) (directEntry, error) {
 			return pair{}, err
 		}
 		return pair{tc: tc, ec: ec}, nil
-	}, func(p pair) {
-		if p.tc != nil {
-			_ = p.tc.Close()
-		}
-	})
+	}
+	var (
+		res pair
+		e   error
+	)
+	if race {
+		res, e = raceStaggered(ctx, tlsHappyEyeballsDelay, dialOne, func(p pair) {
+			if p.tc != nil {
+				_ = p.tc.Close()
+			}
+		})
+	} else {
+		res, e = dialOne(ctx)
+	}
 	if e != nil {
+		if !errors.Is(ctx.Err(), context.Canceled) {
+			m.direct.cooldownUntil.Store(time.Now().Add(directPoolFailCooldown).UnixNano())
+		}
 		fields := errorFields(e)
 		fields["transport"] = "tcp"
 		fields["stage"] = "tcp_tls_handshake"
 		m.event(ctx, "carrier_dial_failed", fields)
 		return directEntry{}, e
 	}
+	m.direct.cooldownUntil.Store(0)
 	cs := res.tc.ConnectionState()
 	m.LastECH.Store(cs.ECHAccepted)
 	m.TLSVersion.Store(uint32(cs.Version))
@@ -247,6 +276,13 @@ func (m *Mux) dialDirectTLS(ctx context.Context) (directEntry, error) {
 }
 
 func (m *Mux) acquireDirectTLS(ctx context.Context) (directEntry, bool, error) {
+	s := scope(ctx)
+	if s == "health_probe" || s == "manual_probe" {
+		dialCtx, cancel := context.WithTimeout(ctx, m.Config.Timeout())
+		entry, err := m.dialDirectTLS(dialCtx)
+		cancel()
+		return entry, false, err
+	}
 	if entry, ok := m.popDirectTLS(); ok {
 		if m.prewarmed.Load() {
 			m.replenishDirectPool(directPoolTarget)

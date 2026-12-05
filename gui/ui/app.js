@@ -245,7 +245,7 @@ function render() {
   const mode = pref.proxy_mode === 'global' ? 'global' : 'bypass_cn';
   const tun = status.tun || {};
 
-  $('brand-version').textContent = status.version || 'v0.8.3';
+  $('brand-version').textContent = status.version || 'v0.8.4';
   $('nav-node-count').textContent = String(servers.length);
   $('header-node-count').textContent = servers.length + ' 个节点';
 
@@ -366,6 +366,12 @@ function render() {
   const warningParts = [];
   if (status.startup_warning) warningParts.push(status.startup_warning);
   if (status.proxy_recovery_error) warningParts.push(status.proxy_recovery_error);
+  const extTun = status.external_tun_conflict || '';
+  if (extTun && tunActive) {
+    warningParts.push('检测到其他代理软件的虚拟网卡（' + extTun + '）正在运行，可能与 txlite TUN 路由冲突，建议关闭其他代理软件的 TUN 模式。');
+  } else if (extTun) {
+    warningParts.push('检测到其他代理软件的虚拟网卡（' + extTun + '）正在接管系统默认路由，txlite 已自动绕过该虚拟网卡连接服务器；为避免本地分流冲突，建议关闭其他代理软件的 TUN 模式。');
+  }
   if (taken && tunActive) {
     warningParts.push('检测到 Windows 系统代理被其他程序开启' + (tunProxyConflict ? '（' + tunProxyConflict + '）' : '') + '，浏览器等应用可能会绕过 TUN 虚拟网卡。');
   } else if (taken) {

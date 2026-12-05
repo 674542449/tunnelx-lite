@@ -47,6 +47,11 @@ func scope(ctx context.Context) string {
 	}
 	return "business"
 }
+
+// WithHealthProbeScope 标记健康探活请求上下文，避免探活触发业务连接池预热扩容。
+func WithHealthProbeScope(ctx context.Context) context.Context {
+	return context.WithValue(ctx, scopeKey{}, "health_probe")
+}
 func (m *Mux) beginFlow(ctx context.Context, target, proxy string, owner diagnostics.Owner) (context.Context, *flowLog) {
 	l := m.recorder.Load()
 	if l == nil {
@@ -350,6 +355,7 @@ func (m *Mux) RunDiagnostics(ctx context.Context, interval time.Duration) func()
 						return
 					}
 					probe.recorder.Store(l)
+					probe.SetUplinkInterface(m.uplinkIfV4.Load(), m.uplinkIfV6.Load())
 					defer probe.Close()
 					ticker := time.NewTicker(interval)
 					defer ticker.Stop()
@@ -359,8 +365,9 @@ func (m *Mux) RunDiagnostics(ctx context.Context, interval time.Duration) func()
 						if ctx.Err() != nil {
 							return
 						}
+						probe.SetUplinkInterface(m.uplinkIfV4.Load(), m.uplinkIfV6.Load())
 						started := time.Now()
-						probeCtx, cancel := context.WithTimeout(context.WithValue(ctx, scopeKey{}, "health_probe"), 5*time.Second)
+						probeCtx, cancel := context.WithTimeout(WithHealthProbeScope(ctx), 5*time.Second)
 						res, err := probe.publicGET(probeCtx)
 						status := 0
 						if res != nil {
