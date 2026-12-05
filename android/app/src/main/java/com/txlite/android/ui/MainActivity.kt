@@ -136,7 +136,7 @@ class MainActivity : ComponentActivity() {
                         onQrResult = callback
                         val opts = ScanOptions().apply {
                             setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                            setPrompt("请对准服务器管理面板中的 txwarp:// 或 txlite:// 二维码")
+                            setPrompt("请对准服务器管理面板中的 txwarp://、txlite:// 或 vless:// 二维码")
                             setBeepEnabled(false)
                             setOrientationLocked(false)
                         }

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"github.com/674542449/tunnelx-lite/internal/config"
 	"github.com/674542449/tunnelx-lite/internal/diagnostics"
+	"github.com/674542449/tunnelx-lite/internal/vless"
 	"github.com/674542449/tunnelx-lite/internal/warp"
 	"golang.org/x/net/http2"
 	"io"
@@ -36,6 +37,8 @@ type Stats struct {
 	H2Retries     atomic.Int64
 	WarpStreams   atomic.Int64
 	WarpDials     atomic.Int64
+	VLESSStreams  atomic.Int64
+	VLESSDials    atomic.Int64
 }
 type Mux struct {
 	Config            config.Client
@@ -46,6 +49,8 @@ type Mux struct {
 	h2Cursor          uint64
 	warpMu            sync.Mutex
 	warp              *warp.Client
+	vlessMu           sync.Mutex
+	vless             *vless.Client
 	closed            bool
 	Stats             Stats
 	LastECH           atomic.Bool
@@ -127,6 +132,9 @@ func (m *Mux) authority() string {
 func (m *Mux) Mode() string {
 	if m.IsWarp() {
 		return "txwarp"
+	}
+	if m.IsVLESS() {
+		return "vless"
 	}
 	if m.Config.Transport == "tcp" {
 		return "tcp"
@@ -450,7 +458,8 @@ func securityError(e error) bool {
 	var d *tls.CertificateVerificationError
 	var f *tls.ECHRejectionError
 	var g *config.CertPinError
-	return errors.As(e, &a) || errors.As(e, &b) || errors.As(e, &c) || errors.As(e, &d) || errors.As(e, &f) || errors.As(e, &g)
+	var h *vless.RealityAuthError
+	return errors.As(e, &a) || errors.As(e, &b) || errors.As(e, &c) || errors.As(e, &d) || errors.As(e, &f) || errors.As(e, &g) || errors.As(e, &h)
 }
 func transportFailure(ctx context.Context, e error, connectionClosed bool) bool {
 	var re *RequestError
@@ -614,6 +623,16 @@ func (m *Mux) OpenTCP(ctx context.Context, target string) (*Tunnel, error) {
 		}
 		return t, e
 	}
+	if m.IsVLESS() {
+		t, e := m.openVLESSTCP(ctx, target)
+		if e != nil {
+			fields := errorFields(e)
+			fields["stage"] = "open_tcp"
+			m.event(ctx, "connection_open_failed", fields)
+			flowFrom(ctx).failure("open_tcp", e)
+		}
+		return t, e
+	}
 	if m.wantsDirectTCP() {
 		t, e := m.openDirectTCP(ctx, target)
 		if !errors.Is(e, errDirectUnsupported) {
@@ -655,6 +674,7 @@ func (m *Mux) Close() error {
 	m.closed = true
 	m.mu.Unlock()
 	m.closeWarp()
+	m.closeVLESS()
 	m.closeDirectPool()
 	m.h2Mu.Lock()
 	defer m.h2Mu.Unlock()
@@ -668,6 +688,9 @@ func (m *Mux) Close() error {
 func (m *Mux) PublicGET(ctx context.Context) (*http.Response, error) {
 	if m.IsWarp() {
 		return nil, errors.New("PublicGET is not supported on TXWarp binary transport")
+	}
+	if m.IsVLESS() {
+		return nil, errors.New("PublicGET is not supported on VLESS + REALITY transport")
 	}
 	// Connection checks use their own carriers. Closing or canceling a diagnostic
 	// response must not disturb long-lived application connections.

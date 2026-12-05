@@ -46,10 +46,13 @@ func (m *Mux) wantsDirectTCP() bool {
 	return m.Config.Transport == "tcp" && !m.directUnsupported.Load()
 }
 
-// ActiveTransport reports what new TCP flows use right now: "txwarp", "vision", "tcp", or "h2".
+// ActiveTransport reports what new TCP flows use right now: "txwarp", "vless", "vision", "tcp", or "h2".
 func (m *Mux) ActiveTransport() string {
 	if m.IsWarp() {
 		return "txwarp"
+	}
+	if m.IsVLESS() {
+		return "vless"
 	}
 	if m.wantsDirectTCP() {
 		if m.visionSupported.Load() {
@@ -69,6 +72,9 @@ func (m *Mux) Prewarm() {
 		if wc, err := m.warpClient(); err == nil {
 			wc.Prewarm()
 		}
+		return
+	}
+	if m.IsVLESS() {
 		return
 	}
 	if !m.wantsDirectTCP() {

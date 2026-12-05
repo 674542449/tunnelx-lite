@@ -197,10 +197,15 @@ function renderTable(active) {
     hostTd.title = s.host + ':' + s.port;
 
     const famTd = el('td', undefined, 'col-fam');
-    const isWarp = s.protocol === 'txwarp';
-    const protoEl = el('span', isWarp ? 'TXWarp' : 'Vision', 'proto-pill ' + (isWarp ? 'txwarp' : 'txlite'));
+    const proto = s.protocol || 'txlite';
+    const isWarp = proto === 'txwarp';
+    const isVless = proto === 'vless';
+    const protoText = isWarp ? 'TXWarp' : isVless ? 'REALITY' : 'Vision';
+    const protoEl = el('span', protoText, 'proto-pill ' + proto);
     protoEl.title = isWarp
       ? 'TXWarp 多路复用加密传输协议（X25519 前向保密）'
+      : isVless
+      ? 'VLESS + REALITY 传输协议（支持 xtls-rprx-vision）'
       : 'TCP Vision 传输协议（TLS 1.3 + ECH）';
     famTd.append(protoEl, el('span', s.family, 'fam-pill'));
 
@@ -245,7 +250,7 @@ function render() {
   const mode = pref.proxy_mode === 'global' ? 'global' : 'bypass_cn';
   const tun = status.tun || {};
 
-  $('brand-version').textContent = status.version || 'v0.8.4';
+  $('brand-version').textContent = status.version || 'v0.8.5';
   $('nav-node-count').textContent = String(servers.length);
   $('header-node-count').textContent = servers.length + ' 个节点';
 
@@ -273,12 +278,15 @@ function render() {
   const chip = $('transport-chip');
   if (on) {
     const actual = status.transport === 'txwarp' ? 'txwarp'
+      : status.transport === 'vless' ? 'vless'
       : status.transport === 'vision' ? 'vision'
       : status.transport === 'h2' ? 'h2' : 'tcp';
-    chip.textContent = actual === 'txwarp' ? 'TXWARP' : actual === 'vision' ? 'VISION' : actual === 'tcp' ? 'TCP' : 'H2';
+    chip.textContent = actual === 'txwarp' ? 'TXWARP' : actual === 'vless' ? 'REALITY' : actual === 'vision' ? 'VISION' : actual === 'tcp' ? 'TCP' : 'H2';
     chip.className = 'transport-chip ' + actual;
     if (actual === 'txwarp') {
       chip.title = '当前传输协议：TXWarp 多路复用加密传输（X25519 前向保密）';
+    } else if (actual === 'vless') {
+      chip.title = '当前传输协议：VLESS + REALITY 传输（支持 xtls-rprx-vision）';
     } else {
       chip.title = actual === 'vision'
         ? '当前传输协议：TCP Vision 直通传输（TLS 1.3 + ECH）'
@@ -290,6 +298,10 @@ function render() {
     chip.textContent = 'TXWARP';
     chip.className = 'transport-chip txwarp';
     chip.title = '所选节点协议：TXWarp 多路复用加密传输（X25519 前向保密）';
+  } else if (currentNode && currentNode.protocol === 'vless') {
+    chip.textContent = 'REALITY';
+    chip.className = 'transport-chip vless';
+    chip.title = '所选节点协议：VLESS + REALITY 传输（支持 xtls-rprx-vision）';
   } else {
     chip.textContent = 'VISION';
     chip.className = 'transport-chip';
@@ -915,7 +927,7 @@ async function command(cmd, id) {
 
 function openManualImport() {
   const t = el('textarea');
-  t.placeholder = 'txwarp://… 或 txlite://…\n可一次粘贴多个链接，每行一个';
+  t.placeholder = 'txwarp://…、txlite://… 或 vless://…\n可一次粘贴多个链接，每行一个';
   dialog('添加分享链接', [field('分享链接', t)], () => importText(t.value), '导入');
 }
 
@@ -1167,6 +1179,6 @@ document.addEventListener('keydown', e => {
 });
 
 applyTheme(getStoredTheme());
-log('客户端已就绪。请从服务器管理面板复制 txwarp:// 或 txlite:// 分享链接，按 Ctrl+V 完成导入。');
+log('客户端已就绪。请从服务器管理面板复制 txwarp://、txlite:// 或 vless:// 分享链接，按 Ctrl+V 完成导入。');
 refresh();
 setInterval(() => { if (!busy) refresh(); }, 1000);

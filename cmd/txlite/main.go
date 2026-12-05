@@ -31,7 +31,7 @@ func main() {
 	inbound := flag.String("inbound", "", "init: inbound family: empty (dual stack), ipv4 or ipv6")
 	outbound := flag.String("outbound", "ipv4", "init: outbound egress policy (fixed to ipv4)")
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "用法：txlite [-dir 目录] [init|run|link|info|password|version]\n不带参数运行时打开管理菜单。")
+		fmt.Fprintln(os.Stderr, "用法：txlite [-dir 目录] [init|run|link|info|password|connect|version]\n不带参数运行时打开管理菜单；使用 txlite connect 可在 Linux/终端运行代理客户端（支持 txwarp://、txlite://、vless://）。")
 	}
 	flag.Parse()
 	d := lite.Dir(*dir)
@@ -49,6 +49,8 @@ func main() {
 		err = printInfo(d)
 	case "password":
 		err = resetPassword(d, true)
+	case "connect", "client":
+		err = runClient(flag.Args()[1:])
 	case "version":
 		fmt.Println(lite.Version)
 	default:

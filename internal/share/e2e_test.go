@@ -2,12 +2,17 @@ package share
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"io"
+	"math/big"
 	"net"
 	"os"
 	"path/filepath"
@@ -20,7 +25,9 @@ import (
 	"github.com/674542449/tunnelx-lite/internal/config"
 	"github.com/674542449/tunnelx-lite/internal/pki"
 	"github.com/674542449/tunnelx-lite/internal/server"
+	"github.com/674542449/tunnelx-lite/internal/vless"
 	"github.com/674542449/tunnelx-lite/internal/warp"
+	"github.com/xtls/reality"
 )
 
 func freePort(t *testing.T) int {
@@ -260,6 +267,169 @@ func TestWarpShareLinkEndToEnd(t *testing.T) {
 	fbuf := make([]byte, 14)
 	if _, err := io.ReadFull(fastSt, fbuf); err != nil || string(fbuf) != "0rtt-coalesced" {
 		t.Fatalf("0-RTT OpenTCPFast over TXWarp failed: %v %q", err, string(fbuf))
+	}
+
+	if s.Uploaded.Load() == 0 || s.Downloaded.Load() == 0 {
+		t.Fatalf("shared server traffic counters not updated: up=%d down=%d", s.Uploaded.Load(), s.Downloaded.Load())
+	}
+}
+
+func TestVLESSShareLinkEndToEnd(t *testing.T) {
+	const sni = "itunes.apple.com"
+	echo := echoServer(t)
+	dir := t.TempDir()
+
+	// 本地模拟 REALITY 伪装目标站
+	dKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	dTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: sni},
+		DNSNames:     []string{sni},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	dDER, _ := x509.CreateCertificate(rand.Reader, dTmpl, dTmpl, &dKey.PublicKey, dKey)
+	destLn, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		NextProtos:   []string{"h2", "http/1.1"},
+		Certificates: []tls.Certificate{{Certificate: [][]byte{dDER}, PrivateKey: dKey}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer destLn.Close()
+	go func() {
+		for {
+			c, err := destLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+				buf := make([]byte, 512)
+				if n, err := conn.Read(buf); err == nil && n > 0 {
+					_, _ = conn.Write([]byte("MOCK_REAL_DEST_OK"))
+				}
+			}(c)
+		}
+	}()
+	destAddr := destLn.Addr().String()
+	for _, alpn := range []string{"0", "1", "2"} {
+		reality.GlobalPostHandshakeRecordsLens.Store(destAddr+" "+sni+" "+alpn, []int{})
+	}
+
+	certPEM, keyPEM, err := pki.SelfSigned([]string{"vless-e2e.local"}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certFile := filepath.Join(dir, "vless-cert.pem")
+	keyFile := filepath.Join(dir, "vless-key.pem")
+	_ = os.WriteFile(certFile, certPEM, 0600)
+	_ = os.WriteFile(keyFile, keyPEM, 0600)
+
+	port := freePort(t)
+	tok := token(t)
+	vlessUUID := vless.GenerateUUID()
+	rPriv, rPub, err := vless.GenerateRealityKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rSID := vless.GenerateShortID()
+
+	listenAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	s, err := server.New(config.Server{
+		Listen:                listenAddr,
+		CertFile:              certFile,
+		KeyFile:               keyFile,
+		RealityUUID:           vlessUUID,
+		RealityPrivateKey:     rPriv,
+		RealityShortID:        rSID,
+		RealityDest:           destAddr,
+		RealityNames:          []string{sni},
+		Tokens:                []string{tok},
+		AllowedPrivateTargets: []string{echo},
+		Network:               "tcp4",
+		OutboundIP:            "ipv4",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go s.Serve(ctx)
+	for i := 0; i < 50; i++ {
+		if c, e := net.Dial("tcp", listenAddr); e == nil {
+			_ = c.Close()
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	rawURL := vless.ShareURL(vlessUUID, "127.0.0.1", port, sni, rPub, rSID, "测试 REALITY 节点")
+	parsed, err := Parse(rawURL)
+	if err != nil {
+		t.Fatalf("Parse(%q): %v", rawURL, err)
+	}
+	if !parsed.IsVLESS() || parsed.NormalizedProtocol() != VLESSScheme {
+		t.Fatalf("unexpected parsed protocol: %+v", parsed)
+	}
+	parsed2, err := Parse(parsed.String())
+	if err != nil || parsed2 != parsed {
+		t.Fatalf("vless share round-trip mismatch:\n%v\ngot=%+v\nwant=%+v", err, parsed2, parsed)
+	}
+
+	m, err := client.New(parsed.Client("127.0.0.1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	if m.ActiveTransport() != "vless" || m.Mode() != "vless" {
+		t.Fatalf("unexpected transport/mode: %q / %q", m.ActiveTransport(), m.Mode())
+	}
+
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer dialCancel()
+	if _, err := m.ProbeVLESS(dialCtx); err != nil {
+		t.Fatalf("ProbeVLESS failed: %v", err)
+	}
+	st, err := m.OpenTCP(dialCtx, echo)
+	if err != nil {
+		t.Fatalf("OpenTCP over VLESS failed: %v", err)
+	}
+	defer st.Close()
+	_, _ = st.Write([]byte("hello-vless"))
+	buf := make([]byte, 11)
+	if _, err := io.ReadFull(st, buf); err != nil || string(buf) != "hello-vless" {
+		t.Fatalf("echo over VLESS failed: %v %q", err, string(buf))
+	}
+
+	fastSt, err := m.OpenTCPFast(dialCtx, echo)
+	if err != nil {
+		t.Fatalf("OpenTCPFast over VLESS failed: %v", err)
+	}
+	defer fastSt.Close()
+	_, _ = fastSt.Write([]byte("fast-vless"))
+	fbuf := make([]byte, 10)
+	if _, err := io.ReadFull(fastSt, fbuf); err != nil || string(fbuf) != "fast-vless" {
+		t.Fatalf("OpenTCPFast over VLESS failed: %v %q", err, string(fbuf))
+	}
+
+	wrong := parsed
+	_, wrongPub, _ := vless.GenerateRealityKeyPair()
+	wrong.RealityPublicKey = wrongPub
+	badMux, err := client.New(wrong.Client("127.0.0.1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer badMux.Close()
+	badCtx, badCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer badCancel()
+	_, badErr := badMux.ProbeVLESS(badCtx)
+	if !client.IsSecurityError(badErr) {
+		t.Fatalf("expected IsSecurityError(true) for wrong REALITY pbk, got %v", badErr)
 	}
 
 	if s.Uploaded.Load() == 0 || s.Downloaded.Load() == 0 {

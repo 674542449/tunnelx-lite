@@ -719,3 +719,248 @@ func TestEndToEndRealityVisionTCPUDPAndFallback(t *testing.T) {
 type vlessClientRespConn struct {
 	net.Conn
 }
+
+func TestVLESSClientEndToEndWithVisionDirectSpliceAndServerFirst(t *testing.T) {
+	const sni = "itunes.apple.com"
+
+	// 1. 本地模拟伪装目标站
+	destTLS := selfSignedTLSConfig(t, sni)
+	destLn, err := tls.Listen("tcp", "127.0.0.1:0", destTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer destLn.Close()
+	go func() {
+		for {
+			c, err := destLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+				buf := make([]byte, 512)
+				if n, err := conn.Read(buf); err == nil && n > 0 {
+					_, _ = conn.Write([]byte("MOCK_REAL_DEST_OK"))
+				}
+			}(c)
+		}
+	}()
+	destAddr := destLn.Addr().String()
+	for _, alpn := range []string{"0", "1", "2"} {
+		reality.GlobalPostHandshakeRecordsLens.Store(destAddr+" "+sni+" "+alpn, []int{})
+	}
+
+	// 2. 启动内层 TLS 1.3 回显服务器
+	innerTLS := selfSignedTLSConfig(t, "inner.vless.test")
+	innerLn, err := tls.Listen("tcp", "127.0.0.1:0", innerTLS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer innerLn.Close()
+	go func() {
+		for {
+			c, err := innerLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	// 3. 启动服务端先发 banner 的明文服务器
+	bannerLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bannerLn.Close()
+	go func() {
+		for {
+			c, err := bannerLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = conn.Write([]byte("SSH-2.0-VlessTest\r\n"))
+			}(c)
+		}
+	}()
+
+	// 4. 启动纯明文 TCP 回显服务器
+	plainLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer plainLn.Close()
+	go func() {
+		for {
+			c, err := plainLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	// 5. 启动 VLESS + REALITY + Vision 服务端
+	uidStr := GenerateUUID()
+	priv, pub, err := GenerateRealityKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := GenerateShortID()
+	srv, err := NewServer(ServerConfig{
+		UUID:        uidStr,
+		PrivateKey:  priv,
+		ShortID:     sid,
+		Dest:        destAddr,
+		ServerNames: []string{sni},
+		Dialer:      loopbackDialer{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go srv.HandleConn(ctx, c)
+		}
+	}()
+
+	host, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+
+	cli, err := NewClient(ClientConfig{
+		ServerIP:       host,
+		Port:           port,
+		UUID:           uidStr,
+		PublicKey:      pub,
+		ShortID:        sid,
+		ServerName:     sni,
+		Fingerprint:    "chrome",
+		Flow:           FlowVision,
+		ConnectTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 6a. 探活成功
+	probeCtx, probeCancel := context.WithTimeout(ctx, 5*time.Second)
+	rtt, err := cli.Probe(probeCtx)
+	probeCancel()
+	if err != nil || rtt <= 0 {
+		t.Fatalf("Probe failed: rtt=%v err=%v", rtt, err)
+	}
+
+	// 6b. 错误公钥应被判定为 RealityAuthError
+	_, wrongPub, _ := GenerateRealityKeyPair()
+	badCli, err := NewClient(ClientConfig{
+		ServerIP:       host,
+		Port:           port,
+		UUID:           uidStr,
+		PublicKey:      wrongPub,
+		ShortID:        sid,
+		ServerName:     sni,
+		Fingerprint:    "chrome",
+		Flow:           FlowVision,
+		ConnectTimeout: 3 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	badCtx, badCancel := context.WithTimeout(ctx, 3*time.Second)
+	_, badErr := badCli.Probe(badCtx)
+	badCancel()
+	var authErr *RealityAuthError
+	if !errors.As(badErr, &authErr) {
+		t.Fatalf("expected RealityAuthError with wrong public key, got %v", badErr)
+	}
+
+	// 6c. 内层 TLS 1.3 256KiB + Vision 双向直通剥离
+	tunConn, isVision, err := cli.OpenTCP(ctx, innerLn.Addr().String())
+	if err != nil || !isVision {
+		t.Fatalf("OpenTCP failed: isVision=%v err=%v", isVision, err)
+	}
+	defer tunConn.Close()
+
+	payload := make([]byte, 256<<10)
+	_, _ = rand.Read(payload)
+	innerCli := tls.Client(tunConn, &tls.Config{ServerName: "inner.vless.test", InsecureSkipVerify: true, MinVersion: tls.VersionTLS13})
+	if err := innerCli.HandshakeContext(ctx); err != nil {
+		t.Fatalf("inner TLS 1.3 handshake via vless.Client failed: %v", err)
+	}
+	go func() {
+		_, _ = innerCli.Write(payload)
+		if cw, ok := tunConn.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+	}()
+	echo := make([]byte, len(payload))
+	if _, err := io.ReadFull(innerCli, echo); err != nil {
+		t.Fatalf("inner TLS 1.3 read failed: %v", err)
+	}
+	if !bytes.Equal(echo, payload) {
+		t.Fatal("256KiB inner TLS 1.3 payload mismatch")
+	}
+	vc := tunConn.(*VisionConn)
+	if !vc.IsReadDirect() || !vc.IsWriteDirect() {
+		t.Fatalf("expected bidirectional Vision direct splice: read=%v write=%v", vc.IsReadDirect(), vc.IsWriteDirect())
+	}
+
+	// 6d. 服务端先发数据（SSH banner）依靠 15ms 自动冲刷正常收发
+	bConn, _, err := cli.OpenTCP(ctx, bannerLn.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bConn.Close()
+	banner, err := io.ReadAll(bConn)
+	if err != nil || string(banner) != "SSH-2.0-VlessTest\r\n" {
+		t.Fatalf("server-first banner failed: %q err=%v", string(banner), err)
+	}
+
+	// 6e. 无 Vision 流控纯 VLESS TCP 回显
+	plainCli, err := NewClient(ClientConfig{
+		ServerIP:       host,
+		Port:           port,
+		UUID:           uidStr,
+		PublicKey:      pub,
+		ShortID:        sid,
+		ServerName:     sni,
+		Fingerprint:    "ios",
+		Flow:           "",
+		ConnectTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pConn, hasVision, err := plainCli.OpenTCP(ctx, plainLn.Addr().String())
+	if err != nil || hasVision {
+		t.Fatalf("plain OpenTCP failed: hasVision=%v err=%v", hasVision, err)
+	}
+	defer pConn.Close()
+	if _, err := pConn.Write([]byte("hello-vless-plain")); err != nil {
+		t.Fatal(err)
+	}
+	pbuf := make([]byte, 17)
+	if _, err := io.ReadFull(pConn, pbuf); err != nil || string(pbuf) != "hello-vless-plain" {
+		t.Fatalf("plain VLESS echo failed: %q err=%v", string(pbuf), err)
+	}
+}

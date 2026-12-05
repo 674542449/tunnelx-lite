@@ -29,7 +29,7 @@ type ServerView struct {
 	Host     string `json:"host"`
 	Port     int    `json:"port"`
 	Family   string `json:"family"`
-	Protocol string `json:"protocol"` // "txlite" 或 "txwarp"
+	Protocol string `json:"protocol"` // "txwarp"、"vless" 或 "txlite"
 }
 
 const serversFile = "servers.dpapi"
@@ -93,11 +93,7 @@ func view(s Server) ServerView {
 			family = "IPv6"
 		}
 	}
-	proto := share.Scheme
-	if s.Link.IsWarp() {
-		proto = share.WarpScheme
-	}
-	return ServerView{ID: s.ID, Name: s.Link.Name, Host: s.Link.Host, Port: s.Link.Port, Family: family, Protocol: proto}
+	return ServerView{ID: s.ID, Name: s.Link.Name, Host: s.Link.Host, Port: s.Link.Port, Family: family, Protocol: s.Link.NormalizedProtocol()}
 }
 
 func (e *Engine) Servers() []ServerView {
@@ -110,7 +106,7 @@ func (e *Engine) Servers() []ServerView {
 	return out
 }
 
-// Import accepts one or more links separated by whitespace (txlite:// or txwarp://).
+// Import accepts one or more links separated by whitespace (txwarp://, txlite://, or vless://).
 // A link for a server already in the list (same protocol, host, port and key) updates its name.
 func (e *Engine) Import(text string) (added int, updated int, err error) {
 	var links []share.Link
@@ -125,7 +121,7 @@ func (e *Engine) Import(text string) (added int, updated int, err error) {
 		links = append(links, l)
 	}
 	if len(links) == 0 {
-		return 0, 0, errors.New("未识别到有效的 txlite:// 或 txwarp:// 分享链接，请从服务器管理面板复制完整链接后重试")
+		return 0, 0, errors.New("未识别到有效的 txwarp://、txlite:// 或 vless:// 分享链接，请从服务器管理面板复制完整链接后重试")
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -133,7 +129,7 @@ func (e *Engine) Import(text string) (added int, updated int, err error) {
 	for _, l := range links {
 		found := false
 		for i := range list {
-			if list[i].Link.IsWarp() == l.IsWarp() && list[i].Link.Host == l.Host && list[i].Link.Port == l.Port && list[i].Link.Token == l.Token {
+			if list[i].Link.NormalizedProtocol() == l.NormalizedProtocol() && list[i].Link.Host == l.Host && list[i].Link.Port == l.Port && list[i].Link.Token == l.Token {
 				list[i].Link = l
 				found = true
 				updated++

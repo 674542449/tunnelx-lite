@@ -16,6 +16,7 @@ import (
 	"unsafe"
 
 	"github.com/xtls/reality"
+	utls "github.com/xtls/utls"
 )
 
 const (
@@ -83,6 +84,15 @@ func extractTLSBuffers(tlsConn net.Conn) (netConn net.Conn, input *bytes.Reader,
 		netConn = unwrapRawConn(c.NetConn())
 		rv = reflect.ValueOf(c).Elem()
 	case *tls.Conn:
+		netConn = unwrapRawConn(c.NetConn())
+		rv = reflect.ValueOf(c).Elem()
+	case *utls.UConn:
+		if c.Conn == nil {
+			return nil, nil, nil, nil, errors.New("vless vision: nil utls.UConn inner conn")
+		}
+		netConn = unwrapRawConn(c.NetConn())
+		rv = reflect.ValueOf(c.Conn).Elem()
+	case *utls.Conn:
 		netConn = unwrapRawConn(c.NetConn())
 		rv = reflect.ValueOf(c).Elem()
 	default:
@@ -721,6 +731,9 @@ func (c *VisionConn) CloseWrite() error {
 		}
 		return nil
 	}
+	if fh, ok := c.conn.(interface{ FlushHeader() error }); ok {
+		_ = fh.FlushHeader()
+	}
 	if cw, ok := c.tlsConn.(closeWriteConn); ok {
 		return cw.CloseWrite()
 	}
@@ -729,6 +742,9 @@ func (c *VisionConn) CloseWrite() error {
 
 // Close 在已触发 Vision 直通时直接关闭底层裸 TCP，避免外层 TLS 发送 close_notify 触发客户端 BAD_RECORD_MAC。
 func (c *VisionConn) Close() error {
+	if st, ok := c.conn.(interface{ StopTimer() }); ok {
+		st.StopTimer()
+	}
 	if c.suppressCloseNotify.Load() || c.writeDirect.Load() || c.readDirect.Load() {
 		return c.rawConn.Close()
 	}

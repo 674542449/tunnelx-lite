@@ -264,7 +264,7 @@ func (m *Mux) SnapshotDiagnostics() {
 	}
 	m.flowMu.Unlock()
 	s := &m.Stats
-	l.Record("heartbeat", map[string]any{"scope": "client", "active_connections": len(flows), "uploaded_bytes": s.Uploaded.Load(), "downloaded_bytes": s.Downloaded.Load(), "tcp_streams": s.TCPStreams.Load(), "tcp_dials": s.TCPDials.Load(), "h2_streams": s.H2Streams.Load(), "h2_dials": s.H2Dials.Load(), "h2_retired": s.H2Retired.Load(), "h2_retries": s.H2Retries.Load(), "warp_streams": s.WarpStreams.Load(), "warp_dials": s.WarpDials.Load(), "udp_dropped": s.UDPDropped.Load(), "logging": l.Status()})
+	l.Record("heartbeat", map[string]any{"scope": "client", "active_connections": len(flows), "uploaded_bytes": s.Uploaded.Load(), "downloaded_bytes": s.Downloaded.Load(), "tcp_streams": s.TCPStreams.Load(), "tcp_dials": s.TCPDials.Load(), "h2_streams": s.H2Streams.Load(), "h2_dials": s.H2Dials.Load(), "h2_retired": s.H2Retired.Load(), "h2_retries": s.H2Retries.Load(), "warp_streams": s.WarpStreams.Load(), "warp_dials": s.WarpDials.Load(), "vless_streams": s.VLESSStreams.Load(), "vless_dials": s.VLESSDials.Load(), "udp_dropped": s.UDPDropped.Load(), "logging": l.Status()})
 	for _, f := range flows {
 		up, down := f.up.Load(), f.down.Load()
 		f.mu.Lock()
@@ -318,6 +318,56 @@ func (m *Mux) RunDiagnostics(ctx context.Context, interval time.Duration) func()
 					fields["probe_started_at"] = started.UTC().Format(time.RFC3339Nano)
 					if err != nil {
 						fields["failure_stage"] = "txwarp_handshake"
+						if !failed {
+							failureStarted = started
+						}
+						failed = true
+						l.Record("path_probe_failed", fields)
+					} else {
+						if failed {
+							fields["observed_failure_window_ms"] = time.Since(failureStarted).Milliseconds()
+							l.Record("path_probe_recovered", fields)
+						} else {
+							l.Record("path_probe_ok", fields)
+						}
+						failed = false
+					}
+					select {
+					case <-ctx.Done():
+						return
+					case <-ticker.C:
+					}
+				}
+			}()
+		} else if m.IsVLESS() {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ticker := time.NewTicker(interval)
+				defer ticker.Stop()
+				failed := false
+				var failureStarted time.Time
+				for {
+					if ctx.Err() != nil {
+						return
+					}
+					started := time.Now()
+					probeCtx, cancel := context.WithTimeout(WithHealthProbeScope(ctx), 5*time.Second)
+					rtt, err := m.ProbeVLESS(probeCtx)
+					cancel()
+					if ctx.Err() != nil {
+						return
+					}
+					fields := errorFields(err)
+					fields["scope"] = "health_probe"
+					fields["transport"] = "vless"
+					fields["latency_ms"] = time.Since(started).Milliseconds()
+					if err == nil {
+						fields["rtt_ms"] = rtt.Milliseconds()
+					}
+					fields["probe_started_at"] = started.UTC().Format(time.RFC3339Nano)
+					if err != nil {
+						fields["failure_stage"] = "vless_reality_handshake"
 						if !failed {
 							failureStarted = started
 						}

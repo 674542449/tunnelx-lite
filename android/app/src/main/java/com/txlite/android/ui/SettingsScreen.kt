@@ -253,7 +253,7 @@ fun SettingsScreen(
                 desc = "采用与桌面端一致的核心引擎，无需 Root 权限即可接管系统网络流量",
             ) {
                 Text("版本：${status.version} (arm64-v8a)", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
-                Text("网络架构：入站支持 IPv4 与 IPv6，出站仅限 IPv4；支持 TXWarp 多路复用加密传输协议与 TCP Vision（TLS 1.3 + ECH），全链路仅使用 TCP 传输。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("网络架构：入站支持 IPv4 与 IPv6，出站仅限 IPv4；支持 TXWarp 多路复用加密传输协议、TCP Vision（TLS 1.3 + ECH）与 VLESS + REALITY 协议，全链路仅使用 TCP 传输。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
     }

@@ -342,7 +342,7 @@ class TxliteVpnService : VpnService() {
                 runCatching {
                     val st = CoreBridge.status()
                     val modeText = if (st.proxyMode == "global") "全局代理" else "绕过大陆"
-                    val proto = st.activeTransport.uppercase()
+                    val proto = if (st.activeTransport == "vless") "REALITY" else st.activeTransport.uppercase()
                     val title = "${st.nodeName.ifBlank { "txlite" }} · $proto · $modeText"
                     val text = "↑ ${formatBytes(st.uploadRate)}/s   ↓ ${formatBytes(st.downloadRate)}/s"
                     nm.notify(NOTIF_ID, buildNotification(title, text))

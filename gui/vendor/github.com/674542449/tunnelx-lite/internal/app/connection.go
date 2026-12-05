@@ -19,6 +19,7 @@ import (
 	"github.com/674542449/tunnelx-lite/internal/routing"
 	"github.com/674542449/tunnelx-lite/internal/share"
 	"github.com/674542449/tunnelx-lite/internal/tunmode"
+	"github.com/674542449/tunnelx-lite/internal/vless"
 )
 
 func (e *Engine) CancelConnect() error {
@@ -105,7 +106,7 @@ func (e *Engine) clientConfig(ctx context.Context, link share.Link) (config.Clie
 	e.mu.Lock()
 	c := link.Client(ip)
 	c.SOCKSListen, c.HTTPListen, c.WebListen, c.DeviceID = e.settings.SOCKS, e.settings.HTTP, e.settings.Web, e.deviceID
-	if !link.IsWarp() {
+	if !link.IsWarp() && !link.IsVLESS() {
 		c.Transport = e.preferences.transport()
 	}
 	e.mu.Unlock()
@@ -123,7 +124,11 @@ func sleepWithContext(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-func describeGatewayError(err error, externalTUN string, isWarp bool) string {
+func describeGatewayError(err error, externalTUN string, proto string) string {
+	var realityErr *vless.RealityAuthError
+	if errors.As(err, &realityErr) {
+		return "REALITY 安全校验未通过：公钥（pbk）、ShortID（sid）或目标域名（sni）与服务器不匹配，请从管理面板重新复制分享链接"
+	}
 	var echErr *tls.ECHRejectionError
 	if errors.As(err, &echErr) {
 		return "ECH 加密握手被服务器拒绝：服务器密钥可能已更新，请从管理面板复制最新分享链接后重新导入"
@@ -143,21 +148,30 @@ func describeGatewayError(err error, externalTUN string, isWarp bool) string {
 	var ne net.Error
 	switch {
 	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()) || (hasErrno && (uint32(errno) == 10060 || uint32(errno) == 110)):
-		if isWarp {
+		switch proto {
+		case "txwarp":
 			msg = "TXWarp 握手超时：无法在规定时间内建立安全会话，请确认服务器地址与端口已放行，并核对最新分享链接"
-		} else {
+		case "vless":
+			msg = "REALITY 握手超时：无法在规定时间内收到服务器响应，请确认服务器地址、端口及目标域名配置正确"
+		default:
 			msg = "TLS 握手超时：无法在规定时间内收到服务器响应，请确认服务器地址与端口已放行；若该线路长期受限，建议从管理面板改用 TXWarp 分享链接"
 		}
 	case errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || (hasErrno && (uint32(errno) == 10054 || uint32(errno) == 104 || uint32(errno) == 10053 || uint32(errno) == 103)):
-		if isWarp {
+		switch proto {
+		case "txwarp":
 			msg = "TXWarp 会话连接被远端或中间网络重置：请确认分享链接与服务器一致后稍后重试"
-		} else {
+		case "vless":
+			msg = "REALITY 连接被远端或中间网络重置：请核对 REALITY 公钥（pbk）与目标域名（sni）后稍后重试"
+		default:
 			msg = "安全连接被远端或中间网络重置：当前链路可能存在干扰或限流，请稍后重试，或从管理面板改用 TXWarp 分享链接"
 		}
 	default:
-		if isWarp {
+		switch proto {
+		case "txwarp":
 			msg = "无法建立 TXWarp 安全连接：请确认服务器端口已放行，并从管理面板复制最新分享链接"
-		} else {
+		case "vless":
+			msg = "无法建立 VLESS + REALITY 安全连接：请确认服务器端口已放行，并核对最新分享链接"
+		default:
 			msg = "无法与服务器建立安全连接：请确认服务器地址与端口已放行，并核对分享链接与目标服务器是否一致"
 		}
 	}
@@ -173,7 +187,6 @@ func describeGatewayError(err error, externalTUN string, isWarp bool) string {
 // or authentication rejections fail immediately without retry.
 func verifyGateway(ctx context.Context, m *client.Mux, externalTUN string) error {
 	if m.IsWarp() {
-		var lastStage string
 		var lastErr error
 		for attempt := 0; attempt < 2; attempt++ {
 			if attempt > 0 {
@@ -189,7 +202,7 @@ func verifyGateway(ctx context.Context, m *client.Mux, externalTUN string) error
 				return ctx.Err()
 			}
 			if err != nil {
-				lastStage, lastErr = "session", err
+				lastErr = err
 				continue
 			}
 			admit, stopAdmit := context.WithTimeout(ctx, 8*time.Second)
@@ -206,15 +219,40 @@ func verifyGateway(ctx context.Context, m *client.Mux, externalTUN string) error
 			if errors.As(err, &rejected) && rejected.Known {
 				return nil
 			}
-			lastStage, lastErr = "admit", err
-		}
-		if lastErr != nil && lastStage == "session" {
-			return errors.New(describeGatewayError(lastErr, externalTUN, true))
+			lastErr = err
 		}
 		if lastErr != nil {
-			return errors.New(describeGatewayError(lastErr, externalTUN, true))
+			return errors.New(describeGatewayError(lastErr, externalTUN, "txwarp"))
 		}
 		return errors.New("TXWarp 通道验证超时，请检查服务器网络连通性")
+	}
+
+	if m.IsVLESS() {
+		var lastErr error
+		for attempt := 0; attempt < 2; attempt++ {
+			if attempt > 0 {
+				if !sleepWithContext(ctx, 200*time.Millisecond) {
+					return ctx.Err()
+				}
+			}
+			probe, stop := context.WithTimeout(ctx, 12*time.Second)
+			_, err := m.ProbeVLESS(probe)
+			stop()
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err == nil {
+				return nil
+			}
+			lastErr = err
+			if client.IsSecurityError(err) || attempt == 1 {
+				return errors.New(describeGatewayError(err, externalTUN, "vless"))
+			}
+		}
+		if lastErr != nil {
+			return errors.New(describeGatewayError(lastErr, externalTUN, "vless"))
+		}
+		return errors.New("REALITY 通道验证超时，请检查服务器网络连通性")
 	}
 
 	var lastErr error
@@ -238,13 +276,13 @@ func verifyGateway(ctx context.Context, m *client.Mux, externalTUN string) error
 		if err != nil {
 			lastErr = err
 			if client.IsSecurityError(err) || attempt == 1 {
-				return errors.New(describeGatewayError(err, externalTUN, false))
+				return errors.New(describeGatewayError(err, externalTUN, "txlite"))
 			}
 			continue
 		}
 		if res.StatusCode != 200 {
 			if attempt == 1 {
-				return errors.New(describeGatewayError(nil, externalTUN, false))
+				return errors.New(describeGatewayError(nil, externalTUN, "txlite"))
 			}
 			continue
 		}
@@ -271,11 +309,11 @@ func verifyGateway(ctx context.Context, m *client.Mux, externalTUN string) error
 		}
 		lastErr = err
 		if client.IsSecurityError(err) {
-			return errors.New(describeGatewayError(err, externalTUN, false))
+			return errors.New(describeGatewayError(err, externalTUN, "txlite"))
 		}
 	}
 	if lastErr != nil {
-		return errors.New(describeGatewayError(lastErr, externalTUN, false))
+		return errors.New(describeGatewayError(lastErr, externalTUN, "txlite"))
 	}
 	return errors.New("服务器响应超时，请稍后重试或更换服务器")
 }
@@ -442,9 +480,9 @@ func (e *Engine) connect(id string, systemProxy bool, recovery uint64, externalT
 			if extTUN == "" {
 				extTUN = "第三方虚拟网卡"
 			}
-			if uplink.IfIndexV4 != 0 || uplink.IfIndexV6 != 0 {
-				m.SetUplinkInterface(uplink.IfIndexV4, uplink.IfIndexV6)
-			}
+		}
+		if (uplink.ExternalTUN || tunEnabled) && (uplink.IfIndexV4 != 0 || uplink.IfIndexV6 != 0) {
+			m.SetUplinkInterface(uplink.IfIndexV4, uplink.IfIndexV6)
 		}
 	}
 	if err = e.connectionStage(ctx, attempt, "authenticating"); err != nil {
@@ -663,6 +701,13 @@ func (e *Engine) Probe(id string) (int64, error) {
 	}
 	if m.IsWarp() {
 		rtt, err := m.ProbeWarp(ctx)
+		if err != nil {
+			return 0, errors.New("超时或校验失败")
+		}
+		return max(1, rtt.Milliseconds()), nil
+	}
+	if m.IsVLESS() {
+		rtt, err := m.ProbeVLESS(ctx)
 		if err != nil {
 			return 0, errors.New("超时或校验失败")
 		}

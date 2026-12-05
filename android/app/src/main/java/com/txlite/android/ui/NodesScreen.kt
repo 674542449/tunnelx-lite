@@ -119,10 +119,12 @@ fun NodesScreen(
                 ) {
                     val protoText = when {
                         isConnected && status.activeTransport == "txwarp" -> "TXWARP"
+                        isConnected && status.activeTransport == "vless" -> "REALITY"
                         isConnected && status.activeTransport == "vision" -> "VISION"
                         isConnected && status.activeTransport == "h2" -> "H2"
                         isConnected -> "TCP"
                         activeNode?.protocol == "txwarp" -> "TXWARP"
+                        activeNode?.protocol == "vless" -> "REALITY"
                         else -> "VISION"
                     }
                     Text(
@@ -355,7 +357,7 @@ fun NodesScreen(
                     ) {
                         Text("尚未添加服务器节点", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                         Text(
-                            "请点击上方「扫码」扫描服务器管理面板二维码，或复制 txwarp://、txlite:// 分享链接后点击「剪贴板」完成导入。",
+                            "请点击上方「扫码」扫描服务器管理面板二维码，或复制 txwarp://、txlite://、vless:// 分享链接后点击「剪贴板」完成导入。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -421,16 +423,29 @@ fun NodesScreen(
                                     modifier = Modifier.weight(1f, fill = false),
                                 )
                                 val isWarp = srv.protocol == "txwarp"
+                                val isVless = srv.protocol == "vless"
                                 Surface(
                                     shape = RoundedCornerShape(6.dp),
-                                    color = if (isWarp) Color(0x26F59E0B) else MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f),
+                                    color = when {
+                                        isWarp -> Color(0x26F59E0B)
+                                        isVless -> Color(0x247C3AED)
+                                        else -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)
+                                    },
                                 ) {
                                     Text(
-                                        text = if (isWarp) "TXWarp" else "Vision",
+                                        text = when {
+                                            isWarp -> "TXWarp"
+                                            isVless -> "REALITY"
+                                            else -> "Vision"
+                                        },
                                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                                         style = MaterialTheme.typography.labelSmall,
                                         fontWeight = FontWeight.SemiBold,
-                                        color = if (isWarp) Color(0xFFD97706) else MaterialTheme.colorScheme.primary,
+                                        color = when {
+                                            isWarp -> Color(0xFFD97706)
+                                            isVless -> Color(0xFF7C3AED)
+                                            else -> MaterialTheme.colorScheme.primary
+                                        },
                                     )
                                 }
                                 Surface(
@@ -510,7 +525,7 @@ fun NodesScreen(
                 OutlinedTextField(
                     value = manualText,
                     onValueChange = { manualText = it },
-                    label = { Text("txwarp:// 或 txlite:// 分享链接（可多行）") },
+                    label = { Text("txwarp://、txlite:// 或 vless:// 分享链接（可多行）") },
                     minLines = 3,
                     maxLines = 6,
                     modifier = Modifier.fillMaxWidth(),

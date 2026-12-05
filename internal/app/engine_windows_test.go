@@ -3,13 +3,17 @@ package app
 import (
 	"bufio"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/url"
@@ -27,7 +31,9 @@ import (
 	"github.com/674542449/tunnelx-lite/internal/routing"
 	"github.com/674542449/tunnelx-lite/internal/server"
 	"github.com/674542449/tunnelx-lite/internal/share"
+	"github.com/674542449/tunnelx-lite/internal/vless"
 	"github.com/674542449/tunnelx-lite/internal/warp"
+	"github.com/xtls/reality"
 )
 
 func freeAddr(t *testing.T) string {
@@ -388,25 +394,198 @@ func TestConnectWaitsForStartupLifecycleAndRetriesTransientDrop(t *testing.T) {
 }
 
 func TestDescribeGatewayErrorClassification(t *testing.T) {
-	if got := describeGatewayError(context.DeadlineExceeded, "Mihomo", false); !strings.Contains(got, "TLS 握手超时") || !strings.Contains(got, "Mihomo") {
+	if got := describeGatewayError(context.DeadlineExceeded, "Mihomo", "txlite"); !strings.Contains(got, "TLS 握手超时") || !strings.Contains(got, "Mihomo") {
 		t.Fatalf("unexpected timeout classification: %q", got)
 	}
-	if got := describeGatewayError(context.DeadlineExceeded, "", true); !strings.Contains(got, "TXWarp 握手超时") {
+	if got := describeGatewayError(context.DeadlineExceeded, "", "txwarp"); !strings.Contains(got, "TXWarp 握手超时") {
 		t.Fatalf("unexpected txwarp timeout classification: %q", got)
 	}
-	if got := describeGatewayError(io.EOF, "", false); !strings.Contains(got, "连接被远端或中间网络重置") {
+	if got := describeGatewayError(context.DeadlineExceeded, "Mihomo", "vless"); !strings.Contains(got, "REALITY 握手超时") || !strings.Contains(got, "Mihomo") {
+		t.Fatalf("unexpected vless timeout classification: %q", got)
+	}
+	if got := describeGatewayError(io.EOF, "", "txlite"); !strings.Contains(got, "连接被远端或中间网络重置") {
 		t.Fatalf("unexpected EOF classification: %q", got)
 	}
-	if got := describeGatewayError(syscall.Errno(10054), "Clash", false); !strings.Contains(got, "连接被远端或中间网络重置") || !strings.Contains(got, "Clash") {
+	if got := describeGatewayError(syscall.Errno(10054), "Clash", "txlite"); !strings.Contains(got, "连接被远端或中间网络重置") || !strings.Contains(got, "Clash") {
 		t.Fatalf("unexpected reset errno classification: %q", got)
 	}
-	if got := describeGatewayError(&tls.ECHRejectionError{}, "Mihomo", false); !strings.Contains(got, "ECH 加密握手被服务器拒绝") || strings.Contains(got, "Mihomo") {
+	if got := describeGatewayError(&vless.RealityAuthError{Msg: "bad hmac"}, "Mihomo", "vless"); !strings.Contains(got, "REALITY 安全校验未通过") || strings.Contains(got, "Mihomo") {
+		t.Fatalf("unexpected reality auth error classification: %q", got)
+	}
+	if got := describeGatewayError(&tls.ECHRejectionError{}, "Mihomo", "txlite"); !strings.Contains(got, "ECH 加密握手被服务器拒绝") || strings.Contains(got, "Mihomo") {
 		t.Fatalf("unexpected ECH rejection classification: %q", got)
 	}
-	if got := describeGatewayError(&config.CertPinError{}, "Mihomo", false); !strings.Contains(got, "服务器证书校验未通过") || strings.Contains(got, "Mihomo") {
+	if got := describeGatewayError(&config.CertPinError{}, "Mihomo", "txlite"); !strings.Contains(got, "服务器证书校验未通过") || strings.Contains(got, "Mihomo") {
 		t.Fatalf("unexpected cert pin classification: %q", got)
 	}
-	if got := describeGatewayError(syscall.Errno(10061), "Mihomo", false); !strings.Contains(got, "目标端口拒绝连接") || strings.Contains(got, "Mihomo") {
+	if got := describeGatewayError(syscall.Errno(10061), "Mihomo", "txlite"); !strings.Contains(got, "目标端口拒绝连接") || strings.Contains(got, "Mihomo") {
 		t.Fatalf("unexpected connection refused classification: %q", got)
+	}
+}
+
+func TestImportConnectAndProbeVLESSReality(t *testing.T) {
+	const realitySNI = "itunes.apple.com"
+	site := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "hello vless reality") })}
+	siteLn, _ := net.Listen("tcp", "127.0.0.1:0")
+	go site.Serve(siteLn)
+	defer site.Close()
+
+	// 本地模拟 REALITY 伪装目标站
+	dKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	dTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: realitySNI},
+		DNSNames:     []string{realitySNI},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	dDER, _ := x509.CreateCertificate(rand.Reader, dTmpl, dTmpl, &dKey.PublicKey, dKey)
+	destLn, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		NextProtos:   []string{"h2", "http/1.1"},
+		Certificates: []tls.Certificate{{Certificate: [][]byte{dDER}, PrivateKey: dKey}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer destLn.Close()
+	go func() {
+		for {
+			c, err := destLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+				buf := make([]byte, 512)
+				if n, err := conn.Read(buf); err == nil && n > 0 {
+					_, _ = conn.Write([]byte("MOCK_REAL_DEST_OK"))
+				}
+			}(c)
+		}
+	}()
+	destAddr := destLn.Addr().String()
+	for _, alpn := range []string{"0", "1", "2"} {
+		reality.GlobalPostHandshakeRecordsLens.Store(destAddr+" "+realitySNI+" "+alpn, []int{})
+	}
+
+	dir := t.TempDir()
+	certPEM, keyPEM, _ := pki.SelfSigned([]string{"edge.txlite.invalid", "gate.txlite.invalid"}, 1)
+	key, list, _ := pki.ECH("gate.txlite.invalid")
+	keyJSON, _ := json.Marshal(key)
+	for n, b := range map[string][]byte{"c.pem": certPEM, "k.pem": keyPEM, "e.json": keyJSON} {
+		_ = os.WriteFile(filepath.Join(dir, n), b, 0600)
+	}
+	tokRaw := make([]byte, 32)
+	_, _ = rand.Read(tokRaw)
+	tok := base64.RawURLEncoding.EncodeToString(tokRaw)
+	warpPriv, warpPub, _ := warp.GenerateKeyPair()
+	vlessUUID := vless.GenerateUUID()
+	rPriv, rPub, _ := vless.GenerateRealityKeyPair()
+	rSID := vless.GenerateShortID()
+
+	listenAddr := freeAddr(t)
+	s, err := server.New(config.Server{
+		Listen:                listenAddr,
+		CertFile:              filepath.Join(dir, "c.pem"),
+		KeyFile:               filepath.Join(dir, "k.pem"),
+		ECHKeyFile:            filepath.Join(dir, "e.json"),
+		InnerName:             "edge.txlite.invalid",
+		InnerCertFile:         filepath.Join(dir, "c.pem"),
+		InnerKeyFile:          filepath.Join(dir, "k.pem"),
+		WarpPrivateKey:        warpPriv,
+		RealityUUID:           vlessUUID,
+		RealityPrivateKey:     rPriv,
+		RealityShortID:        rSID,
+		RealityDest:           destAddr,
+		RealityNames:          []string{realitySNI},
+		Tokens:                []string{tok},
+		AllowedPrivateTargets: []string{siteLn.Addr().String()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go s.Serve(ctx)
+	for i := 0; i < 50; i++ {
+		if c, e := net.Dial("tcp", listenAddr); e == nil {
+			_ = c.Close()
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	_, portStr, _ := net.SplitHostPort(listenAddr)
+	port, _ := strconv.Atoi(portStr)
+	block, _ := pem.Decode(certPEM)
+	leaf, _ := x509.ParseCertificate(block.Bytes)
+
+	txliteLink := share.Link{Name: "Vision", Host: "127.0.0.1", Port: port, Token: tok, ServerName: "edge.txlite.invalid", ECHConfig: base64.StdEncoding.EncodeToString(list), CertPin: config.CertPin(leaf)}
+	warpLink := share.Link{Protocol: share.WarpScheme, Name: "TXWarp", Host: "127.0.0.1", Port: port, Token: tok, WarpPublicKey: warpPub}
+	vlessURL := vless.ShareURL(vlessUUID, "127.0.0.1", port, realitySNI, rPub, rSID, "REALITY")
+
+	e, err := New(t.TempDir(), Settings{SOCKS: freeAddr(t), HTTP: freeAddr(t), Web: freeAddr(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+
+	added, _, err := e.Import(txliteLink.String() + "\n" + warpLink.String() + "\n" + vlessURL)
+	if err != nil || added != 3 || len(e.Servers()) != 3 {
+		t.Fatalf("expected all 3 protocols coexisting, added=%d len=%d err=%v", added, len(e.Servers()), err)
+	}
+	var vlessID string
+	for _, sv := range e.Servers() {
+		if sv.Protocol == "vless" {
+			vlessID = sv.ID
+		}
+	}
+	if vlessID == "" {
+		t.Fatalf("missing vless server view: %+v", e.Servers())
+	}
+	if err := e.SaveProxyMode(routing.Global, ""); err != nil {
+		t.Fatal(err)
+	}
+	if ms, err := e.Probe(vlessID); err != nil || ms <= 0 {
+		t.Fatalf("Probe vless failed: ms=%d err=%v", ms, err)
+	}
+	if err := e.Connect(vlessID, false); err != nil {
+		t.Fatalf("Connect vless failed: %v", err)
+	}
+	proxyURL, _ := url.Parse("http://" + e.Settings().HTTP)
+	hc := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}, Timeout: 10 * time.Second}
+	res, err := hc.Get("http://" + siteLn.Addr().String() + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if string(body) != "hello vless reality" {
+		t.Fatalf("unexpected vless proxy response: %q", string(body))
+	}
+	if st := e.Status(); st["connection_state"] != "connected" || st["transport"] != "vless" {
+		t.Fatalf("unexpected status after vless connect: %+v", st)
+	}
+	if err := e.Disconnect(); err != nil {
+		t.Fatal(err)
+	}
+
+	_, badPub, _ := vless.GenerateRealityKeyPair()
+	badURL := vless.ShareURL(vlessUUID, "127.0.0.1", port, realitySNI, badPub, rSID, "错误公钥")
+	if _, _, err := e.Import(badURL); err != nil {
+		t.Fatal(err)
+	}
+	var badID string
+	for _, sv := range e.Servers() {
+		if sv.Name == "错误公钥" {
+			badID = sv.ID
+		}
+	}
+	if err := e.Connect(badID, false); err == nil || !strings.Contains(err.Error(), "REALITY 安全校验未通过") {
+		t.Fatalf("expected REALITY security error for wrong pbk, got %v", err)
 	}
 }

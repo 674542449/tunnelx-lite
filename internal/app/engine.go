@@ -22,7 +22,7 @@ import (
 	"github.com/674542449/tunnelx-lite/internal/tunmode"
 )
 
-const Version = "v0.8.4"
+const Version = "v0.8.5"
 
 type Settings struct {
 	SOCKS string `json:"socks_listen"`

@@ -22,18 +22,22 @@ import (
 const Version = "1"
 
 type Client struct {
-	Protocol       string `json:"protocol,omitempty"` // "" / "txlite" 或 "txwarp"
-	ServerName     string `json:"server_name"`
-	ServerIP       string `json:"server_ip"`
-	Port           int    `json:"port"`
-	Token          string `json:"token"`
-	Transport      string `json:"transport"`
-	Privacy        string `json:"privacy"`
-	ECHConfig      string `json:"ech_config,omitempty"`
-	CAFile         string `json:"ca_file,omitempty"`
-	CertPin        string `json:"cert_pin,omitempty"`
-	WarpPublicKey  string `json:"warp_public_key,omitempty"`
-	SOCKSListen    string `json:"socks_listen"`
+	Protocol           string `json:"protocol,omitempty"` // "" / "txlite"、"txwarp" 或 "vless"
+	ServerName         string `json:"server_name"`
+	ServerIP           string `json:"server_ip"`
+	Port               int    `json:"port"`
+	Token              string `json:"token"`
+	Transport          string `json:"transport"`
+	Privacy            string `json:"privacy"`
+	ECHConfig          string `json:"ech_config,omitempty"`
+	CAFile             string `json:"ca_file,omitempty"`
+	CertPin            string `json:"cert_pin,omitempty"`
+	WarpPublicKey      string `json:"warp_public_key,omitempty"`
+	RealityPublicKey   string `json:"reality_public_key,omitempty"`
+	RealityShortID     string `json:"reality_short_id,omitempty"`
+	RealityFingerprint string `json:"reality_fingerprint,omitempty"`
+	VLESSFlow          string `json:"vless_flow,omitempty"`
+	SOCKSListen        string `json:"socks_listen"`
 	HTTPListen     string `json:"http_listen"`
 	WebListen      string `json:"web_listen"`
 	MaxConnections int    `json:"max_connections"`
@@ -105,6 +109,27 @@ func TokenValid(t string) bool {
 	b, e := base64.RawURLEncoding.DecodeString(t)
 	return e == nil && len(b) >= 32 && len(b) <= 64
 }
+
+// UUIDValid 校验是否为 32 位十六进制标准 UUID（允许连字符）。
+func UUIDValid(s string) bool {
+	clean := strings.ReplaceAll(strings.TrimSpace(s), "-", "")
+	if len(clean) != 32 {
+		return false
+	}
+	_, err := hex.DecodeString(clean)
+	return err == nil
+}
+
+func decode32ByteKey(s string) bool {
+	s = strings.TrimSpace(s)
+	for _, dec := range []*base64.Encoding{base64.RawURLEncoding, base64.URLEncoding, base64.RawStdEncoding, base64.StdEncoding} {
+		if b, err := dec.DecodeString(s); err == nil {
+			return len(b) == 32
+		}
+	}
+	return false
+}
+
 func (c *Client) Validate() error {
 	if c.DeviceID != "" {
 		b, e := hex.DecodeString(c.DeviceID)
@@ -114,28 +139,58 @@ func (c *Client) Validate() error {
 	}
 	if c.Protocol == "txwarp" {
 		c.Transport = "warp"
+	} else if c.Protocol == "vless" {
+		c.Transport = "vless"
 	}
 	if c.Transport == "" {
 		c.Transport = "h2"
 	}
 	// "warp" uses the custom TXWarp binary encrypted multi-stripe TCP protocol;
+	// "vless" uses standard VLESS + REALITY + xtls-rprx-vision over TCP;
 	// "tcp" opens a dedicated TLS 1.3 TCP tunnel per flow (Vision zero-copy);
 	// "h2" multiplexes streams over pooled HTTP/2 over TCP connections.
-	if c.Transport != "tcp" && c.Transport != "h2" && c.Transport != "warp" {
-		return errors.New("transport must be tcp, h2 or warp")
+	if c.Transport != "tcp" && c.Transport != "h2" && c.Transport != "warp" && c.Transport != "vless" {
+		return errors.New("transport must be tcp, h2, warp or vless")
 	}
 	if net.ParseIP(c.ServerIP) == nil {
 		return errors.New("server_ip must be a literal bootstrap IP; no local DNS lookup")
 	}
-	if c.Port < 1 || c.Port > 65535 || !TokenValid(c.Token) {
-		return errors.New("invalid server port or token")
+	if c.Port < 1 || c.Port > 65535 {
+		return errors.New("invalid server port")
 	}
 	if c.Transport == "warp" {
+		if !TokenValid(c.Token) {
+			return errors.New("invalid server token")
+		}
 		pk, err := base64.RawURLEncoding.DecodeString(c.WarpPublicKey)
 		if err != nil || len(pk) != 32 {
 			return errors.New("warp transport requires a valid 32-byte warp_public_key")
 		}
+	} else if c.Transport == "vless" {
+		if !UUIDValid(c.Token) {
+			return errors.New("vless transport requires a valid UUID token")
+		}
+		if !decode32ByteKey(c.RealityPublicKey) {
+			return errors.New("vless transport requires a valid 32-byte reality_public_key")
+		}
+		if c.ServerName == "" || strings.ContainsAny(c.ServerName, " /\\:@") {
+			return errors.New("server_name must be a DNS name")
+		}
+		if sid := strings.TrimSpace(c.RealityShortID); sid != "" {
+			if len(sid) > 16 || len(sid)%2 != 0 {
+				return errors.New("invalid reality_short_id length")
+			}
+			if _, err := hex.DecodeString(sid); err != nil {
+				return errors.New("invalid reality_short_id hex")
+			}
+		}
+		if c.VLESSFlow != "" && c.VLESSFlow != "xtls-rprx-vision" && c.VLESSFlow != "xtls-rprx-vision-udp443" {
+			return errors.New("unsupported vless_flow")
+		}
 	} else {
+		if !TokenValid(c.Token) {
+			return errors.New("invalid server token")
+		}
 		if c.ServerName == "" || strings.ContainsAny(c.ServerName, " /\\:@") {
 			return errors.New("server_name must be a DNS name")
 		}
@@ -275,7 +330,7 @@ type CertPinError struct {
 func (e *CertPinError) Error() string { return e.Msg }
 
 func (c Client) TLS() (*tls.Config, error) {
-	if c.Transport == "warp" {
+	if c.Transport == "warp" || c.Transport == "vless" {
 		return nil, nil
 	}
 	roots, e := x509.SystemCertPool()

@@ -192,8 +192,8 @@ func appendPortThenAddress(dst []byte, host string, port uint16) ([]byte, error)
 	return dst, nil
 }
 
-// WriteRequest 按 VLESS v0 规范编码并写入请求头（可拼接首个 payload 同包发出，用于客户端测试）。
-func WriteRequest(w io.Writer, req Request, payload []byte) error {
+// EncodeRequestHeader 将 VLESS v0 请求头编码为字节切片，便于与首包数据合并发送。
+func EncodeRequestHeader(req Request) ([]byte, error) {
 	var addons []byte
 	if req.Flow != "" {
 		addons = append(addons, (1<<3)|2)
@@ -201,9 +201,9 @@ func WriteRequest(w io.Writer, req Request, payload []byte) error {
 		addons = append(addons, req.Flow...)
 	}
 	if len(addons) > 255 {
-		return errors.New("vless: addons too large")
+		return nil, errors.New("vless: addons too large")
 	}
-	buf := make([]byte, 0, 24+len(addons)+len(req.Host)+len(payload))
+	buf := make([]byte, 0, 24+len(addons)+len(req.Host))
 	buf = append(buf, Version)
 	buf = append(buf, req.UUID[:]...)
 	buf = append(buf, byte(len(addons)))
@@ -213,11 +213,26 @@ func WriteRequest(w io.Writer, req Request, payload []byte) error {
 		var err error
 		buf, err = appendPortThenAddress(buf, req.Host, req.Port)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
+	return buf, nil
+}
+
+// WriteRequest 按 VLESS v0 规范编码并写入请求头（可拼接首个 payload 同包发出，用于客户端测试）。
+func WriteRequest(w io.Writer, req Request, payload []byte) error {
+	hdr, err := EncodeRequestHeader(req)
+	if err != nil {
+		return err
+	}
+	if len(payload) == 0 {
+		_, err = w.Write(hdr)
+		return err
+	}
+	buf := make([]byte, 0, len(hdr)+len(payload))
+	buf = append(buf, hdr...)
 	buf = append(buf, payload...)
-	_, err := w.Write(buf)
+	_, err = w.Write(buf)
 	return err
 }
 

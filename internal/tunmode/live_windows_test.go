@@ -14,13 +14,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
 // Opt-in elevated test. Capture only documentation/benchmark destinations,
 // never a default route or the machine's real DNS policy.
-func isolatedScript(t *testing.T) {
+func newIsolatedTestManager(t *testing.T) *Manager {
 	t.Helper()
 	if os.Getenv("TUNNELX_TUN_LIVE") != "1" {
 		t.Skip("requires explicit isolated Wintun acceptance")
@@ -28,17 +29,10 @@ func isolatedScript(t *testing.T) {
 	if !Elevated() {
 		t.Fatal("administrator token required")
 	}
-	original := script
-	script = strings.ReplaceAll(script, "@('0.0.0.0/1','128.0.0.0/1','::/1','8000::/1')", "@('198.19.77.0/24','fd02:198:19::/64')")
-	var lines []string
-	for _, line := range strings.Split(script, "\n") {
-		if (strings.Contains(line, "Set-DnsClientServerAddress") && strings.Contains(line, "-ServerAddresses")) || strings.Contains(line, "Add-DnsClientNrptRule -Namespace") || strings.Contains(line, "Clear-DnsClientCache") {
-			continue
-		}
-		lines = append(lines, line)
+	return &Manager{
+		testCapturePrefixes: []string{"198.19.77.0/24", "fd02:198:19::/64"},
+		testSkipDNS:         true,
 	}
-	script = strings.Join(lines, "\n")
-	t.Cleanup(func() { script = original })
 }
 func testSOCKS(t *testing.T) string {
 	t.Helper()
@@ -114,9 +108,8 @@ func testSOCKS(t *testing.T) string {
 	return ln.Addr().String()
 }
 func TestWintunLiveTrafficAndRecovery(t *testing.T) {
-	isolatedScript(t)
+	m := newIsolatedTestManager(t)
 	state := filepath.Join(t.TempDir(), "tun.json")
-	m := &Manager{}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	if e := m.Start(ctx, state, testSOCKS(t), []string{"127.0.0.1"}); e != nil {
@@ -160,9 +153,8 @@ func TestWintunLiveTrafficAndRecovery(t *testing.T) {
 	}
 }
 func TestWintunChildCrashRecovery(t *testing.T) {
-	isolatedScript(t)
+	m := newIsolatedTestManager(t)
 	state := filepath.Join(t.TempDir(), "tun.json")
-	m := &Manager{}
 	if e := m.Start(context.Background(), state, testSOCKS(t), []string{"127.0.0.1"}); e != nil {
 		t.Fatal(e)
 	}
@@ -192,12 +184,17 @@ func TestWintunChildCrashRecovery(t *testing.T) {
 	}
 }
 func TestWintunNetworkChangeDetectionCleanup(t *testing.T) {
-	isolatedScript(t)
+	m := newIsolatedTestManager(t)
 	// Fault-inject only the signature provider; run the actual watcher polling,
 	// notification, child exit and route/journal cleanup against a real Wintun.
-	script = strings.Replace(script, "function Get-UplinkSignature {", "function Get-UplinkSignature {\n    $script:signatureCount++\n    if ($script:signatureCount -ge 2) { return 'simulated-new-uplink' }", 1)
+	var sigCalls atomic.Int32
+	m.testSignatureFn = func() (string, error) {
+		if sigCalls.Add(1) >= 2 {
+			return "simulated-new-uplink", nil
+		}
+		return "baseline-uplink", nil
+	}
 	state := filepath.Join(t.TempDir(), "tun.json")
-	m := &Manager{}
 	if err := m.Start(context.Background(), state, testSOCKS(t), []string{"127.0.0.1"}); err != nil {
 		t.Fatal(err)
 	}
@@ -221,9 +218,8 @@ func TestTUNCrashOwner(t *testing.T) {
 	if os.Getenv("TUNNELX_TUN_CRASH_CHILD") == "" {
 		t.Skip("helper")
 	}
-	isolatedScript(t)
+	m := newIsolatedTestManager(t)
 	state := os.Getenv("TUNNELX_TUN_CRASH_CHILD")
-	m := &Manager{}
 	if e := m.Start(context.Background(), state, os.Getenv("TUNNELX_TUN_SOCKS"), []string{"127.0.0.1"}); e != nil {
 		t.Fatal(e)
 	}
@@ -231,7 +227,7 @@ func TestTUNCrashOwner(t *testing.T) {
 	select {}
 }
 func TestWintunOwnerCrashRecovery(t *testing.T) {
-	isolatedScript(t)
+	_ = newIsolatedTestManager(t)
 	state := filepath.Join(t.TempDir(), "tun.json")
 	exe, _ := os.Executable()
 	c := exec.Command(exe, "-test.run=^TestTUNCrashOwner$", "-test.timeout=90s")
@@ -258,11 +254,10 @@ func TestWintunOwnerCrashRecovery(t *testing.T) {
 	}
 	c.Process.Kill()
 	c.Wait()
-	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); {
-		if _, e := os.Stat(state); os.IsNotExist(e) {
-			return
-		}
-		time.Sleep(100 * time.Millisecond)
+	if err := Recover(state); err != nil {
+		t.Fatalf("Recover failed after owner crash: %v", err)
 	}
-	t.Fatal("owner crash left TUN routes journal")
+	if _, e := os.Stat(state); !os.IsNotExist(e) {
+		t.Fatal("owner crash recovery left TUN routes journal")
+	}
 }

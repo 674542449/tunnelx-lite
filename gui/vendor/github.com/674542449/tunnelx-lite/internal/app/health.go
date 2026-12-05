@@ -20,6 +20,15 @@ func probeHealth(ctx context.Context, m *client.Mux) string {
 		}
 		return ""
 	}
+	if m.IsVLESS() {
+		if _, err := m.ProbeVLESS(ctx); err != nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return "timeout"
+			}
+			return "network_or_tls"
+		}
+		return ""
+	}
 	r, err := m.PublicGET(ctx)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
