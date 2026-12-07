@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	Version        = "v0.8.6"
+	Version        = "v0.9.0"
 	DefaultTLSSNI  = "bing.com"
 )
 
