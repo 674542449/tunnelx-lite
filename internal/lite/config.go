@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	Version        = "v0.9.0"
+	Version        = "v0.9.1"
 	DefaultTLSSNI  = "bing.com"
 )
 
@@ -69,6 +69,7 @@ type Config struct {
 	PanelPort      int      `json:"panel_port"`
 	PanelPath      string   `json:"panel_path"`
 	PanelHash      string   `json:"panel_password_hash"`
+	SubToken       string   `json:"sub_token,omitempty"`
 	Hosts          []string `json:"hosts,omitempty"`
 	Inbound        string   `json:"inbound,omitempty"` // "", "ipv4" 或 "ipv6"
 	OutboundIP     string   `json:"outbound_ip,omitempty"`
@@ -259,6 +260,9 @@ func (c *Config) Validate() error {
 
 	if len(c.PanelPath) < 8 || strings.ContainsAny(c.PanelPath, "/?#% ") {
 		return errors.New("面板路径无效")
+	}
+	if c.SubToken != "" && (len(c.SubToken) < 16 || strings.ContainsAny(c.SubToken, "/?#% ")) {
+		return errors.New("订阅令牌无效")
 	}
 	if len(c.Hosts) > 4 {
 		return errors.New("自定义分享地址最多 4 个")

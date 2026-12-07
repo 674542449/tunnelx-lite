@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -147,6 +148,13 @@ func (r *Runtime) config() Config { r.mu.Lock(); defer r.mu.Unlock(); return r.c
 
 func (r *Runtime) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	c := r.config()
+	if r.tryServeSubscription(w, req, c) {
+		return
+	}
+	if req.TLS == nil {
+		http.NotFound(w, req)
+		return
+	}
 	prefix := "/" + c.PanelPath + "/"
 	if req.URL.Path == strings.TrimSuffix(prefix, "/") {
 		http.Redirect(w, req, prefix, http.StatusFound)
@@ -303,14 +311,28 @@ func (r *Runtime) api(w http.ResponseWriter, req *http.Request, api, session, pr
 		})
 	case api == "links" && req.Method == "GET":
 		reply(w, 200, r.links(req.Context()))
+	case api == "subscriptions" && req.Method == "GET":
+		reply(w, 200, r.subscriptions(req.Context()))
 	case api == "qr" && req.Method == "GET":
-		links := r.links(req.Context())
-		i, e := strconv.Atoi(req.URL.Query().Get("i"))
-		if e != nil || i < 0 || i >= len(links) {
-			http.NotFound(w, req)
-			return
+		var targetURL string
+		if subStr := req.URL.Query().Get("sub"); subStr != "" {
+			subs := r.subscriptions(req.Context())
+			i, e := strconv.Atoi(subStr)
+			if e != nil || i < 0 || i >= len(subs) {
+				http.NotFound(w, req)
+				return
+			}
+			targetURL = subs[i].URL
+		} else {
+			links := r.links(req.Context())
+			i, e := strconv.Atoi(req.URL.Query().Get("i"))
+			if e != nil || i < 0 || i >= len(links) {
+				http.NotFound(w, req)
+				return
+			}
+			targetURL = links[i].URL
 		}
-		code, e := qr.Encode(links[i].URL, qr.M)
+		code, e := qr.Encode(targetURL, qr.M)
 		if e != nil {
 			fail(w, 500, "二维码生成失败")
 			return
@@ -364,8 +386,9 @@ func (r *Runtime) api(w http.ResponseWriter, req *http.Request, api, session, pr
 			c.TUICUUID = vless.GenerateUUID()
 			c.TUICPassword = randomToken(18)
 			c.AnyTLSPassword = randomToken(18)
+			c.SubToken = randomToken(24)
 			return true
-		}, "全部 5 协议密钥（TXWarp / VLESS / Hysteria 2 / TUIC v5 / AnyTLS）已重置，原有分享链接已失效")
+		}, "全部 5 协议密钥与 Clash Verge 订阅令牌已重置，原有分享链接及订阅链接已失效")
 	case api == "password" && req.Method == "POST":
 		var b struct {
 			Current string `json:"current"`
@@ -415,6 +438,70 @@ func (r *Runtime) links(ctx context.Context) []ShareLink {
 	defer cancel()
 	v4, v6 := detectIPs(ctx)
 	return Links(c, r.id, v4, v6)
+}
+
+func (r *Runtime) subscriptions(ctx context.Context) []ClashSubLink {
+	c := r.config()
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	v4, v6 := detectIPs(ctx)
+	return ClashSubURLs(c, v4, v6)
+}
+
+func (r *Runtime) tryServeSubscription(w http.ResponseWriter, req *http.Request, c Config) bool {
+	if !strings.HasPrefix(req.URL.Path, "/sub/") {
+		return false
+	}
+	rest := strings.TrimPrefix(req.URL.Path, "/sub/")
+	token, suffix, hasSlash := strings.Cut(rest, "/")
+	if hasSlash && suffix != "clash" && suffix != "clash.yaml" {
+		http.NotFound(w, req)
+		return true
+	}
+	if c.SubToken == "" || len(token) != len(c.SubToken) || subtle.ConstantTimeCompare([]byte(token), []byte(c.SubToken)) != 1 {
+		http.NotFound(w, req)
+		return true
+	}
+	if req.Method != http.MethodGet && req.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		fail(w, http.StatusMethodNotAllowed, "仅支持 GET/HEAD 请求")
+		return true
+	}
+	ctx, cancel := context.WithTimeout(req.Context(), 10*time.Second)
+	defer cancel()
+	v4, v6 := detectIPs(ctx)
+	if len(c.Hosts) == 0 && v4 == "" && v6 == "" && req.Host != "" {
+		host := req.Host
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		host = strings.Trim(strings.TrimSpace(host), "[]")
+		if ip := net.ParseIP(host); ip != nil {
+			if ip.To4() != nil && c.Inbound != "ipv6" {
+				v4 = ip.String()
+			} else if ip.To4() == nil && c.Inbound != "ipv4" {
+				v6 = ip.String()
+			}
+		} else if host != "" {
+			c.Hosts = []string{host}
+		}
+	}
+	yamlText, _, err := ClashYAML(c, r.id, v4, v6)
+	if err != nil {
+		fail(w, http.StatusServiceUnavailable, err.Error())
+		return true
+	}
+	h := w.Header()
+	h.Set("Cache-Control", "no-store")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Content-Type", "text/yaml; charset=utf-8")
+	h.Set("Content-Disposition", `attachment; filename="txlite.yaml"; filename*=UTF-8''`+url.PathEscape(c.Name+".yaml"))
+	h.Set("Profile-Update-Interval", "24")
+	w.WriteHeader(http.StatusOK)
+	if req.Method != http.MethodHead {
+		_, _ = io.WriteString(w, yamlText)
+	}
+	return true
 }
 
 func (r *Runtime) saveSettings(w http.ResponseWriter, req *http.Request) {

@@ -36,8 +36,15 @@
   </section>
 
   <section class="card">
-    <div class="card-head"><h2>分享链接</h2><span class="muted">五协议各自使用独立端口，兼容 Shadowrocket、Clash Verge (Mihomo)、v2rayN、sing-box 与官方客户端</span></div>
+    <div class="card-head">
+      <div><h2>分享链接</h2><span class="muted">五协议各自使用独立端口，兼容 Shadowrocket、Clash Verge (Mihomo)、v2rayN、sing-box 与官方客户端</span></div>
+      <button id="copy-all-links" type="button" hidden>一键复制全部协议</button>
+    </div>
     <div id="links"><p class="muted">正在检测服务器公网地址…</p></div>
+    <div id="subscriptions-wrap" hidden>
+      <div class="sub-head"><h2>Clash Verge 订阅链接</h2><span class="muted">含 VLESS / Hysteria 2 / TUIC v5 / AnyTLS（可直接在 Clash Verge Rev 中导入更新）</span></div>
+      <div id="subscriptions"></div>
+    </div>
   </section>
 
   <section class="grid two">

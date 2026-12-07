@@ -181,6 +181,7 @@ func Init(d Dir, name string, ports InitPorts) (Config, string, error) {
 		TLSSNI:            DefaultTLSSNI,
 		PanelPort:         ports.PanelPort,
 		PanelPath:         randomToken(9),
+		SubToken:          randomToken(24),
 		OutboundIP:        "ipv4",
 	}
 	password := randomToken(12)
@@ -335,6 +336,10 @@ func EnsureMultiProtocolIdentity(d Dir, c *Config) (bool, error) {
 
 	if strings.TrimSpace(c.TLSSNI) == "" {
 		c.TLSSNI = DefaultTLSSNI
+		changed = true
+	}
+	if strings.TrimSpace(c.SubToken) == "" {
+		c.SubToken = randomToken(24)
 		changed = true
 	}
 	if !certMatchesSNI(d, c.EffectiveTLSSNI()) {

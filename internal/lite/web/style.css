@@ -31,5 +31,6 @@ section.card{margin-bottom:16px}
 .link .tag{font-size:12px;padding:2px 8px;border-radius:6px;background:var(--accent-soft);color:var(--accent);white-space:nowrap}
 .link code{font-family:var(--mono);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--muted)}
 .link .buttons{display:flex;gap:6px}.qr{grid-column:1/-1;justify-self:center;background:#fff;padding:8px;border-radius:8px;max-width:260px;width:100%}
+.sub-head{margin:16px 0 10px;padding-top:14px;border-top:1px solid var(--line);display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
 .logs{margin:0;max-height:300px;overflow:auto;font:12px/1.5 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;color:var(--muted)}
 @media (max-width:760px){.stats{grid-template-columns:repeat(2,minmax(0,1fr))}.two,.form{grid-template-columns:1fr}.link{grid-template-columns:1fr}.link .buttons{justify-content:flex-start}}

@@ -153,9 +153,24 @@ func printLinksWith(c lite.Config, id lite.Identity, v4, v6 string) error {
 	if len(links) == 0 {
 		return errors.New("未检测到公网地址，请在管理面板设置中填写自定义分享地址")
 	}
+	fmt.Println("\n================ 全部协议分享链接（可直接整段一次复制） ================")
 	for _, l := range links {
-		fmt.Printf("\n【%s 分享链接】\n%s\n", l.Label, l.URL)
+		fmt.Println(l.URL)
 	}
+	fmt.Println("\n================ Clash Verge 订阅链接（含 VLESS / Hy2 / TUIC / AnyTLS） ================")
+	subs := lite.ClashSubURLs(c, v4, v6)
+	if len(subs) == 0 {
+		if !lite.HasClashProxies(c) {
+			fmt.Println("当前未启用 VLESS / Hysteria 2 / TUIC v5 / AnyTLS，暂未生成 Clash Verge 订阅。")
+		} else {
+			fmt.Println("未检测到可用订阅地址（请检查管理面板端口与订阅令牌配置）。")
+		}
+		return nil
+	}
+	for _, s := range subs {
+		fmt.Println(s.URL)
+	}
+	fmt.Println("说明：以上订阅支持 Clash Verge Rev 直接导入（无需手动放行自签名证书；如需 HTTPS 可将 http:// 改为 https://；txwarp:// 请使用官方客户端导入上方分享链接）")
 	return nil
 }
 

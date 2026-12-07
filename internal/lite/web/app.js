@@ -1,6 +1,6 @@
 'use strict';
 const $ = id => document.getElementById(id);
-let prev = null, polling = null;
+let prev = null, polling = null, latestLinks = [];
 
 function el(tag, text, cls) { const e = document.createElement(tag); if (text !== undefined) e.textContent = text; if (cls) e.className = cls; return e; }
 function bytes(n) { n = Math.max(0, Number(n) || 0); const u = ['B', 'KB', 'MB', 'GB', 'TB']; let i = 0; while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; } return n.toFixed(i ? 1 : 0) + ' ' + u[i]; }
@@ -18,7 +18,7 @@ async function api(path, body) {
 }
 
 function showLogin() { clearInterval(polling); polling = null; $('app').hidden = true; $('login').hidden = false; $('password').focus(); }
-async function showApp() { $('login').hidden = true; $('app').hidden = false; await Promise.all([refreshStatus(), loadLinks(), loadSettings(), loadLogs()]); clearInterval(polling); polling = setInterval(() => refreshStatus().catch(() => {}), 3000); }
+async function showApp() { $('login').hidden = true; $('app').hidden = false; await Promise.all([refreshStatus(), loadLinks(), loadSubscriptions(), loadSettings(), loadLogs()]); clearInterval(polling); polling = setInterval(() => refreshStatus().catch(() => {}), 3000); }
 
 async function refreshStatus() {
   const s = await api('status');
@@ -49,6 +49,8 @@ async function refreshStatus() {
 
 async function loadLinks() {
   const links = await api('links');
+  latestLinks = links;
+  $('copy-all-links').hidden = !links.length;
   if (!links.length) { $('links').replaceChildren(el('p', '未检测到公网地址，请在服务设置中填写自定义分享地址。', 'muted')); return; }
   $('links').replaceChildren(...links.map((l, i) => {
     const row = el('div', undefined, 'link'), code = el('code', l.url), buttons = el('div', undefined, 'buttons');
@@ -58,6 +60,22 @@ async function loadLinks() {
     copy.onclick = async () => { try { await navigator.clipboard.writeText(l.url); notice('已复制 ' + l.label + ' 分享链接'); } catch { prompt('请复制以下分享链接：', l.url); } };
     qr.onclick = () => { const old = row.querySelector('img'); if (old) { old.remove(); return; } const img = el('img', undefined, 'qr'); img.alt = l.label + ' 二维码'; img.src = 'api/qr?i=' + i + '&t=' + Date.now(); row.append(img); };
     buttons.append(copy, qr); row.append(el('span', l.label, 'tag'), code, buttons); return row;
+  }));
+}
+
+async function loadSubscriptions() {
+  const subs = await api('subscriptions');
+  const wrap = $('subscriptions-wrap');
+  if (!subs.length) { wrap.hidden = true; $('subscriptions').replaceChildren(); return; }
+  wrap.hidden = false;
+  $('subscriptions').replaceChildren(...subs.map((s, i) => {
+    const row = el('div', undefined, 'link'), code = el('code', s.url), buttons = el('div', undefined, 'buttons');
+    code.title = s.url;
+    const copy = el('button', '复制订阅'), qr = el('button', '二维码');
+    copy.type = qr.type = 'button';
+    copy.onclick = async () => { try { await navigator.clipboard.writeText(s.url); notice('已复制 ' + s.label); } catch { prompt('请复制以下 Clash Verge 订阅链接：', s.url); } };
+    qr.onclick = () => { const old = row.querySelector('img'); if (old) { old.remove(); return; } const img = el('img', undefined, 'qr'); img.alt = s.label + ' 二维码'; img.src = 'api/qr?sub=' + i + '&t=' + Date.now(); row.append(img); };
+    buttons.append(copy, qr); row.append(el('span', s.label, 'tag'), code, buttons); return row;
   }));
 }
 
@@ -87,8 +105,8 @@ async function loadLogs() { const lines = await api('logs'); $('logs').textConte
 
 async function afterChange(result) {
   notice(result.message || '已保存');
-  if (result.restart) { $('state-dot').className = 'dot bad'; setTimeout(() => { prev = null; Promise.all([refreshStatus(), loadLinks(), loadSettings()]).catch(e => notice('服务重启中，请稍后刷新页面：' + e.message, true)); }, 4000); }
-  else await Promise.all([loadLinks(), loadSettings()]);
+  if (result.restart) { $('state-dot').className = 'dot bad'; setTimeout(() => { prev = null; Promise.all([refreshStatus(), loadLinks(), loadSubscriptions(), loadSettings()]).catch(e => notice('服务重启中，请稍后刷新页面：' + e.message, true)); }, 4000); }
+  else await Promise.all([loadLinks(), loadSubscriptions(), loadSettings()]);
 }
 async function guard(button, fn) { button.disabled = true; try { await fn(); } catch (e) { notice(e.message, true); } finally { button.disabled = false; } }
 
@@ -121,6 +139,12 @@ $('password-form').onsubmit = e => { e.preventDefault(); const f = e.target; gua
 $('reset-token').onclick = e => { if (!confirm('重置全部协议密钥后，原有分享链接将立即失效，客户端需重新导入新链接。是否确认重置？')) return; guard(e.target, async () => afterChange(await api('token/reset', {}))); };
 $('reset-traffic').onclick = e => { if (!confirm('是否确认清零累计流量统计数据？')) return; guard(e.target, async () => { notice((await api('traffic/reset', {})).message); prev = null; await refreshStatus(); }); };
 $('restart').onclick = e => { if (!confirm('是否确认重启服务？现有连接将短暂中断。')) return; guard(e.target, async () => afterChange(await api('restart', {}))); };
+$('copy-all-links').onclick = async () => {
+  if (!latestLinks.length) return;
+  const text = latestLinks.map(l => l.url).join('\n');
+  try { await navigator.clipboard.writeText(text); notice('已一次复制全部 ' + latestLinks.length + ' 条协议分享链接'); }
+  catch { prompt('请复制以下全部协议分享链接：', text); }
+};
 $('refresh-logs').onclick = e => guard(e.target, loadLogs);
 $('logout').onclick = async () => { try { await api('logout', {}); } catch {} showLogin(); };
 

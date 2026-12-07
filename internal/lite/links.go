@@ -21,28 +21,41 @@ type ShareLink struct {
 	URL      string `json:"url"`
 }
 
-// Links 为每个已启用协议与公网出口（或自定义域名）生成标准兼容分享链接。
-func Links(c Config, id Identity, v4, v6 string) []ShareLink {
-	type entry struct{ label, host string }
-	var hosts []entry
+type hostEntry struct {
+	label string
+	host  string
+}
+
+func shareHosts(c Config, v4, v6 string) []hostEntry {
+	var hosts []hostEntry
 	if len(c.Hosts) > 0 {
 		for _, h := range c.Hosts {
-			hosts = append(hosts, entry{"自定义 · " + h, h})
+			hosts = append(hosts, hostEntry{"自定义 · " + h, h})
 		}
-	} else {
-		if v4 != "" && c.Inbound != "ipv6" {
-			hosts = append(hosts, entry{"IPv4", v4})
-		}
-		if v6 != "" && c.Inbound != "ipv4" {
-			hosts = append(hosts, entry{"IPv6", v6})
-		}
+		return hosts
 	}
+	if v4 != "" && c.Inbound != "ipv6" {
+		hosts = append(hosts, hostEntry{"IPv4", v4})
+	}
+	if v6 != "" && c.Inbound != "ipv4" {
+		hosts = append(hosts, hostEntry{"IPv6", v6})
+	}
+	return hosts
+}
+
+func formatNodeName(base, hLabel, protoSuffix string, hostCount int, customHosts bool) string {
+	if hostCount > 1 && !customHosts {
+		return base + " " + hLabel + " " + protoSuffix
+	}
+	return base + " " + protoSuffix
+}
+
+// Links 为每个已启用协议与公网出口（或自定义域名）生成标准兼容分享链接。
+func Links(c Config, id Identity, v4, v6 string) []ShareLink {
+	hosts := shareHosts(c, v4, v6)
 	out := []ShareLink{}
 	nodeName := func(base, hLabel, protoSuffix string) string {
-		if len(hosts) > 1 && len(c.Hosts) == 0 {
-			return base + " " + hLabel + " " + protoSuffix
-		}
-		return base + " " + protoSuffix
+		return formatNodeName(base, hLabel, protoSuffix, len(hosts), len(c.Hosts) > 0)
 	}
 
 	// 1. TXWarp（独立 TCP 端口）
