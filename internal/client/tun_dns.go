@@ -34,6 +34,30 @@ type revDNSEntry struct {
 	expires time.Time
 }
 
+// ProbeIPv6Egress 验证服务端出站至指定 IPv6 目标（target）是否真实放行连通（兼容 sync TXWarp 与 0-RTT 协议）。
+func (m *Mux) ProbeIPv6Egress(ctx context.Context, target string) bool {
+	t, e := m.OpenTCP(ctx, target)
+	if e != nil {
+		return false
+	}
+	if m.IsWarp() {
+		_ = t.Close()
+		return true
+	}
+	defer t.Close()
+	if dl, ok := ctx.Deadline(); ok {
+		_ = t.SetDeadline(dl)
+	} else {
+		_ = t.SetDeadline(time.Now().Add(3 * time.Second))
+	}
+	if _, e := io.WriteString(t, "HEAD / HTTP/1.0\r\nHost: one.one.one.one\r\nConnection: close\r\n\r\n"); e != nil {
+		return false
+	}
+	var b [1]byte
+	n, _ := t.Read(b[:])
+	return n > 0
+}
+
 // A virtual IPv6 adapter does not prove that the remote node has IPv6 egress.
 // A conservative result also avoids returning unusable AAAA/HTTPS IP hints.
 func (m *Mux) ProbeTUNIPv6(ctx context.Context) bool {
@@ -42,11 +66,7 @@ func (m *Mux) ProbeTUNIPv6(ctx context.Context) bool {
 	results := make(chan bool, 2)
 	for _, target := range []string{"[2606:4700:4700::1111]:443", "[2001:4860:4860::8888]:443"} {
 		go func(target string) {
-			t, e := m.OpenTCP(ctx, target)
-			if e == nil {
-				t.Close()
-			}
-			results <- e == nil
+			results <- m.ProbeIPv6Egress(ctx, target)
 		}(target)
 	}
 	valid := true
@@ -269,8 +289,9 @@ func (p *Proxy) exchangeDNS(ctx context.Context, query []byte) []byte {
 	if e != nil {
 		return nil
 	}
-	// 始终拦截 SVCB/HTTPS (Type 64/65) 记录以屏蔽 HTTP/3 (h3/QUIC) 提示，让浏览器零等待直接走纯 TCP；非 IPv6 出口同时拦截 AAAA。
-	if q.Type == dnsmessage.Type(64) || q.Type == dnsmessage.Type(65) || (!p.TUNIPv6.Load() && q.Type == dnsmessage.TypeAAAA) {
+	// 纯 TCP 协议屏蔽 SVCB/HTTPS (Type 64/65) 以引导直走 TCP；支持原生 UDP 的协议放行以支持 HTTP/3；非 IPv6 出口同时拦截 AAAA。
+	blockSVCB := p.Mux == nil || !p.Mux.SupportsUDP()
+	if (blockSVCB && (q.Type == dnsmessage.Type(64) || q.Type == dnsmessage.Type(65))) || (!p.TUNIPv6.Load() && q.Type == dnsmessage.TypeAAAA) {
 		return dnsAnswer(h, q, dnsmessage.RCodeSuccess)
 	}
 	if cached := p.lookupDNSCache(h, q); cached != nil {
@@ -524,8 +545,9 @@ func (p *Proxy) exchangeDNSWith(ctx context.Context, query []byte, resolve func(
 	if e != nil {
 		return nil
 	}
-	// 始终拦截 SVCB/HTTPS (Type 64/65) 记录以屏蔽 HTTP/3 (h3/QUIC) 提示，让浏览器零等待直接走纯 TCP；非 IPv6 出口同时拦截 AAAA。
-	if q.Type == dnsmessage.Type(64) || q.Type == dnsmessage.Type(65) || (!p.TUNIPv6.Load() && q.Type == dnsmessage.TypeAAAA) {
+	// 纯 TCP 协议屏蔽 SVCB/HTTPS (Type 64/65) 以引导直走 TCP；支持原生 UDP 的协议放行以支持 HTTP/3；非 IPv6 出口同时拦截 AAAA。
+	blockSVCB := p.Mux == nil || !p.Mux.SupportsUDP()
+	if (blockSVCB && (q.Type == dnsmessage.Type(64) || q.Type == dnsmessage.Type(65))) || (!p.TUNIPv6.Load() && q.Type == dnsmessage.TypeAAAA) {
 		return dnsAnswer(h, q, dnsmessage.RCodeSuccess)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -555,7 +577,7 @@ func (p *Proxy) exchangeDNSWith(ctx context.Context, query []byte, resolve func(
 		p.dnsPreferred.Store(uint32(index))
 		return answer
 	}
-	flowFrom(ctx).event("tun_dns_failed", map[string]any{"query_type": uint16(q.Type), "transport": "h2_tcp"})
+	flowFrom(ctx).event("tun_dns_failed", map[string]any{"query_type": uint16(q.Type), "transport": "proxy_tcp"})
 	return dnsAnswer(h, q, dnsmessage.RCodeServerFailure)
 }
 
@@ -622,7 +644,7 @@ func (p *Proxy) dnsTCP(ctx context.Context) *Tunnel {
 			}
 		}
 	}()
-	stream := &Tunnel{Reader: a, Writer: a, close: func() error { stop(); cancel(); b.Close(); return a.Close() }, closeWrite: func() error { return nil }, setDeadline: a.SetDeadline, transport: "h2_dns"}
+	stream := &Tunnel{Reader: a, Writer: a, close: func() error { stop(); cancel(); b.Close(); return a.Close() }, closeWrite: func() error { return nil }, setDeadline: a.SetDeadline, transport: "proxy_dns"}
 	flowFrom(ctx).openedOn(stream)
 	return stream
 }
@@ -637,7 +659,7 @@ type dnsPackets struct {
 
 func (p *Proxy) dnsUDP(ctx context.Context) *dnsPackets {
 	live, cancel := context.WithCancel(ctx)
-	flowFrom(ctx).openedOn(&Tunnel{transport: "h2_dns"})
+	flowFrom(ctx).openedOn(&Tunnel{transport: "proxy_dns"})
 	return &dnsPackets{live, cancel, p, make(chan []byte, 64), make(chan struct{}, 64)}
 }
 func (d *dnsPackets) Send(packet []byte) error {

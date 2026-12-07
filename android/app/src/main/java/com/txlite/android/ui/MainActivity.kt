@@ -136,7 +136,7 @@ class MainActivity : ComponentActivity() {
                         onQrResult = callback
                         val opts = ScanOptions().apply {
                             setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                            setPrompt("请对准服务器管理面板中的 txwarp://、txlite:// 或 vless:// 二维码")
+                            setPrompt("请对准服务器管理面板中的 txwarp://、vless://、hysteria2://、tuic:// 或 anytls:// 二维码")
                             setBeepEnabled(false)
                             setOrientationLocked(false)
                         }
@@ -173,6 +173,7 @@ private fun TxliteRootApp(
 
     var activeTab by remember { mutableIntStateOf(0) }
     var status by remember { mutableStateOf(EngineStatus()) }
+    var statusReady by remember { mutableStateOf(false) }
     var servers by remember { mutableStateOf<List<ServerItem>>(emptyList()) }
     var selectedId by remember { mutableStateOf("") }
     var probes by remember { mutableStateOf<Map<String, ProbeResultItem>>(emptyMap()) }
@@ -206,6 +207,7 @@ private fun TxliteRootApp(
             runCatching { CoreBridge.status() to CoreBridge.servers() }.getOrNull()
         } ?: return
         status = pair.first
+        statusReady = true
         servers = pair.second
         if (servers.none { it.id == selectedId }) {
             selectedId = status.selectedId.takeIf { id -> servers.any { it.id == id } }
@@ -296,7 +298,7 @@ private fun TxliteRootApp(
                         scope.launch(Dispatchers.IO) { runCatching { CoreBridge.selectServer(id) } }
                     },
                     onToggleConnect = {
-                        if (vpnEvent.running || vpnEvent.connecting || status.connected) {
+                        if (vpnEvent.running || vpnEvent.connecting || status.connected || status.connectionState == "connecting") {
                             onStopVpn()
                         } else if (selectedId.isNotEmpty()) {
                             scope.launch {
@@ -420,6 +422,7 @@ private fun TxliteRootApp(
 
                 3 -> SettingsScreen(
                     status = status,
+                    statusReady = statusReady,
                     connected = vpnEvent.running || vpnEvent.connecting || status.connected,
                     onToggleDirectPreset = { presetId, enabled ->
                         scope.launch {

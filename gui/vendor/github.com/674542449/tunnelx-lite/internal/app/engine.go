@@ -318,8 +318,8 @@ func (e *Engine) Status() map[string]any {
 		s["upload_rate"], s["download_rate"] = e.upRate, e.downRate
 		s["active"] = e.mux.Stats.Active.Load()
 		s["connected_at"] = e.connectedAt.Unix()
-		s["ech"] = e.mux.LastECH.Load()
 		s["transport"] = e.mux.ActiveTransport()
+		s["udp_supported"] = e.mux.SupportsUDP()
 		s["logging"] = e.mux.LoggingStatus()
 	}
 	return s

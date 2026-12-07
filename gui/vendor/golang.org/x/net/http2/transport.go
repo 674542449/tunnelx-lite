@@ -45,7 +45,7 @@ const (
 	// transportDefaultStreamFlow is how many stream-level flow
 	// control tokens we announce to the peer, and how many bytes
 	// we buffer per stream.
-	transportDefaultStreamFlow = 16 << 20
+	transportDefaultStreamFlow = 4 << 20
 
 	defaultUserAgent = "Go-http-client/2.0"
 
@@ -501,12 +501,12 @@ func (t *Transport) newClientConn(c net.Conn, singleUse bool, internalStateHook 
 
 	// TODO: adjust this writer size to account for frame size +
 	// MTU + crypto/tls record padding.
-	cc.bw = bufio.NewWriterSize(stickyErrWriter{
+	cc.bw = bufio.NewWriter(stickyErrWriter{
 		conn:    c,
 		timeout: conf.WriteByteTimeout,
 		err:     &cc.werr,
-	}, 64<<10)
-	cc.br = bufio.NewReaderSize(c, 64<<10)
+	})
+	cc.br = bufio.NewReader(c)
 	cc.fr = NewFramer(cc.bw, cc.br)
 	cc.fr.SetMaxReadFrameSize(conf.MaxReadFrameSize)
 	if t.CountError != nil {
@@ -1699,7 +1699,7 @@ func (cc *ClientConn) writeHeader(name, value string) {
 	if VerboseLogs {
 		log.Printf("http2: Transport encoding header %q = %q", name, value)
 	}
-	cc.henc.WriteField(hpack.HeaderField{Name: name, Value: value, Sensitive: name == "authorization" || name == "proxy-authorization"})
+	cc.henc.WriteField(hpack.HeaderField{Name: name, Value: value})
 }
 
 type resAndError struct {

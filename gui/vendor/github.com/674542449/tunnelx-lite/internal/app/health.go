@@ -5,49 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/674542449/tunnelx-lite/internal/client"
-	"io"
 	"runtime"
 	"time"
 )
 
 func probeHealth(ctx context.Context, m *client.Mux) string {
-	if m.IsWarp() {
-		if _, err := m.CheckWarpHealth(ctx); err != nil {
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				return "timeout"
-			}
-			return "network_or_tls"
-		}
-		return ""
-	}
-	if m.IsVLESS() {
-		if _, err := m.ProbeVLESS(ctx); err != nil {
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				return "timeout"
-			}
-			return "network_or_tls"
-		}
-		return ""
-	}
-	r, err := m.PublicGET(ctx)
-	if err != nil {
+	if _, err := m.CheckHealth(ctx); err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return "timeout"
 		}
 		return "network_or_tls"
-	}
-	defer r.Body.Close()
-	if r.StatusCode != 200 {
-		return "http_status"
-	}
-	if !m.LastECH.Load() {
-		return "ech_rejected"
-	}
-	if _, err = io.Copy(io.Discard, io.LimitReader(r.Body, 8192)); err != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return "timeout"
-		}
-		return "response_read"
 	}
 	return ""
 }
@@ -151,11 +118,14 @@ func (e *Engine) startHealth(ctx context.Context, m *client.Mux) <-chan struct{}
 			first = false
 			if p != nil {
 				probeBase := client.WithHealthProbeScope(ctx)
-				gwCtx, gwCancel := context.WithTimeout(probeBase, timeout)
-				gwKind := probeHealth(gwCtx, m)
-				gwCancel()
-				if ctx.Err() != nil {
-					return
+				var gwKind string
+				if !isFirst {
+					gwCtx, gwCancel := context.WithTimeout(probeBase, timeout)
+					gwKind = probeHealth(gwCtx, m)
+					gwCancel()
+					if ctx.Err() != nil {
+						return
+					}
 				}
 				var kinds [3]string
 				kinds[0] = gwKind
@@ -240,7 +210,7 @@ func safeStage(s string) string {
 }
 func safeHealthKind(s string) string {
 	switch s {
-	case "", "timeout", "network_or_tls", "http_status", "ech_rejected", "response_read", "gateway_unavailable", "dns_unavailable", "egress_unavailable", "dns_resolution", "dns_no_address", "egress_https":
+	case "", "timeout", "network_or_tls", "gateway_unavailable", "dns_unavailable", "egress_unavailable", "dns_resolution", "dns_no_address", "egress_https":
 		return s
 	}
 	return "unknown"
@@ -252,13 +222,13 @@ func (e *Engine) DiagnosticsReport() (string, error) {
 	health.Gateway.ErrorKind = safeHealthKind(health.Gateway.ErrorKind)
 	health.DNS.ErrorKind = safeHealthKind(health.DNS.ErrorKind)
 	health.Egress.ErrorKind = safeHealthKind(health.Egress.ErrorKind)
-	report := map[string]any{"report_version": 1, "client_version": Version, "platform": runtime.GOOS, "generated_at": time.Now().UTC().Format(time.RFC3339), "transport": "tcp", "connection_state": s["connection_state"], "connection_stage": safeStage(s["connection_stage"].(string)), "health": health, "health_scope": "gateway_tls_ech_only", "system_proxy_saved": s["system_proxy"], "redaction": "Keys, server addresses, paths and browsing history are excluded."}
+	report := map[string]any{"report_version": 1, "client_version": Version, "platform": runtime.GOOS, "generated_at": time.Now().UTC().Format(time.RFC3339), "connection_state": s["connection_state"], "connection_stage": safeStage(s["connection_stage"].(string)), "health": health, "health_scope": "gateway_dns_https_probes", "system_proxy_saved": s["system_proxy"], "redaction": "Keys, server addresses, paths and browsing history are excluded."}
 	report["transport_preference"] = s["transport_preference"]
 	report["proxy_mode"] = s["preferences"].(Preferences).ProxyMode
 	report["tun_enabled"] = s["tun_enabled"]
 	report["tun_active"] = s["tun_active"]
 	report["dns_override"] = s["dns_override"]
-	for _, key := range []string{"upload", "download", "active", "h2_streams", "connected_at", "ech", "transport"} {
+	for _, key := range []string{"upload", "download", "active", "connected_at", "transport", "udp_supported"} {
 		if v, ok := s[key]; ok {
 			report[key] = v
 		}

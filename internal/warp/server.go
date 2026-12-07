@@ -42,6 +42,8 @@ type ServerConfig struct {
 	Uploaded      *atomic.Int64
 	Downloaded    *atomic.Int64
 	Limiter       WaitLimiter
+	UpLimiter     WaitLimiter
+	DownLimiter   WaitLimiter
 }
 
 // Server 处理同端口分流识别出的 TXWarp 客户端连接并转发纯 TCP 流。
@@ -81,6 +83,12 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 	if cfg.MaxStreams <= 0 {
 		cfg.MaxStreams = 2048
+	}
+	if cfg.UpLimiter == nil {
+		cfg.UpLimiter = cfg.Limiter
+	}
+	if cfg.DownLimiter == nil {
+		cfg.DownLimiter = cfg.Limiter
 	}
 	return &Server{
 		cfg:       cfg,
@@ -183,7 +191,7 @@ func (s *Server) serveTCP(ctx context.Context, st *Stream, waitAck bool) {
 
 	dialCtx, cancel := context.WithTimeout(ctx, s.cfg.DialTimeout)
 	ips, status := s.cfg.Dialer.ResolveTarget(dialCtx, host, target)
-	if status != 0 {
+	if status != 0 || len(ips) == 0 {
 		cancel()
 		if waitAck {
 			code := OpenStatusBadGateway
@@ -243,8 +251,8 @@ func (s *Server) serveTCP(ctx context.Context, st *Stream, waitAck bool) {
 			n, rerr := st.Read(buf)
 			if n > 0 {
 				lastActive.Store(time.Now().UnixNano())
-				if s.cfg.Limiter != nil {
-					if werr := s.cfg.Limiter.Wait(ctx, n); werr != nil {
+				if s.cfg.UpLimiter != nil {
+					if werr := s.cfg.UpLimiter.Wait(ctx, n); werr != nil {
 						copyErr = werr
 						break
 					}
@@ -289,8 +297,8 @@ func (s *Server) serveTCP(ctx context.Context, st *Stream, waitAck bool) {
 		n, rerr := upstream.Read(buf)
 		if n > 0 {
 			lastActive.Store(time.Now().UnixNano())
-			if s.cfg.Limiter != nil {
-				if werr := s.cfg.Limiter.Wait(ctx, n); werr != nil {
+			if s.cfg.DownLimiter != nil {
+				if werr := s.cfg.DownLimiter.Wait(ctx, n); werr != nil {
 					downErr = werr
 					break
 				}

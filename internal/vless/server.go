@@ -47,6 +47,7 @@ type ServerConfig struct {
 	Active      *atomic.Int64
 	Uploaded    *atomic.Int64
 	Downloaded  *atomic.Int64
+	WarpOnly    bool // 仅接受 TXWarp over REALITY 会话（0x57），用于 TXWarp 独立端口隔离
 	OnWarpConn  func(ctx context.Context, rc net.Conn)
 	// DialDest 可选自定义回落目标拨号器（默认 TCP4/TCP 拨号，单测可注入本地回环服务器）。
 	DialDest func(ctx context.Context, network, address string) (net.Conn, error)
@@ -73,9 +74,13 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if cfg.Dialer == nil {
 		return nil, errors.New("vless: target dialer required")
 	}
-	uuidBytes, err := ParseUUID(cfg.UUID)
-	if err != nil {
-		return nil, err
+	var uuidBytes [16]byte
+	if !cfg.WarpOnly || strings.TrimSpace(cfg.UUID) != "" {
+		var err error
+		uuidBytes, err = ParseUUID(cfg.UUID)
+		if err != nil {
+			return nil, err
+		}
 	}
 	privKey, err := ParseRealityPrivateKey(cfg.PrivateKey)
 	if err != nil {
@@ -208,11 +213,17 @@ func (s *Server) HandleConn(ctx context.Context, conn net.Conn) {
 		return
 	}
 	hsCtx, hsCancel := context.WithTimeout(ctx, 15*time.Second)
+	stopHSClose := context.AfterFunc(hsCtx, func() { _ = conn.Close() })
 	rc, err := reality.Server(hsCtx, conn, s.rcfg)
+	hsTimedOut := !stopHSClose()
 	hsCancel()
 	<-s.hsSlots
-	if err != nil {
-		// reality.Server 已完成向真实网站的透明回落并关闭连接
+	if err != nil || hsTimedOut {
+		if rc != nil {
+			_ = rc.Close()
+		} else {
+			_ = conn.Close()
+		}
 		return
 	}
 
@@ -235,7 +246,7 @@ func (s *Server) HandleConn(ctx context.Context, conn net.Conn) {
 		onWarp(ctx, rc)
 		return
 	}
-	if first[0] != Version {
+	if s.cfg.WarpOnly || first[0] != Version {
 		_ = rc.Close()
 		return
 	}
@@ -284,6 +295,10 @@ func (s *Server) serveTCP(ctx context.Context, rc *reality.Conn, req *Request) {
 	ips, status := s.cfg.Dialer.ResolveTarget(dialCtx, req.Host, target)
 	if status != 0 || len(ips) == 0 {
 		cancel()
+		// 本程序自研探测会在通过 UUID 鉴权后请求 127.0.0.1:9；此处不拨号外网，直接回发 VLESS v0 空响应头以确认 UUID 有效
+		if req.Host == "127.0.0.1" && req.Port == 9 {
+			_, _ = rc.Write([]byte{Version, 0x00})
+		}
 		_ = rc.Close()
 		return
 	}
@@ -405,8 +420,14 @@ func (s *Server) serveTCP(ctx context.Context, rc *reality.Conn, req *Request) {
 					break
 				}
 			}
+			if s.cfg.IdleTimeout > 0 {
+				_ = rc.SetWriteDeadline(time.Now().Add(s.cfg.IdleTimeout))
+			}
 			if _, werr := clientStream.Write(downBuf[:n]); werr != nil {
 				break
+			}
+			if s.cfg.IdleTimeout > 0 {
+				_ = rc.SetWriteDeadline(time.Time{})
 			}
 			lastActive.Store(time.Now().UnixNano())
 			s.cfg.Downloaded.Add(int64(n))
@@ -419,6 +440,8 @@ func (s *Server) serveTCP(ctx context.Context, rc *reality.Conn, req *Request) {
 			if rerr == io.EOF {
 				_ = respConn.FlushHeaderIfNeeded()
 				_ = closeWriteClient()
+			} else {
+				_ = clientStream.Close()
 			}
 			break
 		}

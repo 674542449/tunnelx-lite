@@ -126,7 +126,7 @@ func TestTUNDNSUsesH2TCPAndFiltersUnreachableIPv6(t *testing.T) {
 	if _, e = p.openTCP(context.Background(), "[2404:6800:400b:c015::bc]:443"); e != errTUNIPv6Unavailable || time.Since(before) > 100*time.Millisecond {
 		t.Fatal("IPv6 did not fail immediately", e)
 	}
-	if _, e = p.openUDP(context.Background(), "[2404:6800:400b:c015::bc]:443"); e != errTUNIPv6Unavailable {
+	if _, e = p.openUDP(context.Background(), "[2404:6800:400b:c015::bc]:443"); e != errUDPDisabled {
 		t.Fatal(e)
 	}
 }

@@ -11,10 +11,11 @@ const (
 	ifTypeSoftwareLoopback   uint32 = 24
 )
 
-// PhysicalUplink 描述本机物理出口网卡索引及是否检测到第三方代理虚拟网卡接管默认路由。
+// PhysicalUplink 描述本机物理出口网卡索引，以及是否检测到本程序自有 TUN（OwnTUN）或第三方代理虚拟网卡（ExternalTUN）接管系统默认/分流捕获路由。
 type PhysicalUplink struct {
 	IfIndexV4       uint32
 	IfIndexV6       uint32
+	OwnTUN          bool
 	ExternalTUN     bool
 	ExternalTUNName string
 }
@@ -39,6 +40,7 @@ var virtualAdapterKeywords = []string{
 	"wintun",
 	"wireguard",
 	"sing-tun",
+	"sing-box",
 	"singtun",
 	"singbox",
 	"clash",
@@ -56,7 +58,10 @@ var virtualAdapterKeywords = []string{
 	"tun2socks",
 	"hiddify",
 	"nekoray",
+	"xray",
 }
+
+const ifTypeTunnel = 131
 
 func isOwnTunnelAdapter(alias string) bool {
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(alias)), "tunnelx-")
@@ -66,16 +71,19 @@ func isVirtualAdapterName(alias, desc string, hardware bool, ifType uint32) bool
 	if isOwnTunnelAdapter(alias) {
 		return true
 	}
-	if hardware {
-		return false
-	}
-	if ifType == ifTypeSoftwareLoopback {
+	if ifType == ifTypeSoftwareLoopback || ifType == ifTypeTunnel {
 		return true
 	}
 	text := strings.ToLower(alias + " " + desc)
-	return slices.ContainsFunc(virtualAdapterKeywords, func(kw string) bool {
+	if slices.ContainsFunc(virtualAdapterKeywords, func(kw string) bool {
 		return strings.Contains(text, kw)
-	})
+	}) {
+		return true
+	}
+	if hardware {
+		return false
+	}
+	return false
 }
 
 func adapterDisplayName(iface uplinkIface) string {
@@ -99,7 +107,12 @@ func selectPhysicalUplink(ifaces map[uint32]uplinkIface, routes []uplinkRoute) P
 				continue
 			}
 			iface, ok := ifaces[r.IfIndex]
-			if !ok || !iface.OperUp || isOwnTunnelAdapter(iface.Alias) {
+			if !ok || !iface.OperUp {
+				continue
+			}
+			if isOwnTunnelAdapter(iface.Alias) {
+				// 仅记录本程序自有 TUN 处于激活状态（用于直连 DoH 绕过），不计入第三方虚拟网卡冲突检测。
+				out.OwnTUN = true
 				continue
 			}
 			virt := isVirtualAdapterName(iface.Alias, iface.Description, iface.Hardware, iface.IfType)

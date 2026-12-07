@@ -54,7 +54,21 @@ func (u *UI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/api/status" && r.Method == "GET" {
 		s := &u.Mux.Stats
-		json.NewEncoder(w).Encode(map[string]any{"server": u.Mux.Config.ServerIP, "name": u.Mux.Config.ServerName, "mode": u.Mux.Mode(), "tcp_carrier": u.Mux.LastTCP.Load(), "privacy": u.Mux.Config.Privacy, "ech": u.Mux.LastECH.Load(), "system_proxy": u.Proxy.Enabled(), "socks": u.Mux.Config.SOCKSListen, "http": u.Mux.Config.HTTPListen, "active": s.Active.Load(), "uploaded": s.Uploaded.Load(), "downloaded": s.Downloaded.Load(), "udp_dropped": s.UDPDropped.Load(), "h2_streams": s.H2Streams.Load(), "logging": u.Mux.LoggingStatus(), "client_version": "v0.4.0", "h2_retries": s.H2Retries.Load()})
+		json.NewEncoder(w).Encode(map[string]any{
+			"server":        u.Mux.Config.ServerIP,
+			"name":          u.Mux.Config.ServerName,
+			"mode":          u.Mux.Mode(),
+			"udp_supported": u.Mux.SupportsUDP(),
+			"system_proxy":  u.Proxy.Enabled(),
+			"socks":         u.Mux.Config.SOCKSListen,
+			"http":          u.Mux.Config.HTTPListen,
+			"active":        s.Active.Load(),
+			"uploaded":      s.Uploaded.Load(),
+			"downloaded":    s.Downloaded.Load(),
+			"udp_streams":   s.UDPStreams.Load(),
+			"udp_dropped":   s.UDPDropped.Load(),
+			"logging":       u.Mux.LoggingStatus(),
+		})
 		return
 	}
 	if r.Method != "POST" || r.Header.Get("Origin") != "http://"+u.host || subtle.ConstantTimeCompare([]byte(r.Header.Get("X-CSRF-Token")), []byte(u.csrf)) != 1 {
@@ -70,20 +84,7 @@ func (u *UI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/api/probe":
 		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 		defer cancel()
-		if u.Mux.IsWarp() {
-			_, e = u.Mux.ProbeWarp(ctx)
-		} else {
-			var res *http.Response
-			res, e = u.Mux.PublicGET(ctx)
-			if e == nil {
-				io.Copy(io.Discard, io.LimitReader(res.Body, 8192))
-				res.Body.Close()
-				if res.StatusCode != 200 {
-					http.Error(w, "Public service check failed", 502)
-					return
-				}
-			}
-		}
+		_, e = u.Mux.Probe(ctx)
 	case "/api/exit":
 		if e = u.Proxy.Restore(); e == nil {
 			time.AfterFunc(300*time.Millisecond, u.Shutdown)

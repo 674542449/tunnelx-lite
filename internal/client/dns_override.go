@@ -438,7 +438,7 @@ func ResolveServerHost(ctx context.Context, host string) (string, error) {
 		if b.Question(q) == nil {
 			if query, qerr := b.Finish(); qerr == nil {
 				dohProxy := &Proxy{}
-				if uplink := DetectPhysicalUplink(); uplink.ExternalTUN && (uplink.IfIndexV4 != 0 || uplink.IfIndexV6 != 0) {
+				if uplink := DetectPhysicalUplink(); (uplink.ExternalTUN || uplink.OwnTUN) && (uplink.IfIndexV4 != 0 || uplink.IfIndexV6 != 0) {
 					dohProxy.SetUplink(uplink.IfIndexV4, uplink.IfIndexV6, nil)
 				}
 				dohCtx, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)

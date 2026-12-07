@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"sync"
 	"time"
 
 	"github.com/674542449/tunnelx-lite/internal/routing"
@@ -40,8 +41,7 @@ func localTarget(target string) bool {
 
 func (p *Proxy) directDialer(timeout time.Duration) *net.Dialer {
 	d := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
-	if p.TUN {
-		u := p.getUplink()
+	if u := p.getUplink(); u.ifV4 != 0 || u.ifV6 != 0 {
 		d.Control = uplinkControl(u.ifV4, u.ifV6)
 	}
 	return d
@@ -165,22 +165,103 @@ func (p *Proxy) openTCPWithHint(ctx context.Context, target, routeTarget string)
 	return t, nil
 }
 
-var errUDPDisabled = errors.New("UDP 已全局禁用")
+var errUDPDisabled = errors.New("当前协议不支持 UDP 转发")
 
 func (p *Proxy) openUDP(ctx context.Context, target string) (PacketTransport, error) {
+	host, port, err := net.SplitHostPort(target)
+	if err != nil || port == "" {
+		return nil, errors.New("invalid udp target")
+	}
+	if p.TUN && port == "53" {
+		return p.dnsUDP(ctx), nil
+	}
+	if !p.Mux.SupportsUDP() {
+		flowFrom(ctx).failure("udp_disabled", errUDPDisabled)
+		return nil, errUDPDisabled
+	}
+
+	routeTarget := target
 	if p.TUN {
-		if _, port, _ := net.SplitHostPort(target); port == "53" {
-			return p.dnsUDP(ctx), nil
-		}
-		if p.unsupportedIPv6(target) {
-			flowFrom(ctx).failure("tun_ipv6_unavailable", errTUNIPv6Unavailable)
-			return nil, errTUNIPv6Unavailable
+		if ip, err := netip.ParseAddr(host); err == nil {
+			if rev := p.lookupReverseDNS(ip); rev != "" {
+				routeTarget = net.JoinHostPort(rev, port)
+			}
 		}
 	}
-	// 无论绕过大陆（直连）还是全局代理、无论 TUN 还是普通代理，全面禁用非本地虚拟 DNS 的全部 UDP 流量。
-	p.Mux.Stats.UDPDropped.Add(1)
-	flowFrom(ctx).failure("udp_disabled", errUDPDisabled)
-	return nil, errUDPDisabled
+	d := p.route(ctx, routeTarget)
+	if d.Direct {
+		dialAddr := d.Address
+		if p.TUN {
+			if _, err := netip.ParseAddr(host); err == nil {
+				dialAddr = target
+			}
+		}
+		return p.dialDirectUDP(ctx, dialAddr)
+	}
+
+	proxyTarget := target
+	if routeTarget != "" && routeTarget != target {
+		proxyTarget = routeTarget
+	}
+	if (p.TUN && p.unsupportedIPv6(proxyTarget)) || (!p.TUN && isIPv6LiteralTarget(proxyTarget)) {
+		flowFrom(ctx).failure("tun_ipv6_unavailable", errTUNIPv6Unavailable)
+		return nil, errTUNIPv6Unavailable
+	}
+	return p.Mux.OpenUDP(ctx, proxyTarget)
+}
+
+func (p *Proxy) dialDirectUDP(ctx context.Context, addr string) (PacketTransport, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || port == "" {
+		return nil, errors.New("invalid direct udp address")
+	}
+	dialAddr := addr
+	if p.getDNSConfig().Enabled {
+		if _, ipErr := netip.ParseAddr(host); ipErr != nil {
+			r := p.getRouter()
+			if !routing.IsLocalDomain(host) && (r == nil || !r.IsLocalOrPrivateDomain(host)) {
+				if ips, lerr := p.LookupDomesticIPs(ctx, host); lerr == nil && len(ips) > 0 {
+					dialAddr = net.JoinHostPort(ips[0].String(), port)
+				}
+			}
+		}
+	}
+	c, err := p.directDialer(6*time.Second).DialContext(ctx, "udp", dialAddr)
+	if err != nil {
+		flowFrom(ctx).failure("direct_udp_dial", err)
+		return nil, err
+	}
+	return &directUDPConn{Conn: c}, nil
+}
+
+type directUDPConn struct {
+	net.Conn
+}
+
+var directUDPBufPool = sync.Pool{New: func() any { b := make([]byte, 65535); return &b }}
+
+func (d *directUDPConn) Send(b []byte) error {
+	_ = d.Conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	_, err := d.Conn.Write(b)
+	return err
+}
+
+func (d *directUDPConn) Receive(ctx context.Context) ([]byte, error) {
+	stop := context.AfterFunc(ctx, func() { _ = d.Conn.Close() })
+	defer stop()
+	bp := directUDPBufPool.Get().(*[]byte)
+	buf := *bp
+	defer directUDPBufPool.Put(bp)
+	for {
+		_ = d.Conn.SetReadDeadline(time.Now().Add(60 * time.Second))
+		n, err := d.Conn.Read(buf)
+		if n > 0 {
+			return append([]byte(nil), buf[:n]...), nil
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
 }
 
 var errTUNIPv6Unavailable = errors.New("节点 IPv6 出口不可用，使用 IPv4 连接")

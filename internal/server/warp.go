@@ -29,7 +29,7 @@ func (s *Server) warpConfigured() bool {
 	return s.Config.WarpPrivateKey != "" && len(s.Config.Tokens) > 0
 }
 
-// NewWarpServer 构建与当前 Server 共用端口、共享流量统计、并发槽与整机限速的自研 TXWarp 服务端。
+// NewWarpServer 构建独立运行且共享流量统计、并发槽与整机限速的自研 TXWarp 服务端。
 func (s *Server) NewWarpServer() (*warp.Server, error) {
 	if s.Config.WarpPrivateKey == "" {
 		return nil, errors.New("server: warp_private_key not configured")
@@ -55,14 +55,7 @@ func (s *Server) NewWarpServer() (*warp.Server, error) {
 		Uploaded:      &s.Uploaded,
 		Downloaded:    &s.Downloaded,
 		Limiter:       lim,
+		UpLimiter:     s.upLimit,
+		DownLimiter:   s.downLimit,
 	})
-}
-
-func isCleartextHTTPPrefix(b []byte) bool {
-	if len(b) < 4 {
-		return false
-	}
-	p4 := string(b[:4])
-	return p4 == "GET " || p4 == "POST" || p4 == "HEAD" || p4 == "PUT " ||
-		p4 == "DELE" || p4 == "OPTI" || p4 == "CONN" || p4 == "PRI "
 }

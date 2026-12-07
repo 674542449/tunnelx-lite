@@ -14,7 +14,7 @@ import (
 
 func TestControlAPIHostAndCSRF(t *testing.T) {
 	token := base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{71}, 32))
-	m, e := New(config.Client{ServerName: "proxy.test", ServerIP: "127.0.0.1", Port: 8443, Token: token})
+	m, e := New(config.Client{Protocol: "txwarp", ServerName: "proxy.test", ServerIP: "127.0.0.1", Port: 8443, Token: token, Transport: "warp", WarpPublicKey: token})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -33,7 +33,7 @@ func TestControlAPIHostAndCSRF(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			r := httptest.NewRequest("POST", "http://"+u.host+"/api/mode", strings.NewReader(`{"mode":"h2"}`))
+			r := httptest.NewRequest("POST", "http://"+u.host+"/api/mode", strings.NewReader(`{"mode":"txwarp"}`))
 			r.Host = c.host
 			r.Header.Set("Origin", c.origin)
 			r.Header.Set("X-CSRF-Token", c.csrf)
@@ -42,7 +42,7 @@ func TestControlAPIHostAndCSRF(t *testing.T) {
 			if w.Code != c.status {
 				t.Fatalf("status %d", w.Code)
 			}
-			if c.status == 403 && m.Mode() != "h2" {
+			if c.status == 403 && m.Mode() != "txwarp" {
 				t.Fatal("rejected request changed transport")
 			}
 		})

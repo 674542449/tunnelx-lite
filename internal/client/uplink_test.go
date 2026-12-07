@@ -38,7 +38,7 @@ func TestSelectPhysicalUplink(t *testing.T) {
 			{Family: uplinkFamilyIPv6, IfIndex: 11, PrefixLength: 0, Cost: 25},
 		}
 		got := selectPhysicalUplink(ifaces, routes)
-		if got.ExternalTUN || got.ExternalTUNName != "" || got.IfIndexV4 != 11 || got.IfIndexV6 != 11 {
+		if got.OwnTUN || got.ExternalTUN || got.ExternalTUNName != "" || got.IfIndexV4 != 11 || got.IfIndexV6 != 11 {
 			t.Fatalf("unexpected uplink: %+v", got)
 		}
 	})
@@ -87,8 +87,23 @@ func TestSelectPhysicalUplink(t *testing.T) {
 			{Family: uplinkFamilyIPv4, IfIndex: 11, PrefixLength: 0, Cost: 25},
 		}
 		got := selectPhysicalUplink(ifaces, routes)
-		if !got.ExternalTUN || got.ExternalTUNName != "Mihomo" || got.IfIndexV4 != 11 {
+		if !got.OwnTUN || !got.ExternalTUN || got.ExternalTUNName != "Mihomo" || got.IfIndexV4 != 11 {
 			t.Fatalf("expected own tunnelX and down NIC ignored while detecting Mihomo + ifIndex 11, got %+v", got)
+		}
+	})
+
+	t.Run("own-tunnelx-only", func(t *testing.T) {
+		ifaces := map[uint32]uplinkIface{
+			11: {Index: 11, Alias: "以太网", Description: "Realtek PCIe", OperUp: true, Hardware: true, IfType: 6},
+			12: {Index: 12, Alias: "tunnelX-f4534fed48b2", Description: "tun2socks Tunnel", OperUp: true, Hardware: false, IfType: 53},
+		}
+		routes := []uplinkRoute{
+			{Family: uplinkFamilyIPv4, IfIndex: 12, PrefixLength: 1, Cost: 2},
+			{Family: uplinkFamilyIPv4, IfIndex: 11, PrefixLength: 0, Cost: 16},
+		}
+		got := selectPhysicalUplink(ifaces, routes)
+		if !got.OwnTUN || got.ExternalTUN || got.ExternalTUNName != "" || got.IfIndexV4 != 11 {
+			t.Fatalf("expected OwnTUN=true without ExternalTUN conflict and IfIndexV4=11, got %+v", got)
 		}
 	})
 }

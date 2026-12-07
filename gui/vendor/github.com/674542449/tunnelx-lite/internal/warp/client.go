@@ -17,9 +17,10 @@ const (
 	defaultStripes         = 4
 	prewarmStripes         = 2
 	readIdleInterval       = 25 * time.Second
-	pingWaitTimeout        = 5 * time.Second
 	warpHappyEyeballsDelay = 1400 * time.Millisecond
 )
+
+var pingWaitTimeout = 5 * time.Second
 
 type warpDial struct {
 	done   chan struct{}
@@ -58,6 +59,8 @@ type Client struct {
 	growing    bool
 	closed     bool
 	closedCh   chan struct{}
+	runCtx     context.Context
+	runCancel  context.CancelFunc
 	dials      atomic.Int64
 }
 
@@ -100,12 +103,15 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	if stripes > 16 {
 		stripes = 16
 	}
+	runCtx, runCancel := context.WithCancel(context.Background())
 	c := &Client{
 		cfg:       cfg,
 		srvPub:    pub,
 		tokHash:   hashToken(cfg.Token),
 		maxStripe: stripes,
 		closedCh:  make(chan struct{}),
+		runCtx:    runCtx,
+		runCancel: runCancel,
 	}
 	go c.healthLoop()
 	return c, nil
@@ -125,7 +131,7 @@ func (c *Client) Prewarm() {
 	c.mu.Unlock()
 	for i := 0; i < want; i++ {
 		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), c.cfg.ConnectTimeout)
+			ctx, cancel := context.WithTimeout(c.runCtx, c.cfg.ConnectTimeout)
 			defer cancel()
 			sess, err := c.dialSession(ctx)
 			if err != nil {
@@ -178,8 +184,23 @@ func (c *Client) PingOrProbe(ctx context.Context) (time.Duration, error) {
 	}
 	c.mu.Unlock()
 
-	for _, s := range candidates {
-		rtt, err := s.Ping(ctx)
+	for i, s := range candidates {
+		perTimeout := pingWaitTimeout
+		if len(candidates) > 1 {
+			if rem := len(candidates) - i; rem > 1 {
+				if dl, ok := ctx.Deadline(); ok {
+					budget := time.Until(dl) / time.Duration(rem)
+					if budget > 400*time.Millisecond && budget < perTimeout {
+						perTimeout = budget
+					}
+				} else if perTimeout > 2*time.Second {
+					perTimeout = 2 * time.Second
+				}
+			}
+		}
+		pingCtx, cancel := context.WithTimeout(ctx, perTimeout)
+		rtt, err := s.Ping(pingCtx)
+		cancel()
 		if err == nil {
 			return rtt, nil
 		}
@@ -384,13 +405,17 @@ func (c *Client) pickSession(ctx context.Context) (*Session, error) {
 var errCarrierReset = errors.New("TXWarp carrier reset during dial")
 
 func (c *Client) growStripe(epoch uint64) {
-	ctx, cancel := context.WithTimeout(context.Background(), c.cfg.ConnectTimeout)
+	ctx, cancel := context.WithTimeout(c.runCtx, c.cfg.ConnectTimeout)
 	sess, err := c.dialSession(ctx)
 	cancel()
 
 	c.mu.Lock()
 	c.growing = false
 	if err != nil {
+		if !c.closed && c.epoch == epoch {
+			c.failStreak++
+			c.nextDialAt = time.Now().Add(warpDialBackoff(c.failStreak))
+		}
 		c.mu.Unlock()
 		return
 	}
@@ -605,6 +630,7 @@ func (c *Client) Close() error {
 		c.inflight.cancel()
 		c.inflight = nil
 	}
+	c.runCancel()
 	close(c.closedCh)
 	list := c.stripes
 	c.stripes = nil

@@ -49,6 +49,7 @@ type Proxy struct {
 	directDoHClient *http.Client
 	directDNSQuery  func(context.Context, string, []byte) ([]byte, error) // tests only
 	socks           net.Listener
+	httpLn          net.Listener
 	http            *http.Server
 	slots           chan struct{}
 	ctx             context.Context
@@ -105,12 +106,29 @@ func (p *Proxy) Start() error {
 		return e
 	}
 	p.socks = ln
+	p.httpLn = httpLn
 	p.http = &http.Server{Handler: p, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10, ConnContext: func(ctx context.Context, c net.Conn) context.Context {
 		return context.WithValue(ctx, ownerKey{}, processowner.Lookup(c.RemoteAddr(), c.LocalAddr()))
 	}}
 	go p.http.Serve(httpLn)
 	go p.accept()
 	return nil
+}
+
+// SOCKSAddr 返回实际绑定的本地 SOCKS5 监听地址。
+func (p *Proxy) SOCKSAddr() string {
+	if p.socks != nil {
+		return p.socks.Addr().String()
+	}
+	return p.Mux.Config.SOCKSListen
+}
+
+// HTTPAddr 返回实际绑定的本地 HTTP 代理监听地址。
+func (p *Proxy) HTTPAddr() string {
+	if p.httpLn != nil {
+		return p.httpLn.Addr().String()
+	}
+	return p.Mux.Config.HTTPListen
 }
 func (p *Proxy) track(c net.Conn, add bool) {
 	p.mu.Lock()
@@ -290,9 +308,8 @@ func (p *Proxy) socksConn(c net.Conn) {
 		socksReply(c, 0, "0.0.0.0:0")
 		p.relayFlow(c, c, t, flow)
 	case 3:
-		// 非 TUN 模式下直接按 RFC 1928 回复 0x07（Command not supported）彻底禁用 SOCKS5 UDP；
-		// TUN 模式下仅保留本机虚拟网卡 :53 DNS 报文内存拦截（上游走纯 TCP/DoH），其余全部非 53 端口 UDP 一律丢弃阻断。
-		if !p.TUN {
+		// 仅 TUN 模式拦截 :53 DNS，或当前节点支持原生 UDP（Hysteria 2 / TUIC v5）时放行 SOCKS5 UDP Associate。
+		if !p.TUN && !p.Mux.SupportsUDP() {
 			socksReply(c, 7, "0.0.0.0:0")
 			return
 		}
@@ -371,10 +388,11 @@ func (p *Proxy) relay(c net.Conn, r io.Reader, t *Tunnel) {
 var relayIdle, halfCloseIdle = 5 * time.Minute, 30 * time.Second
 
 type idleWatch struct {
-	mu    sync.Mutex
-	last  atomic.Int64
-	limit time.Duration
-	timer *time.Timer
+	mu      sync.Mutex
+	last    atomic.Int64
+	limit   time.Duration
+	timer   *time.Timer
+	stopped bool
 }
 
 func newIdleWatch(limit time.Duration, expire func()) *idleWatch {
@@ -384,15 +402,20 @@ func newIdleWatch(limit time.Duration, expire func()) *idleWatch {
 	defer w.mu.Unlock()
 	w.timer = time.AfterFunc(limit, func() {
 		w.mu.Lock()
+		if w.stopped {
+			w.mu.Unlock()
+			return
+		}
 		elapsed := time.Duration(time.Now().UnixNano() - w.last.Load())
 		left := w.limit - elapsed
 		if left > 0 {
 			w.timer.Reset(left)
+			w.mu.Unlock()
+			return
 		}
+		w.stopped = true
 		w.mu.Unlock()
-		if left <= 0 {
-			expire()
-		}
+		expire()
 	})
 	return w
 }
@@ -400,13 +423,25 @@ func (w *idleWatch) touch() { w.last.Store(time.Now().UnixNano()) }
 func (w *idleWatch) shorten(limit time.Duration) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.stopped {
+		return
+	}
 	if limit < w.limit {
 		w.limit = limit
 		w.last.Store(time.Now().UnixNano())
 		w.timer.Reset(limit)
 	}
 }
-func (w *idleWatch) stop() { w.timer.Stop() }
+func (w *idleWatch) stop() {
+	w.mu.Lock()
+	if !w.stopped {
+		w.stopped = true
+		if w.timer != nil {
+			w.timer.Stop()
+		}
+	}
+	w.mu.Unlock()
+}
 
 type touchWriter struct {
 	io.Writer
@@ -548,8 +583,6 @@ func (p *Proxy) forwardHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer t.Close()
-	p.Mux.Stats.Active.Add(1)
-	defer p.Mux.Stats.Active.Add(-1)
 	stopCancel := context.AfterFunc(r.Context(), func() { t.Close() })
 	defer stopCancel()
 	if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
@@ -586,6 +619,8 @@ func (p *Proxy) forwardHTTP(w http.ResponseWriter, r *http.Request) {
 		p.relayFlow(c, upReader, t, flow)
 		return
 	}
+	p.Mux.Stats.Active.Add(1)
+	defer p.Mux.Stats.Active.Add(-1)
 	_ = t.SetDeadline(time.Now().Add(relayIdle))
 	out := r.Clone(r.Context())
 	out.RequestURI = ""
@@ -631,20 +666,29 @@ func stripHop(h http.Header) {
 }
 
 type udpFlow struct {
-	cancel  context.CancelFunc
-	sendCh  chan []byte
-	address []byte
-	log     *flowLog
-	ended   atomic.Bool
+	cancel     context.CancelFunc
+	sendCh     chan []byte
+	address    []byte
+	log        *flowLog
+	ended      atomic.Bool
+	lastActive atomic.Int64
+	idleLimit  time.Duration
 }
 
 const maxUDPFlowsPerAssoc = 256
 
 func (p *Proxy) udpAssociate(parent context.Context, control net.Conn, requested string) {
 	host, port, _ := net.SplitHostPort(requested)
-	if ip := net.ParseIP(host); ip != nil && !ip.IsUnspecified() && !ip.IsLoopback() {
-		socksReply(control, 2, "0.0.0.0:0")
-		return
+	if host != "" {
+		if ip := net.ParseIP(host); ip != nil {
+			if !ip.IsUnspecified() && !ip.IsLoopback() {
+				socksReply(control, 2, "0.0.0.0:0")
+				return
+			}
+		} else if !strings.EqualFold(host, "localhost") {
+			socksReply(control, 2, "0.0.0.0:0")
+			return
+		}
 	}
 	listenIP := net.IPv4(127, 0, 0, 1)
 	if tcpAddr, ok := control.LocalAddr().(*net.TCPAddr); ok && tcpAddr.IP != nil && tcpAddr.IP.IsLoopback() {
@@ -668,13 +712,33 @@ func (p *Proxy) udpAssociate(parent context.Context, control net.Conn, requested
 			f.cancel()
 		}
 	}()
+	lastAssocActivity := time.Now()
 	buf := make([]byte, 65535)
 	for {
-		u.SetReadDeadline(time.Now().Add(120 * time.Second))
+		u.SetReadDeadline(time.Now().Add(30 * time.Second))
 		n, src, e := u.ReadFromUDP(buf)
 		if e != nil {
+			var ne net.Error
+			if errors.As(e, &ne) && ne.Timeout() && ctx.Err() == nil {
+				// 若仍存在未结束且 120s 内有双向收发的活跃 UDP 流，则保持关联不断开（防止单向接收流被误拆）
+				newest := lastAssocActivity
+				for key, old := range flows {
+					if old.ended.Load() {
+						old.cancel()
+						delete(flows, key)
+						continue
+					}
+					if ts := time.Unix(0, old.lastActive.Load()); ts.After(newest) {
+						newest = ts
+					}
+				}
+				if time.Since(newest) < 120*time.Second {
+					continue
+				}
+			}
 			return
 		}
+		lastAssocActivity = time.Now()
 		if !src.IP.IsLoopback() {
 			continue
 		}
@@ -689,7 +753,8 @@ func (p *Proxy) udpAssociate(parent context.Context, control net.Conn, requested
 		if e != nil {
 			continue
 		}
-		if _, dstPort, perr := net.SplitHostPort(target); perr != nil || !p.TUN || dstPort != "53" {
+		_, dstPort, perr := net.SplitHostPort(target)
+		if perr != nil || (!(p.TUN && dstPort == "53") && !p.Mux.SupportsUDP()) {
 			p.Mux.Stats.UDPDropped.Add(1)
 			continue
 		}
@@ -704,7 +769,7 @@ func (p *Proxy) udpAssociate(parent context.Context, control net.Conn, requested
 			f = nil
 		}
 		if f == nil {
-			// Streams closed by the node's idle timeout must not hold slots forever.
+			// 先回收已结束的 UDP 流，若 NAT 表仍达上限则淘汰最久未活跃（LRU）的流，防止 256 槽位占满后永久卡死
 			if len(flows) >= maxUDPFlowsPerAssoc {
 				for key, old := range flows {
 					if old.ended.Load() {
@@ -714,16 +779,35 @@ func (p *Proxy) udpAssociate(parent context.Context, control net.Conn, requested
 				}
 			}
 			if len(flows) >= maxUDPFlowsPerAssoc {
-				p.Mux.Stats.UDPDropped.Add(1)
-				continue
+				var lruKey string
+				var lruFlow *udpFlow
+				var minLast int64
+				for key, old := range flows {
+					ts := old.lastActive.Load()
+					if lruFlow == nil || ts < minLast {
+						minLast = ts
+						lruKey = key
+						lruFlow = old
+					}
+				}
+				if lruFlow != nil {
+					lruFlow.cancel()
+					delete(flows, lruKey)
+				}
+			}
+			idleLimit := 60 * time.Second
+			if dstPort == "53" {
+				idleLimit = 15 * time.Second
 			}
 			owner, _ := ctx.Value(ownerKey{}).(diagnostics.Owner)
 			flowCtx, flowCancel := context.WithCancel(ctx)
 			flowCtx, trace := p.Mux.beginFlow(flowCtx, target, "socks_udp", owner)
-			f = &udpFlow{cancel: flowCancel, sendCh: make(chan []byte, 32), address: raw, log: trace}
+			f = &udpFlow{cancel: flowCancel, sendCh: make(chan []byte, 32), address: raw, log: trace, idleLimit: idleLimit}
+			f.lastActive.Store(time.Now().UnixNano())
 			flows[target] = f
 			go p.runUDPFlow(flowCtx, f, target, u, peer)
 		}
+		f.lastActive.Store(time.Now().UnixNano())
 		select {
 		case f.sendCh <- payload:
 		default:
@@ -744,6 +828,24 @@ func (p *Proxy) runUDPFlow(ctx context.Context, flow *udpFlow, target string, u 
 		return
 	}
 	defer stream.Close()
+	if flow.idleLimit > 0 {
+		go func() {
+			ticker := time.NewTicker(5 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					if time.Since(time.Unix(0, flow.lastActive.Load())) >= flow.idleLimit {
+						flow.cancel()
+						_ = stream.Close()
+						return
+					}
+				}
+			}
+		}()
+	}
 	sendDone := make(chan struct{})
 	go func() {
 		defer close(sendDone)
@@ -752,6 +854,7 @@ func (p *Proxy) runUDPFlow(ctx context.Context, flow *udpFlow, target string, u 
 			case <-ctx.Done():
 				return
 			case pkt := <-flow.sendCh:
+				flow.lastActive.Store(time.Now().UnixNano())
 				if e := stream.Send(pkt); e != nil {
 					flow.log.failure("udp_send", e)
 					p.Mux.Stats.UDPDropped.Add(1)
@@ -778,6 +881,7 @@ func (p *Proxy) runUDPFlow(ctx context.Context, flow *udpFlow, target string, u 
 			<-sendDone
 			return
 		}
+		flow.lastActive.Store(time.Now().UnixNano())
 		out := make([]byte, 3+len(flow.address)+len(b))
 		copy(out[3:], flow.address)
 		copy(out[3+len(flow.address):], b)

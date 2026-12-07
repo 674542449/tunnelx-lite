@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -106,9 +105,6 @@ func (e *Engine) clientConfig(ctx context.Context, link share.Link) (config.Clie
 	e.mu.Lock()
 	c := link.Client(ip)
 	c.SOCKSListen, c.HTTPListen, c.WebListen, c.DeviceID = e.settings.SOCKS, e.settings.HTTP, e.settings.Web, e.deviceID
-	if !link.IsWarp() && !link.IsVLESS() {
-		c.Transport = e.preferences.transport()
-	}
 	e.mu.Unlock()
 	return c, nil
 }
@@ -129,13 +125,9 @@ func describeGatewayError(err error, externalTUN string, proto string) string {
 	if errors.As(err, &realityErr) {
 		return "REALITY 安全校验未通过：公钥（pbk）、ShortID（sid）或目标域名（sni）与服务器不匹配，请从管理面板重新复制分享链接"
 	}
-	var echErr *tls.ECHRejectionError
-	if errors.As(err, &echErr) {
-		return "ECH 加密握手被服务器拒绝：服务器密钥可能已更新，请从管理面板复制最新分享链接后重新导入"
-	}
 	var pinErr *config.CertPinError
 	if errors.As(err, &pinErr) || client.IsSecurityError(err) {
-		return "服务器证书校验未通过：分享链接与目标服务器不匹配，请核对后重新导入"
+		return "服务器证书指纹校验未通过：分享链接与目标服务器不匹配，请核对后重新导入"
 	}
 
 	var errno syscall.Errno
@@ -150,11 +142,15 @@ func describeGatewayError(err error, externalTUN string, proto string) string {
 	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout()) || (hasErrno && (uint32(errno) == 10060 || uint32(errno) == 110)):
 		switch proto {
 		case "txwarp":
-			msg = "TXWarp 握手超时：无法在规定时间内建立安全会话，请确认服务器地址与端口已放行，并核对最新分享链接"
+			msg = "TXWarp 握手超时：无法在规定时间内建立安全会话，请确认服务器地址与 TCP 端口已放行，并核对最新分享链接"
 		case "vless":
-			msg = "REALITY 握手超时：无法在规定时间内收到服务器响应，请确认服务器地址、端口及目标域名配置正确"
+			msg = "REALITY 握手超时：无法在规定时间内收到服务器响应，请确认服务器地址、TCP 端口及目标域名配置正确"
+		case "hysteria2":
+			msg = "Hysteria 2 连接超时：请确认服务器对应 UDP 端口已在防火墙与安全组放行，并核对最新分享链接"
+		case "tuic":
+			msg = "TUIC v5 连接超时：请确认服务器对应 UDP 端口已在防火墙与安全组放行，并核对 UUID、密码与分享链接"
 		default:
-			msg = "TLS 握手超时：无法在规定时间内收到服务器响应，请确认服务器地址与端口已放行；若该线路长期受限，建议从管理面板改用 TXWarp 分享链接"
+			msg = "AnyTLS 握手超时：请确认服务器对应 TCP 端口已放行，并核对最新分享链接"
 		}
 	case errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || (hasErrno && (uint32(errno) == 10054 || uint32(errno) == 104 || uint32(errno) == 10053 || uint32(errno) == 103)):
 		switch proto {
@@ -162,17 +158,25 @@ func describeGatewayError(err error, externalTUN string, proto string) string {
 			msg = "TXWarp 会话连接被远端或中间网络重置：请确认分享链接与服务器一致后稍后重试"
 		case "vless":
 			msg = "REALITY 连接被远端或中间网络重置：请核对 REALITY 公钥（pbk）与目标域名（sni）后稍后重试"
+		case "hysteria2":
+			msg = "Hysteria 2 会话被远端重置：请核对连接密码与混淆参数后稍后重试"
+		case "tuic":
+			msg = "TUIC v5 会话被远端重置：请核对 UUID 与认证密码后稍后重试"
 		default:
-			msg = "安全连接被远端或中间网络重置：当前链路可能存在干扰或限流，请稍后重试，或从管理面板改用 TXWarp 分享链接"
+			msg = "AnyTLS 连接被远端重置：请核对密码与证书指纹后稍后重试"
 		}
 	default:
 		switch proto {
 		case "txwarp":
-			msg = "无法建立 TXWarp 安全连接：请确认服务器端口已放行，并从管理面板复制最新分享链接"
+			msg = "无法建立 TXWarp 安全连接：请确认服务器 TCP 端口已放行，并从管理面板复制最新分享链接"
 		case "vless":
-			msg = "无法建立 VLESS + REALITY 安全连接：请确认服务器端口已放行，并核对最新分享链接"
+			msg = "无法建立 VLESS + REALITY 安全连接：请确认服务器 TCP 端口已放行，并核对最新分享链接"
+		case "hysteria2":
+			msg = "无法建立 Hysteria 2 安全连接：请确认服务器 UDP 端口已放行，并核对密码与分享链接"
+		case "tuic":
+			msg = "无法建立 TUIC v5 安全连接：请确认服务器 UDP 端口已放行，并核对 UUID、密码与分享链接"
 		default:
-			msg = "无法与服务器建立安全连接：请确认服务器地址与端口已放行，并核对分享链接与目标服务器是否一致"
+			msg = "无法建立 AnyTLS 安全连接：请确认服务器 TCP 端口已放行，并核对密码与分享链接"
 		}
 	}
 
@@ -186,78 +190,7 @@ func describeGatewayError(err error, externalTUN string, proto string) string {
 // Transient packet drops or connection resets are retried once automatically; security
 // or authentication rejections fail immediately without retry.
 func verifyGateway(ctx context.Context, m *client.Mux, externalTUN string) error {
-	if m.IsWarp() {
-		var lastErr error
-		for attempt := 0; attempt < 2; attempt++ {
-			if attempt > 0 {
-				m.ResetCarriers()
-				if !sleepWithContext(ctx, 200*time.Millisecond) {
-					return ctx.Err()
-				}
-			}
-			probe, stop := context.WithTimeout(ctx, 12*time.Second)
-			err := m.EnsureWarpSession(probe)
-			stop()
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if err != nil {
-				lastErr = err
-				if client.IsSecurityError(err) {
-					return errors.New(describeGatewayError(err, externalTUN, "txwarp"))
-				}
-				continue
-			}
-			admit, stopAdmit := context.WithTimeout(ctx, 8*time.Second)
-			t, err := m.OpenTCP(admit, "127.0.0.1:9")
-			stopAdmit()
-			if err == nil {
-				t.Close()
-				return nil
-			}
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			var rejected *client.RequestError
-			if errors.As(err, &rejected) && rejected.Known {
-				return nil
-			}
-			lastErr = err
-		}
-		if lastErr != nil {
-			return errors.New(describeGatewayError(lastErr, externalTUN, "txwarp"))
-		}
-		return errors.New("TXWarp 通道验证超时，请检查服务器网络连通性")
-	}
-
-	if m.IsVLESS() {
-		var lastErr error
-		for attempt := 0; attempt < 2; attempt++ {
-			if attempt > 0 {
-				if !sleepWithContext(ctx, 200*time.Millisecond) {
-					return ctx.Err()
-				}
-			}
-			probe, stop := context.WithTimeout(ctx, 12*time.Second)
-			_, err := m.ProbeVLESS(probe)
-			stop()
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if err == nil {
-				return nil
-			}
-			lastErr = err
-			if client.IsSecurityError(err) || attempt == 1 {
-				return errors.New(describeGatewayError(err, externalTUN, "vless"))
-			}
-		}
-		if lastErr != nil {
-			return errors.New(describeGatewayError(lastErr, externalTUN, "vless"))
-		}
-		return errors.New("REALITY 通道验证超时，请检查服务器网络连通性")
-	}
-
+	mode := m.Mode()
 	var lastErr error
 	for attempt := 0; attempt < 2; attempt++ {
 		if attempt > 0 {
@@ -266,59 +199,51 @@ func verifyGateway(ctx context.Context, m *client.Mux, externalTUN string) error
 				return ctx.Err()
 			}
 		}
-		probe, stop := context.WithTimeout(ctx, 12*time.Second)
-		res, err := m.PublicGET(probe)
-		if res != nil {
-			io.Copy(io.Discard, io.LimitReader(res.Body, 8192))
-			res.Body.Close()
-		}
-		stop()
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if err != nil {
-			lastErr = err
-			if client.IsSecurityError(err) || attempt == 1 {
-				return errors.New(describeGatewayError(err, externalTUN, "txlite"))
+		var err error
+		if m.IsWarp() {
+			probe, stop := context.WithTimeout(ctx, 12*time.Second)
+			err = m.EnsureWarpSession(probe)
+			stop()
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
-			continue
-		}
-		if res.StatusCode != 200 {
-			if attempt == 1 {
-				return errors.New(describeGatewayError(nil, externalTUN, "txlite"))
+			if err == nil {
+				admit, stopAdmit := context.WithTimeout(ctx, 8*time.Second)
+				t, oerr := m.OpenTCP(admit, "127.0.0.1:9")
+				stopAdmit()
+				if oerr == nil {
+					t.Close()
+					return nil
+				}
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				var rejected *client.RequestError
+				if errors.As(oerr, &rejected) && rejected.Known {
+					return nil
+				}
+				err = oerr
 			}
-			continue
-		}
-		if !m.LastECH.Load() {
-			return errors.New("服务器未接受 ECH 加密握手，请确认分享链接与服务器配置一致")
-		}
-
-		admit, stopAdmit := context.WithTimeout(ctx, 10*time.Second)
-		t, err := m.OpenTCP(admit, "127.0.0.1:9")
-		stopAdmit()
-		if err == nil {
-			t.Close()
-			return nil
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		var rejected *client.RequestError
-		if errors.As(err, &rejected) && rejected.Known {
-			return nil
-		}
-		if errors.As(err, &rejected) {
-			return errors.New("密钥认证失败：服务器密钥可能已重置，请从管理面板复制最新分享链接后重新导入")
+		} else {
+			probe, stop := context.WithTimeout(ctx, 12*time.Second)
+			_, err = m.CheckHealth(probe)
+			stop()
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err == nil {
+				return nil
+			}
 		}
 		lastErr = err
-		if client.IsSecurityError(err) {
-			return errors.New(describeGatewayError(err, externalTUN, "txlite"))
+		if client.IsSecurityError(err) || attempt == 1 {
+			return errors.New(describeGatewayError(err, externalTUN, mode))
 		}
 	}
 	if lastErr != nil {
-		return errors.New(describeGatewayError(lastErr, externalTUN, "txlite"))
+		return errors.New(describeGatewayError(lastErr, externalTUN, mode))
 	}
-	return errors.New("服务器响应超时，请稍后重试或更换服务器")
+	return errors.New("服务器验证超时，请检查网络连通性")
 }
 
 func (e *Engine) Connect(id string, systemProxy bool) error {
@@ -353,9 +278,13 @@ func (e *Engine) UpdateExternalDNS(dnsServers []string) {
 func (e *Engine) MigrateNetwork() {
 	e.mu.Lock()
 	m := e.mux
+	p := e.proxy
 	e.mu.Unlock()
 	if m != nil {
 		m.ResetCarriers()
+	}
+	if p != nil {
+		p.ResetConnections()
 	}
 }
 
@@ -676,18 +605,69 @@ func (e *Engine) disconnectWithTimeout(tunTimeout time.Duration) error {
 	return err
 }
 
-// Probe measures the time to a verified TLS + ECH response from the server.
+// sameActiveEndpointConfig 判断已连接的 Mux 与当前保存的服务器分享链接是否为同一组活跃长连接配置。
+func sameActiveEndpointConfig(mux *client.Mux, link share.Link) bool {
+	if mux == nil || mux.Mode() != link.NormalizedProtocol() {
+		return false
+	}
+	if mux.IsVLESS() {
+		return false
+	}
+	c := mux.Config
+	return c.Port == link.Port &&
+		c.Token == link.Token &&
+		c.UUID == link.UUID &&
+		c.CertPin == link.CertPin &&
+		c.Insecure == link.Insecure &&
+		c.ALPN == link.ALPN &&
+		c.UDPRelayMode == link.UDPRelayMode &&
+		c.UpMbps == link.UpMbps &&
+		c.DownMbps == link.DownMbps &&
+		c.Obfs == link.Obfs &&
+		c.ObfsPassword == link.ObfsPassword &&
+		c.WarpPublicKey == link.WarpPublicKey &&
+		c.RealityPublicKey == link.RealityPublicKey &&
+		c.RealityShortID == link.RealityShortID &&
+		c.RealityFingerprint == link.RealityFingerprint &&
+		c.VLESSFlow == link.VLESSFlow &&
+		c.ServerName == link.ServerName
+}
+
+// Probe 测量到指定节点完成协议握手与认证的往返延迟（对当前活跃复用会话优先零新建连接探活）。
 func (e *Engine) Probe(id string) (int64, error) {
 	e.mu.Lock()
 	server := e.findLocked(id)
-	tun := e.tun
-	e.mu.Unlock()
 	if server == nil {
+		e.mu.Unlock()
 		return 0, errors.New("服务器不存在")
 	}
+	link := server.Link
+	tun := e.tun
+	var liveMux *client.Mux
+	if e.mux != nil && e.nodeID == id && sameActiveEndpointConfig(e.mux, link) {
+		liveMux = e.mux
+	}
+	e.mu.Unlock()
+
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
-	c, err := e.clientConfig(ctx, server.Link)
+
+	// 当前已连接的长连接会话（TXWarp / Hysteria 2 / TUIC v5 / AnyTLS）直接复用活跃隧道探活，避免撞上端口级动态黑洞。
+	if liveMux != nil {
+		rtt, err := liveMux.CheckHealth(ctx)
+		if err == nil {
+			return max(1, rtt.Milliseconds()), nil
+		}
+		e.mu.Lock()
+		stillActive := e.mux == liveMux && e.nodeID == id
+		tun = e.tun
+		e.mu.Unlock()
+		if stillActive || ctx.Err() != nil {
+			return 0, errors.New("超时或校验失败")
+		}
+	}
+
+	c, err := e.clientConfig(ctx, link)
 	if err != nil {
 		return 0, err
 	}
@@ -702,33 +682,11 @@ func (e *Engine) Probe(id string) (int64, error) {
 	} else if uplink := client.DetectPhysicalUplink(); uplink.ExternalTUN && (uplink.IfIndexV4 != 0 || uplink.IfIndexV6 != 0) {
 		m.SetUplinkInterface(uplink.IfIndexV4, uplink.IfIndexV6)
 	}
-	if m.IsWarp() {
-		rtt, err := m.ProbeWarp(ctx)
-		if err != nil {
-			return 0, errors.New("超时或校验失败")
-		}
-		return max(1, rtt.Milliseconds()), nil
-	}
-	if m.IsVLESS() {
-		rtt, err := m.ProbeVLESS(ctx)
-		if err != nil {
-			return 0, errors.New("超时或校验失败")
-		}
-		return max(1, rtt.Milliseconds()), nil
-	}
-	started := time.Now()
-	r, err := m.PublicGET(ctx)
+	rtt, err := m.Probe(ctx)
 	if err != nil {
-		return 0, errors.New("超时或无法连接")
+		return 0, errors.New("超时或校验失败")
 	}
-	defer r.Body.Close()
-	if r.StatusCode != 200 || !m.LastECH.Load() {
-		return 0, errors.New("握手失败")
-	}
-	if _, err = io.Copy(io.Discard, io.LimitReader(r.Body, 8192)); err != nil {
-		return 0, errors.New("响应中断")
-	}
-	return max(1, time.Since(started).Milliseconds()), nil
+	return max(1, rtt.Milliseconds()), nil
 }
 
 type ProbeResult struct {

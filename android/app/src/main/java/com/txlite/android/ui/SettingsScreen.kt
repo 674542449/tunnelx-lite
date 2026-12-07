@@ -38,6 +38,7 @@ import com.txlite.android.core.EngineStatus
 @Composable
 fun SettingsScreen(
     status: EngineStatus,
+    statusReady: Boolean,
     connected: Boolean,
     onToggleDirectPreset: (String, Boolean) -> Unit,
     onSaveDirectDomains: (String) -> Unit,
@@ -51,8 +52,8 @@ fun SettingsScreen(
     var remoteDns by remember { mutableStateOf("") }
     var expandedPresets by remember { mutableStateOf<Set<String>>(emptySet()) }
 
-    LaunchedEffect(status.directDomains, status.dnsOverride, status.domesticDns, status.remoteDns) {
-        if (!hydrated) {
+    LaunchedEffect(statusReady, status.directDomains, status.dnsOverride, status.domesticDns, status.remoteDns) {
+        if (statusReady && !hydrated) {
             domainsText = status.directDomains.joinToString("\n")
             dnsEnabled = status.dnsOverride
             domesticDns = status.domesticDns.joinToString("\n")
@@ -253,7 +254,7 @@ fun SettingsScreen(
                 desc = "采用与桌面端一致的核心引擎，无需 Root 权限即可接管系统网络流量",
             ) {
                 Text("版本：${status.version} (arm64-v8a)", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
-                Text("网络架构：入站支持 IPv4 与 IPv6，出站仅限 IPv4；支持 TXWarp 多路复用加密传输协议、TCP Vision（TLS 1.3 + ECH）与 VLESS + REALITY 协议，全链路仅使用 TCP 传输。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("网络架构：入站支持 IPv4 与 IPv6，出站仅限 IPv4；支持 TXWarp、VLESS + REALITY + Vision、Hysteria 2（QUIC/UDP）、TUIC v5（QUIC/UDP）与 AnyTLS 五种独立端口协议，其中 Hysteria 2 与 TUIC v5 支持原生 UDP 中继。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
     }

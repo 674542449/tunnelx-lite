@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"github.com/674542449/tunnelx-lite/internal/diagnostics"
-	"golang.org/x/net/http2"
 	"io"
 	"net"
 	"strconv"
@@ -115,11 +114,6 @@ func errorFields(e error) map[string]any {
 	}
 	if securityError(e) {
 		fields["error_kind"] = "tls_security_rejected"
-	}
-	var h2Error http2.StreamError
-	if errors.As(e, &h2Error) {
-		fields["error_kind"] = "h2_stream_reset"
-		fields["h2_error_code"] = uint32(h2Error.Code)
 	}
 	return fields
 }
@@ -264,7 +258,25 @@ func (m *Mux) SnapshotDiagnostics() {
 	}
 	m.flowMu.Unlock()
 	s := &m.Stats
-	l.Record("heartbeat", map[string]any{"scope": "client", "active_connections": len(flows), "uploaded_bytes": s.Uploaded.Load(), "downloaded_bytes": s.Downloaded.Load(), "tcp_streams": s.TCPStreams.Load(), "tcp_dials": s.TCPDials.Load(), "h2_streams": s.H2Streams.Load(), "h2_dials": s.H2Dials.Load(), "h2_retired": s.H2Retired.Load(), "h2_retries": s.H2Retries.Load(), "warp_streams": s.WarpStreams.Load(), "warp_dials": s.WarpDials.Load(), "vless_streams": s.VLESSStreams.Load(), "vless_dials": s.VLESSDials.Load(), "udp_dropped": s.UDPDropped.Load(), "logging": l.Status()})
+	l.Record("heartbeat", map[string]any{
+		"scope":              "client",
+		"active_connections": len(flows),
+		"uploaded_bytes":     s.Uploaded.Load(),
+		"downloaded_bytes":   s.Downloaded.Load(),
+		"warp_streams":       s.WarpStreams.Load(),
+		"warp_dials":         s.WarpDials.Load(),
+		"vless_streams":      s.VLESSStreams.Load(),
+		"vless_dials":        s.VLESSDials.Load(),
+		"hy2_streams":        s.Hy2Streams.Load(),
+		"hy2_dials":          s.Hy2Dials.Load(),
+		"tuic_streams":       s.TUICStreams.Load(),
+		"tuic_dials":         s.TUICDials.Load(),
+		"anytls_streams":     s.AnyTLSStreams.Load(),
+		"anytls_dials":       s.AnyTLSDials.Load(),
+		"udp_streams":        s.UDPStreams.Load(),
+		"udp_dropped":        s.UDPDropped.Load(),
+		"logging":            l.Status(),
+	})
 	for _, f := range flows {
 		up, down := f.up.Load(), f.down.Load()
 		f.mu.Lock()
@@ -278,8 +290,7 @@ func (m *Mux) SnapshotDiagnostics() {
 	}
 }
 
-// Health checks use an independent probe (TXWarp 1-RTT probe for warp,
-// or an independent H2 carrier for TCP/H2) and do not affect business counters.
+// Health checks use the active protocol's lightweight probe and do not affect business counters.
 func (m *Mux) RunDiagnostics(ctx context.Context, interval time.Duration) func() {
 	l := m.recorder.Load()
 	if l == nil {
@@ -289,99 +300,14 @@ func (m *Mux) RunDiagnostics(ctx context.Context, interval time.Duration) func()
 	go func() {
 		defer close(done)
 		var wg sync.WaitGroup
-		if m.IsWarp() {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				runHealthProbeLoop(ctx, l, interval, "txwarp", "txwarp_handshake", m.CheckWarpHealth)
-			}()
-		} else if m.IsVLESS() {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				runHealthProbeLoop(ctx, l, interval, "vless", "vless_reality_handshake", m.ProbeVLESS)
-			}()
-		} else {
-			for _, mode := range []string{"h2"} {
-				mode := mode
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					c := m.Config
-					c.Transport = mode
-					c.H2Connections = 1
-					c.H2MaxAge = 0
-					probe, e := New(c)
-					if e != nil {
-						l.Record("path_probe_failed", map[string]any{"scope": "health_probe", "transport": mode, "error_kind": "configuration_error"})
-						return
-					}
-					probe.recorder.Store(l)
-					probe.SetUplinkInterface(m.uplinkIfV4.Load(), m.uplinkIfV6.Load())
-					defer probe.Close()
-					ticker := time.NewTicker(interval)
-					defer ticker.Stop()
-					failed := false
-					var failureStarted time.Time
-					for {
-						if ctx.Err() != nil {
-							return
-						}
-						probe.SetUplinkInterface(m.uplinkIfV4.Load(), m.uplinkIfV6.Load())
-						started := time.Now()
-						probeCtx, cancel := context.WithTimeout(WithHealthProbeScope(ctx), 5*time.Second)
-						res, err := probe.publicGET(probeCtx)
-						status := 0
-						if res != nil {
-							status = res.StatusCode
-							if err == nil {
-								_, err = io.Copy(io.Discard, io.LimitReader(res.Body, 8192))
-							}
-							res.Body.Close()
-						}
-						cancel()
-						if ctx.Err() != nil {
-							return
-						}
-						fields := errorFields(err)
-						fields["scope"] = "health_probe"
-						fields["transport"] = mode
-						fields["latency_ms"] = time.Since(started).Milliseconds()
-						fields["http_status"] = status
-						fields["probe_started_at"] = started.UTC().Format(time.RFC3339Nano)
-						fields["ech_accepted"] = probe.LastECH.Load()
-						if err != nil || status != 200 {
-							fields["failure_stage"] = "transport_or_read"
-							if err == nil {
-								fields["failure_stage"] = "public_http_status"
-							}
-							if !failed {
-								failureStarted = started
-							}
-							failed = true
-							l.Record("path_probe_failed", fields)
-						} else {
-							if failed {
-								fields["observed_failure_window_ms"] = time.Since(failureStarted).Milliseconds()
-								l.Record("path_probe_recovered", fields)
-							} else {
-								l.Record("path_probe_ok", fields)
-							}
-							failed = false
-						}
-						select {
-						case <-ctx.Done():
-							return
-						case <-ticker.C:
-						}
-					}
-				}()
-			}
-		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			mode := m.Mode()
+			runHealthProbeLoop(ctx, l, interval, mode, mode+"_handshake", m.CheckHealth)
+		}()
 		ticker := time.NewTicker(interval)
-		carrierTicker := time.NewTicker(time.Second)
 		defer ticker.Stop()
-		defer carrierTicker.Stop()
 		m.SnapshotDiagnostics()
 		for {
 			select {
@@ -391,36 +317,10 @@ func (m *Mux) RunDiagnostics(ctx context.Context, interval time.Duration) func()
 				return
 			case <-ticker.C:
 				m.SnapshotDiagnostics()
-			case <-carrierTicker.C:
-				m.inspectCarriers()
 			}
 		}
 	}()
 	return func() { <-done }
-}
-func (m *Mux) inspectCarriers() {
-	if m.recorder.Load() == nil {
-		return
-	}
-	m.h2Mu.Lock()
-	defer m.h2Mu.Unlock()
-	for _, entry := range m.h2Pool {
-		state := entry.conn.State()
-		if state.Closed && !entry.closeReported {
-			entry.closeReported = true
-			m.event(context.WithValue(context.Background(), scopeKey{}, "carrier"), "carrier_closed", map[string]any{"transport": "h2", "carrier_id": entry.id, "active_streams": state.StreamsActive, "draining": entry.draining, "reason": "observed_closed"})
-		}
-	}
-}
-func (m *Mux) h2CarrierID(cc interface{}) string {
-	m.h2Mu.Lock()
-	defer m.h2Mu.Unlock()
-	for _, entry := range m.h2Pool {
-		if entry.conn == cc {
-			return entry.id
-		}
-	}
-	return ""
 }
 
 func nextProbeDelay(base time.Duration, consecutiveFails int) time.Duration {
@@ -453,6 +353,15 @@ func runHealthProbeLoop(
 	failed := false
 	consecutiveFails := 0
 	var failureStarted time.Time
+	if interval >= 5*time.Second {
+		t := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return
+		case <-t.C:
+		}
+	}
 	for {
 		if ctx.Err() != nil {
 			return

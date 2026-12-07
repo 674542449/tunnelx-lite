@@ -22,6 +22,7 @@ import com.txlite.android.core.PerAppPrefs
 import com.txlite.android.core.formatBytes
 import com.txlite.android.ui.MainActivity
 import hev.htproxy.TProxyService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -83,7 +84,11 @@ class TxliteVpnService : VpnService() {
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        if (intent == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        when (intent.action) {
             ACTION_STOP -> {
                 stopVpnSession()
                 return START_NOT_STICKY
@@ -92,10 +97,13 @@ class TxliteVpnService : VpnService() {
                 val nodeId = intent.getStringExtra(EXTRA_NODE_ID).orEmpty()
                 if (nodeId.isNotEmpty()) {
                     startVpnSession(nodeId)
+                } else {
+                    stopSelf()
                 }
             }
+            else -> stopSelf()
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     private fun ensureChannel() {
@@ -216,10 +224,11 @@ class TxliteVpnService : VpnService() {
                 } catch (e: Throwable) {
                     tearDownTunnelOnly()
                     runCatching { CoreBridge.disconnect() }
+                    val isCancelled = e is CancellationException || e.message?.contains("canceled", ignoreCase = true) == true
                     _state.value = VpnRuntimeEvent(
                         running = false,
                         connecting = false,
-                        lastError = e.message ?: "连接失败",
+                        lastError = if (isCancelled) "" else (e.message ?: "连接失败"),
                     )
                     TxliteTileService.requestRefresh(applicationContext)
                     stopForeground(STOP_FOREGROUND_REMOVE)
@@ -233,7 +242,7 @@ class TxliteVpnService : VpnService() {
         val perApp = PerAppPrefs.load(applicationContext)
         val builder = Builder()
             .setSession("txlite")
-            .setMtu(8500)
+            .setMtu(4000)
             .addAddress("198.18.77.1", 30)
             .addRoute("0.0.0.0", 0)
             .addAddress("fd01:198:18::1", 126)
@@ -277,7 +286,7 @@ class TxliteVpnService : VpnService() {
         val file = File(cacheDir, "hev-socks5-tunnel.yml")
         val yaml = """
             tunnel:
-              mtu: 8500
+              mtu: 4000
               ipv4: 198.18.77.1
               ipv6: 'fd01:198:18::1'
             socks5:
@@ -306,7 +315,7 @@ class TxliteVpnService : VpnService() {
                 if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) return
                 val handle = network.networkHandle
                 if (lastNetHandle != null && lastNetHandle != handle) {
-                    // Wi-Fi <-> 5G 切换时主动重置 TXWarp / TCP / H2 承载池以走新网络重连
+                    // Wi-Fi <-> 5G 切换时主动重置传输承载池以走新网络重连
                     CoreBridge.migrateNetwork()
                 }
                 lastNetHandle = handle
@@ -342,7 +351,13 @@ class TxliteVpnService : VpnService() {
                 runCatching {
                     val st = CoreBridge.status()
                     val modeText = if (st.proxyMode == "global") "全局代理" else "绕过大陆"
-                    val proto = if (st.activeTransport == "vless") "REALITY" else st.activeTransport.uppercase()
+                    val proto = when (st.activeTransport) {
+                        "vless" -> "REALITY"
+                        "hysteria2" -> "HY2"
+                        "tuic" -> "TUIC"
+                        "anytls" -> "ANYTLS"
+                        else -> st.activeTransport.ifBlank { "txwarp" }.uppercase()
+                    }
                     val title = "${st.nodeName.ifBlank { "txlite" }} · $proto · $modeText"
                     val text = "↑ ${formatBytes(st.uploadRate)}/s   ↓ ${formatBytes(st.downloadRate)}/s"
                     nm.notify(NOTIF_ID, buildNotification(title, text))

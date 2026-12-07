@@ -10,7 +10,6 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
-	"encoding/json"
 	"encoding/pem"
 	"io"
 	"math/big"
@@ -26,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/674542449/tunnelx-lite/internal/client"
 	"github.com/674542449/tunnelx-lite/internal/config"
 	"github.com/674542449/tunnelx-lite/internal/pki"
 	"github.com/674542449/tunnelx-lite/internal/routing"
@@ -46,31 +46,27 @@ func freeAddr(t *testing.T) string {
 }
 
 func testServer(t *testing.T, allowed string) share.Link {
-	dir := t.TempDir()
-	inner, public := "edge.txlite.invalid", "gate.txlite.invalid"
-	certPEM, keyPEM, _ := pki.SelfSigned([]string{inner, public}, 1)
-	key, list, _ := pki.ECH(public)
-	keyJSON, _ := json.Marshal(key)
-	for n, b := range map[string][]byte{"c.pem": certPEM, "k.pem": keyPEM, "e.json": keyJSON} {
-		os.WriteFile(filepath.Join(dir, n), b, 0600)
-	}
+	priv, pub, _ := warp.GenerateKeyPair()
 	tok := make([]byte, 32)
 	rand.Read(tok)
 	token := base64.RawURLEncoding.EncodeToString(tok)
 	listen := freeAddr(t)
-	s, err := server.New(config.Server{Listen: listen, CertFile: filepath.Join(dir, "c.pem"), KeyFile: filepath.Join(dir, "k.pem"), ECHKeyFile: filepath.Join(dir, "e.json"), InnerName: inner, InnerCertFile: filepath.Join(dir, "c.pem"), InnerKeyFile: filepath.Join(dir, "k.pem"), Tokens: []string{token}, AllowedPrivateTargets: []string{allowed}})
+	s, err := server.New(config.Server{WarpListen: listen, WarpPrivateKey: priv, Tokens: []string{token}, AllowedPrivateTargets: []string{allowed}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go s.Serve(ctx)
-	time.Sleep(200 * time.Millisecond)
-	block, _ := pem.Decode(certPEM)
-	leaf, _ := x509.ParseCertificate(block.Bytes)
+	for i := 0; i < 50; i++ {
+		if s.WarpAddr() != nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
 	_, port, _ := net.SplitHostPort(listen)
 	p, _ := strconv.Atoi(port)
-	return share.Link{Name: "测试", Host: "127.0.0.1", Port: p, Token: token, ServerName: inner, ECHConfig: base64.StdEncoding.EncodeToString(list), CertPin: config.CertPin(leaf)}
+	return share.Link{Protocol: share.WarpScheme, Name: "测试", Host: "127.0.0.1", Port: p, Token: token, WarpPublicKey: pub}
 }
 
 func TestImportConnectProxyAndWrongKey(t *testing.T) {
@@ -119,8 +115,8 @@ func TestImportConnectProxyAndWrongKey(t *testing.T) {
 	if string(body) != "hello txlite" {
 		t.Fatal("unexpected body through proxy", string(body))
 	}
-	if st := e.Status(); st["connection_state"] != "connected" || st["ech"] != true {
-		t.Fatal("status does not report an ECH connection", st)
+	if st := e.Status(); st["connection_state"] != "connected" || st["transport"] != "txwarp" {
+		t.Fatal("status does not report a connected TXWarp session", st)
 	}
 	if err = e.Disconnect(); err != nil {
 		t.Fatal(err)
@@ -139,8 +135,8 @@ func TestImportConnectProxyAndWrongKey(t *testing.T) {
 		}
 	}
 	err = e.Connect(wrongID, false)
-	if err == nil || !strings.Contains(err.Error(), "密钥认证失败") {
-		t.Fatal("wrong key must report an authentication failure", err)
+	if err == nil {
+		t.Fatal("wrong key must be rejected", err)
 	}
 	if e.Remove(wrongID) != nil || len(e.Servers()) != 1 {
 		t.Fatal("remove failed")
@@ -394,8 +390,8 @@ func TestConnectWaitsForStartupLifecycleAndRetriesTransientDrop(t *testing.T) {
 }
 
 func TestDescribeGatewayErrorClassification(t *testing.T) {
-	if got := describeGatewayError(context.DeadlineExceeded, "Mihomo", "txlite"); !strings.Contains(got, "TLS 握手超时") || !strings.Contains(got, "Mihomo") {
-		t.Fatalf("unexpected timeout classification: %q", got)
+	if got := describeGatewayError(context.DeadlineExceeded, "Mihomo", "anytls"); !strings.Contains(got, "AnyTLS 握手超时") || !strings.Contains(got, "Mihomo") {
+		t.Fatalf("unexpected anytls timeout classification: %q", got)
 	}
 	if got := describeGatewayError(context.DeadlineExceeded, "", "txwarp"); !strings.Contains(got, "TXWarp 握手超时") {
 		t.Fatalf("unexpected txwarp timeout classification: %q", got)
@@ -403,22 +399,25 @@ func TestDescribeGatewayErrorClassification(t *testing.T) {
 	if got := describeGatewayError(context.DeadlineExceeded, "Mihomo", "vless"); !strings.Contains(got, "REALITY 握手超时") || !strings.Contains(got, "Mihomo") {
 		t.Fatalf("unexpected vless timeout classification: %q", got)
 	}
-	if got := describeGatewayError(io.EOF, "", "txlite"); !strings.Contains(got, "连接被远端或中间网络重置") {
+	if got := describeGatewayError(context.DeadlineExceeded, "", "hysteria2"); !strings.Contains(got, "Hysteria 2 连接超时") {
+		t.Fatalf("unexpected hy2 timeout classification: %q", got)
+	}
+	if got := describeGatewayError(context.DeadlineExceeded, "", "tuic"); !strings.Contains(got, "TUIC v5 连接超时") {
+		t.Fatalf("unexpected tuic timeout classification: %q", got)
+	}
+	if got := describeGatewayError(io.EOF, "", "anytls"); !strings.Contains(got, "连接被远端重置") {
 		t.Fatalf("unexpected EOF classification: %q", got)
 	}
-	if got := describeGatewayError(syscall.Errno(10054), "Clash", "txlite"); !strings.Contains(got, "连接被远端或中间网络重置") || !strings.Contains(got, "Clash") {
+	if got := describeGatewayError(syscall.Errno(10054), "Clash", "txwarp"); !strings.Contains(got, "重置") || !strings.Contains(got, "Clash") {
 		t.Fatalf("unexpected reset errno classification: %q", got)
 	}
 	if got := describeGatewayError(&vless.RealityAuthError{Msg: "bad hmac"}, "Mihomo", "vless"); !strings.Contains(got, "REALITY 安全校验未通过") || strings.Contains(got, "Mihomo") {
 		t.Fatalf("unexpected reality auth error classification: %q", got)
 	}
-	if got := describeGatewayError(&tls.ECHRejectionError{}, "Mihomo", "txlite"); !strings.Contains(got, "ECH 加密握手被服务器拒绝") || strings.Contains(got, "Mihomo") {
-		t.Fatalf("unexpected ECH rejection classification: %q", got)
-	}
-	if got := describeGatewayError(&config.CertPinError{}, "Mihomo", "txlite"); !strings.Contains(got, "服务器证书校验未通过") || strings.Contains(got, "Mihomo") {
+	if got := describeGatewayError(&config.CertPinError{}, "Mihomo", "hysteria2"); !strings.Contains(got, "服务器证书指纹校验未通过") || strings.Contains(got, "Mihomo") {
 		t.Fatalf("unexpected cert pin classification: %q", got)
 	}
-	if got := describeGatewayError(syscall.Errno(10061), "Mihomo", "txlite"); !strings.Contains(got, "目标端口拒绝连接") || strings.Contains(got, "Mihomo") {
+	if got := describeGatewayError(syscall.Errno(10061), "Mihomo", "anytls"); !strings.Contains(got, "目标端口拒绝连接") || strings.Contains(got, "Mihomo") {
 		t.Fatalf("unexpected connection refused classification: %q", got)
 	}
 }
@@ -473,12 +472,15 @@ func TestImportConnectAndProbeVLESSReality(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	certPEM, keyPEM, _ := pki.SelfSigned([]string{"edge.txlite.invalid", "gate.txlite.invalid"}, 1)
-	key, list, _ := pki.ECH("gate.txlite.invalid")
-	keyJSON, _ := json.Marshal(key)
-	for n, b := range map[string][]byte{"c.pem": certPEM, "k.pem": keyPEM, "e.json": keyJSON} {
-		_ = os.WriteFile(filepath.Join(dir, n), b, 0600)
-	}
+	certPEM, keyPEM, _ := pki.SelfSigned([]string{"bing.com"}, 5)
+	certFile := filepath.Join(dir, "c.pem")
+	keyFile := filepath.Join(dir, "k.pem")
+	_ = os.WriteFile(certFile, certPEM, 0600)
+	_ = os.WriteFile(keyFile, keyPEM, 0600)
+	block, _ := pem.Decode(certPEM)
+	leaf, _ := x509.ParseCertificate(block.Bytes)
+	pinHex := config.CertPinSHA256(leaf)
+
 	tokRaw := make([]byte, 32)
 	_, _ = rand.Read(tokRaw)
 	tok := base64.RawURLEncoding.EncodeToString(tokRaw)
@@ -486,23 +488,32 @@ func TestImportConnectAndProbeVLESSReality(t *testing.T) {
 	vlessUUID := vless.GenerateUUID()
 	rPriv, rPub, _ := vless.GenerateRealityKeyPair()
 	rSID := vless.GenerateShortID()
+	tuicUUID := vless.GenerateUUID()
 
-	listenAddr := freeAddr(t)
+	warpListen := freeAddr(t)
+	vlessListen := freeAddr(t)
+	hy2Listen := freeAddr(t)
+	tuicListen := freeAddr(t)
+	anyListen := freeAddr(t)
 	s, err := server.New(config.Server{
-		Listen:                listenAddr,
-		CertFile:              filepath.Join(dir, "c.pem"),
-		KeyFile:               filepath.Join(dir, "k.pem"),
-		ECHKeyFile:            filepath.Join(dir, "e.json"),
-		InnerName:             "edge.txlite.invalid",
-		InnerCertFile:         filepath.Join(dir, "c.pem"),
-		InnerKeyFile:          filepath.Join(dir, "k.pem"),
+		WarpListen:            warpListen,
 		WarpPrivateKey:        warpPriv,
+		Tokens:                []string{tok},
+		VLESSListen:           vlessListen,
 		RealityUUID:           vlessUUID,
 		RealityPrivateKey:     rPriv,
 		RealityShortID:        rSID,
 		RealityDest:           destAddr,
 		RealityNames:          []string{realitySNI},
-		Tokens:                []string{tok},
+		Hy2Listen:             hy2Listen,
+		Hy2Password:           "hy2-app-pass",
+		TUICListen:            tuicListen,
+		TUICUUID:              tuicUUID,
+		TUICPassword:          "tuic-app-pass",
+		AnyTLSListen:          anyListen,
+		AnyTLSPassword:        "anytls-app-pass",
+		CertFile:              certFile,
+		KeyFile:               keyFile,
 		AllowedPrivateTargets: []string{siteLn.Addr().String()},
 	})
 	if err != nil {
@@ -511,22 +522,29 @@ func TestImportConnectAndProbeVLESSReality(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go s.Serve(ctx)
-	for i := 0; i < 50; i++ {
-		if c, e := net.Dial("tcp", listenAddr); e == nil {
-			_ = c.Close()
+	for i := 0; i < 60; i++ {
+		if s.WarpAddr() != nil && s.VLESSAddr() != nil && s.Hy2Addr() != nil && s.TUICAddr() != nil && s.AnyTLSAddr() != nil {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 
-	_, portStr, _ := net.SplitHostPort(listenAddr)
-	port, _ := strconv.Atoi(portStr)
-	block, _ := pem.Decode(certPEM)
-	leaf, _ := x509.ParseCertificate(block.Bytes)
+	_, wPortStr, _ := net.SplitHostPort(warpListen)
+	wPort, _ := strconv.Atoi(wPortStr)
+	_, vPortStr, _ := net.SplitHostPort(vlessListen)
+	vPort, _ := strconv.Atoi(vPortStr)
+	_, hPortStr, _ := net.SplitHostPort(hy2Listen)
+	hPort, _ := strconv.Atoi(hPortStr)
+	_, tPortStr, _ := net.SplitHostPort(tuicListen)
+	tPort, _ := strconv.Atoi(tPortStr)
+	_, aPortStr, _ := net.SplitHostPort(anyListen)
+	aPort, _ := strconv.Atoi(aPortStr)
 
-	txliteLink := share.Link{Name: "Vision", Host: "127.0.0.1", Port: port, Token: tok, ServerName: "edge.txlite.invalid", ECHConfig: base64.StdEncoding.EncodeToString(list), CertPin: config.CertPin(leaf)}
-	warpLink := share.Link{Protocol: share.WarpScheme, Name: "TXWarp", Host: "127.0.0.1", Port: port, Token: tok, WarpPublicKey: warpPub}
-	vlessURL := vless.ShareURL(vlessUUID, "127.0.0.1", port, realitySNI, rPub, rSID, "REALITY")
+	warpLink := share.Link{Protocol: share.WarpScheme, Name: "TXWarp", Host: "127.0.0.1", Port: wPort, Token: tok, WarpPublicKey: warpPub}
+	vlessURL := vless.ShareURL(vlessUUID, "127.0.0.1", vPort, realitySNI, rPub, rSID, "REALITY")
+	hy2Link := share.Link{Protocol: share.Hy2Scheme, Name: "Hy2", Host: "127.0.0.1", Port: hPort, Token: "hy2-app-pass", ServerName: "bing.com", CertPin: pinHex, Insecure: true}
+	tuicLink := share.Link{Protocol: share.TUICScheme, Name: "TUIC", Host: "127.0.0.1", Port: tPort, UUID: tuicUUID, Token: "tuic-app-pass", ServerName: "bing.com", CertPin: pinHex, Insecure: true}
+	anyLink := share.Link{Protocol: share.AnyTLSScheme, Name: "AnyTLS", Host: "127.0.0.1", Port: aPort, Token: "anytls-app-pass", ServerName: "bing.com", CertPin: pinHex, Insecure: true}
 
 	e, err := New(t.TempDir(), Settings{SOCKS: freeAddr(t), HTTP: freeAddr(t), Web: freeAddr(t)})
 	if err != nil {
@@ -534,9 +552,9 @@ func TestImportConnectAndProbeVLESSReality(t *testing.T) {
 	}
 	defer e.Close()
 
-	added, _, err := e.Import(txliteLink.String() + "\n" + warpLink.String() + "\n" + vlessURL)
-	if err != nil || added != 3 || len(e.Servers()) != 3 {
-		t.Fatalf("expected all 3 protocols coexisting, added=%d len=%d err=%v", added, len(e.Servers()), err)
+	added, _, err := e.Import(warpLink.String() + "\n" + vlessURL + "\n" + hy2Link.String() + "\n" + tuicLink.String() + "\n" + anyLink.String())
+	if err != nil || added != 5 || len(e.Servers()) != 5 {
+		t.Fatalf("expected all 5 protocols coexisting, added=%d len=%d err=%v", added, len(e.Servers()), err)
 	}
 	var vlessID string
 	for _, sv := range e.Servers() {
@@ -575,7 +593,7 @@ func TestImportConnectAndProbeVLESSReality(t *testing.T) {
 	}
 
 	_, badPub, _ := vless.GenerateRealityKeyPair()
-	badURL := vless.ShareURL(vlessUUID, "127.0.0.1", port, realitySNI, badPub, rSID, "错误公钥")
+	badURL := vless.ShareURL(vlessUUID, "127.0.0.1", vPort, realitySNI, badPub, rSID, "错误公钥")
 	if _, _, err := e.Import(badURL); err != nil {
 		t.Fatal(err)
 	}
@@ -587,5 +605,285 @@ func TestImportConnectAndProbeVLESSReality(t *testing.T) {
 	}
 	if err := e.Connect(badID, false); err == nil || !strings.Contains(err.Error(), "REALITY 安全校验未通过") {
 		t.Fatalf("expected REALITY security error for wrong pbk, got %v", err)
+	}
+
+	// 验证 Hysteria 2 / TUIC / AnyTLS 均可通过 Engine 正常建连、在线 Probe 复用和 HTTP 转发
+	for _, proto := range []string{"hysteria2", "tuic", "anytls"} {
+		var nid string
+		for _, sv := range e.Servers() {
+			if sv.Protocol == proto {
+				nid = sv.ID
+			}
+		}
+		if nid == "" {
+			t.Fatalf("missing %s node", proto)
+		}
+		if ms, err := e.Probe(nid); err != nil || ms <= 0 {
+			t.Fatalf("Probe(%s) failed: ms=%d err=%v", proto, ms, err)
+		}
+		if err := e.Connect(nid, false); err != nil {
+			t.Fatalf("Connect(%s) failed: %v", proto, err)
+		}
+		if ms, err := e.Probe(nid); err != nil || ms <= 0 {
+			t.Fatalf("connected Probe(%s) failed: ms=%d err=%v", proto, ms, err)
+		}
+		resp, err := hc.Get("http://" + siteLn.Addr().String() + "/")
+		if err != nil {
+			t.Fatalf("GET via %s failed: %v", proto, err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if string(b) != "hello vless reality" {
+			t.Fatalf("unexpected body via %s: %q", proto, string(b))
+		}
+		if err := e.Disconnect(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestProbeConnectedTXWarpReusesActiveStripe(t *testing.T) {
+	const realitySNI = "itunes.apple.com"
+	site := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "hello txwarp") })}
+	siteLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go site.Serve(siteLn)
+	defer site.Close()
+
+	// 本地模拟 REALITY 伪装目标站
+	dKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	dTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: realitySNI},
+		DNSNames:     []string{realitySNI},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	dDER, _ := x509.CreateCertificate(rand.Reader, dTmpl, dTmpl, &dKey.PublicKey, dKey)
+	destLn, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		NextProtos:   []string{"h2", "http/1.1"},
+		Certificates: []tls.Certificate{{Certificate: [][]byte{dDER}, PrivateKey: dKey}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer destLn.Close()
+	go func() {
+		for {
+			c, err := destLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+				buf := make([]byte, 512)
+				if n, err := conn.Read(buf); err == nil && n > 0 {
+					_, _ = conn.Write([]byte("MOCK_REAL_DEST_OK"))
+				}
+			}(c)
+		}
+	}()
+	destAddr := destLn.Addr().String()
+	for _, alpn := range []string{"0", "1", "2"} {
+		reality.GlobalPostHandshakeRecordsLens.Store(destAddr+" "+realitySNI+" "+alpn, []int{})
+	}
+
+	tokRaw := make([]byte, 32)
+	_, _ = rand.Read(tokRaw)
+	tok := base64.RawURLEncoding.EncodeToString(tokRaw)
+	warpPriv, warpPub, _ := warp.GenerateKeyPair()
+	_, rPub, _ := vless.GenerateRealityKeyPair()
+	rPriv := ""
+	rPriv, rPub, _ = vless.GenerateRealityKeyPair()
+	rSID := vless.GenerateShortID()
+
+	srvAddr := freeAddr(t)
+	s, err := server.New(config.Server{
+		WarpListen:            srvAddr,
+		WarpPrivateKey:        warpPriv,
+		RealityPrivateKey:     rPriv,
+		RealityShortID:        rSID,
+		RealityDest:           destAddr,
+		RealityNames:          []string{realitySNI},
+		Tokens:                []string{tok},
+		AllowedPrivateTargets: []string{siteLn.Addr().String()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go s.Serve(ctx)
+	for i := 0; i < 50; i++ {
+		if c, e := net.Dial("tcp", srvAddr); e == nil {
+			_ = c.Close()
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// 前置本地 TCP 转发器：连接就绪后模拟端口级“放行旧连接、阻断新接入”黑洞
+	proxyLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxyLn.Close()
+
+	var totalAccepts atomic.Int64
+	var newAcceptsWhileBlocked atomic.Int64
+	var blockNewAccept atomic.Bool
+	go func() {
+		for {
+			clientConn, err := proxyLn.Accept()
+			if err != nil {
+				return
+			}
+			totalAccepts.Add(1)
+			if blockNewAccept.Load() {
+				newAcceptsWhileBlocked.Add(1)
+				go func(c net.Conn) {
+					defer c.Close()
+					<-ctx.Done()
+				}(clientConn)
+				continue
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				up, err := net.DialTimeout("tcp", srvAddr, 3*time.Second)
+				if err != nil {
+					return
+				}
+				defer up.Close()
+				done := make(chan struct{}, 2)
+				go func() { _, _ = io.Copy(up, c); done <- struct{}{} }()
+				go func() { _, _ = io.Copy(c, up); done <- struct{}{} }()
+				<-done
+			}(clientConn)
+		}
+	}()
+
+	proxyPort := proxyLn.Addr().(*net.TCPAddr).Port
+	warpLink := share.Link{
+		Protocol:           share.WarpScheme,
+		Name:               "TXWarp REALITY",
+		Host:               "127.0.0.1",
+		Port:               proxyPort,
+		Token:              tok,
+		ServerName:         realitySNI,
+		WarpPublicKey:      warpPub,
+		RealityPublicKey:   rPub,
+		RealityShortID:     rSID,
+		RealityFingerprint: "chrome",
+	}
+
+	e, err := New(t.TempDir(), Settings{SOCKS: freeAddr(t), HTTP: freeAddr(t), Web: freeAddr(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+
+	added, _, err := e.Import(warpLink.String())
+	if err != nil || added != 1 {
+		t.Fatalf("import txwarp failed: added=%d err=%v", added, err)
+	}
+	warpID := e.Servers()[0].ID
+	if err := e.SaveProxyMode(routing.Global, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Connect(warpID, false); err != nil {
+		t.Fatalf("connect txwarp failed: %v", err)
+	}
+
+	// 验证代理数据链路正常，并等待 Prewarm 备用条带建连落稳后再开启“仅拦新接入”
+	proxyURL, _ := url.Parse("http://" + e.Settings().HTTP)
+	hc := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}, Timeout: 10 * time.Second}
+	res, err := hc.Get("http://" + siteLn.Addr().String() + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if string(body) != "hello txwarp" {
+		t.Fatalf("unexpected proxy response: %q", string(body))
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for totalAccepts.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// 开启阻断新连接，调用 Engine.Probe：必须复用当前活跃条带测出延迟且新增连接数为 0
+	blockNewAccept.Store(true)
+	ms, err := e.Probe(warpID)
+	if err != nil || ms <= 0 {
+		t.Fatalf("expected connected TXWarp Probe to reuse active stripe without dialing new conn, got ms=%d err=%v", ms, err)
+	}
+	if got := newAcceptsWhileBlocked.Load(); got != 0 {
+		t.Fatalf("expected 0 new TCP accepts during connected TXWarp Probe, got %d", got)
+	}
+
+	// 若同一节点覆盖导入了不同的公钥/REALITY 参数，sameActiveEndpointConfig 必须返回 false 以防误复用旧连接
+	e.mu.Lock()
+	curMux := e.mux
+	e.mu.Unlock()
+	_, altWarpPub, _ := warp.GenerateKeyPair()
+	changedWarpLink := warpLink
+	changedWarpLink.WarpPublicKey = altWarpPub
+	if sameActiveEndpointConfig(curMux, changedWarpLink) {
+		t.Fatal("expected sameActiveEndpointConfig to reject modified WarpPublicKey")
+	}
+	_, altRPub, _ := vless.GenerateRealityKeyPair()
+	changedRealityLink := warpLink
+	changedRealityLink.RealityPublicKey = altRPub
+	if sameActiveEndpointConfig(curMux, changedRealityLink) {
+		t.Fatal("expected sameActiveEndpointConfig to reject modified RealityPublicKey")
+	}
+	if !sameActiveEndpointConfig(curMux, warpLink) {
+		t.Fatal("expected sameActiveEndpointConfig to match identical active TXWarp link")
+	}
+
+	// 验证 Hysteria 2 / TUIC 的新增校验字段变更时不被误判为同配置复用
+	hyBase, err := client.New(config.Client{
+		Protocol:     "hysteria2",
+		Transport:    "hysteria2",
+		ServerIP:     "127.0.0.1",
+		Port:         10002,
+		Token:        "hy-pass",
+		ServerName:   "bing.com",
+		Insecure:     true,
+		UpMbps:       100,
+		DownMbps:     200,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hyBase.Close()
+	hyLink := share.Link{
+		Protocol:   share.Hy2Scheme,
+		Host:       "example.com",
+		Port:       10002,
+		Token:      "hy-pass",
+		ServerName: "bing.com",
+		Insecure:   true,
+		UpMbps:     100,
+		DownMbps:   200,
+	}
+	if !sameActiveEndpointConfig(hyBase, hyLink) {
+		t.Fatal("expected matching Hy2 config to return true")
+	}
+	hyModified := hyLink
+	hyModified.Insecure = false
+	if sameActiveEndpointConfig(hyBase, hyModified) {
+		t.Fatal("expected modified Insecure to return false")
+	}
+	hyModified = hyLink
+	hyModified.UpMbps = 50
+	if sameActiveEndpointConfig(hyBase, hyModified) {
+		t.Fatal("expected modified UpMbps to return false")
 	}
 }

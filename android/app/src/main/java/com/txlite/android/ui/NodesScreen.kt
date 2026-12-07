@@ -3,6 +3,7 @@ package com.txlite.android.ui
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -86,8 +87,14 @@ fun NodesScreen(
     var renameText by remember { mutableStateOf("") }
 
     val isConnected = vpnEvent.running || status.connected
+    val isDegraded = isConnected && (status.connectionState == "degraded" || status.connectionStage == "degraded")
     val isConnecting = vpnEvent.connecting || status.connectionState == "connecting"
-    val activeNode = servers.find { it.id == (if (isConnected || isConnecting) status.nodeId else selectedId) }
+    val targetNodeId = when {
+        status.nodeId.isNotEmpty() && (isConnected || isConnecting) -> status.nodeId
+        else -> selectedId
+    }
+    val activeNode = servers.find { it.id == targetNodeId }
+    val dark = isSystemInDarkTheme()
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -117,15 +124,14 @@ fun NodesScreen(
                     shape = RoundedCornerShape(999.dp),
                     color = if (isConnected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceVariant,
                 ) {
-                    val protoText = when {
-                        isConnected && status.activeTransport == "txwarp" -> "TXWARP"
-                        isConnected && status.activeTransport == "vless" -> "REALITY"
-                        isConnected && status.activeTransport == "vision" -> "VISION"
-                        isConnected && status.activeTransport == "h2" -> "H2"
-                        isConnected -> "TCP"
-                        activeNode?.protocol == "txwarp" -> "TXWARP"
-                        activeNode?.protocol == "vless" -> "REALITY"
-                        else -> "VISION"
+                    val protoKey = if (isConnected) status.activeTransport else (activeNode?.protocol ?: "txwarp")
+                    val protoText = when (protoKey) {
+                        "txwarp" -> "TXWARP"
+                        "vless" -> "REALITY"
+                        "hysteria2" -> "HY2"
+                        "tuic" -> "TUIC"
+                        "anytls" -> "ANYTLS"
+                        else -> "TXWARP"
                     }
                     Text(
                         text = protoText,
@@ -158,6 +164,7 @@ fun NodesScreen(
                                     .clip(CircleShape)
                                     .background(
                                         when {
+                                            isDegraded -> Color(0xFFEF4444)
                                             isConnected -> Color(0xFF10B981)
                                             isConnecting -> Color(0xFFF59E0B)
                                             else -> MaterialTheme.colorScheme.outline
@@ -169,6 +176,7 @@ fun NodesScreen(
                                 Text(
                                     text = when {
                                         isConnecting -> "正在建立安全连接…"
+                                        isDegraded -> "连接异常 · ${if (status.proxyMode == "global") "全局代理" else "绕过大陆"}"
                                         isConnected -> "已启用 · ${if (status.proxyMode == "global") "全局代理" else "绕过大陆"}"
                                         else -> "未连接"
                                     },
@@ -357,7 +365,7 @@ fun NodesScreen(
                     ) {
                         Text("尚未添加服务器节点", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                         Text(
-                            "请点击上方「扫码」扫描服务器管理面板二维码，或复制 txwarp://、txlite://、vless:// 分享链接后点击「剪贴板」完成导入。",
+                            "请点击上方「扫码」扫描服务器管理面板二维码，或复制 txwarp://、vless://、hysteria2://、tuic://、anytls:// 分享链接后点击「剪贴板」完成导入。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -422,28 +430,35 @@ fun NodesScreen(
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f, fill = false),
                                 )
-                                val isWarp = srv.protocol == "txwarp"
-                                val isVless = srv.protocol == "vless"
                                 Surface(
                                     shape = RoundedCornerShape(6.dp),
-                                    color = when {
-                                        isWarp -> Color(0x26F59E0B)
-                                        isVless -> Color(0x247C3AED)
+                                    color = when (srv.protocol) {
+                                        "txwarp" -> Color(0x26F59E0B)
+                                        "vless" -> Color(0x247C3AED)
+                                        "hysteria2" -> Color(0x2410B981)
+                                        "tuic" -> Color(0x240EA5E9)
+                                        "anytls" -> Color(0x24F43F5E)
                                         else -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)
                                     },
                                 ) {
                                     Text(
-                                        text = when {
-                                            isWarp -> "TXWarp"
-                                            isVless -> "REALITY"
-                                            else -> "Vision"
+                                        text = when (srv.protocol) {
+                                            "txwarp" -> "TXWarp"
+                                            "vless" -> "REALITY"
+                                            "hysteria2" -> "Hysteria 2"
+                                            "tuic" -> "TUIC v5"
+                                            "anytls" -> "AnyTLS"
+                                            else -> "TXWarp"
                                         },
                                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
                                         style = MaterialTheme.typography.labelSmall,
                                         fontWeight = FontWeight.SemiBold,
-                                        color = when {
-                                            isWarp -> Color(0xFFD97706)
-                                            isVless -> Color(0xFF7C3AED)
+                                        color = when (srv.protocol) {
+                                            "txwarp" -> if (dark) Color(0xFFFBBF24) else Color(0xFFD97706)
+                                            "vless" -> if (dark) Color(0xFFC4B5FD) else Color(0xFF7C3AED)
+                                            "hysteria2" -> if (dark) Color(0xFF34D399) else Color(0xFF047857)
+                                            "tuic" -> if (dark) Color(0xFF38BDF8) else Color(0xFF0369A1)
+                                            "anytls" -> if (dark) Color(0xFFFDA4AF) else Color(0xFFBE123C)
                                             else -> MaterialTheme.colorScheme.primary
                                         },
                                     )
@@ -466,7 +481,7 @@ fun NodesScreen(
                         val latencyText = when {
                             probing -> "测试中"
                             probe == null -> "—"
-                            probe.error.isNotEmpty() -> "超时"
+                            probe.error.isNotEmpty() -> probe.error.take(12)
                             else -> "${probe.ms} ms"
                         }
                         val latencyColor = when {
@@ -525,7 +540,7 @@ fun NodesScreen(
                 OutlinedTextField(
                     value = manualText,
                     onValueChange = { manualText = it },
-                    label = { Text("txwarp://、txlite:// 或 vless:// 分享链接（可多行）") },
+                    label = { Text("txwarp://、vless://、hysteria2://、tuic:// 或 anytls:// 分享链接（可多行）") },
                     minLines = 3,
                     maxLines = 6,
                     modifier = Modifier.fillMaxWidth(),

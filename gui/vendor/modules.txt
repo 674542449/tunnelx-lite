@@ -7,19 +7,69 @@ git.sr.ht/~jackmordaunt/go-toast/v2/tmpl
 git.sr.ht/~jackmordaunt/go-toast/v2/wintoast
 # github.com/674542449/tunnelx-lite v0.0.0 => ..
 ## explicit; go 1.27.0
+github.com/674542449/tunnelx-lite/internal/anytls
 github.com/674542449/tunnelx-lite/internal/app
 github.com/674542449/tunnelx-lite/internal/client
 github.com/674542449/tunnelx-lite/internal/config
 github.com/674542449/tunnelx-lite/internal/diagnostics
 github.com/674542449/tunnelx-lite/internal/fsutil
+github.com/674542449/tunnelx-lite/internal/hy2
 github.com/674542449/tunnelx-lite/internal/processowner
 github.com/674542449/tunnelx-lite/internal/routing
 github.com/674542449/tunnelx-lite/internal/share
 github.com/674542449/tunnelx-lite/internal/systemproxy
+github.com/674542449/tunnelx-lite/internal/tuic
 github.com/674542449/tunnelx-lite/internal/tunmode
 github.com/674542449/tunnelx-lite/internal/vless
 github.com/674542449/tunnelx-lite/internal/warp
-github.com/674542449/tunnelx-lite/internal/wire
+# github.com/andybalholm/brotli v1.1.0
+## explicit; go 1.13
+github.com/andybalholm/brotli
+github.com/andybalholm/brotli/matchfinder
+# github.com/anytls/sing-anytls v0.0.13
+## explicit; go 1.23.1
+github.com/anytls/sing-anytls
+github.com/anytls/sing-anytls/internal/pipe
+github.com/anytls/sing-anytls/internal/skiplist
+github.com/anytls/sing-anytls/padding
+github.com/anytls/sing-anytls/session
+github.com/anytls/sing-anytls/util
+# github.com/apernet/hysteria/core/v2 v2.14.0
+## explicit; go 1.26.0
+github.com/apernet/hysteria/core/v2/client
+github.com/apernet/hysteria/core/v2/errors
+github.com/apernet/hysteria/core/v2/internal/congestion
+github.com/apernet/hysteria/core/v2/internal/congestion/bbr
+github.com/apernet/hysteria/core/v2/internal/congestion/brutal
+github.com/apernet/hysteria/core/v2/internal/congestion/common
+github.com/apernet/hysteria/core/v2/internal/frag
+github.com/apernet/hysteria/core/v2/internal/pmtud
+github.com/apernet/hysteria/core/v2/internal/protocol
+github.com/apernet/hysteria/core/v2/internal/utils
+github.com/apernet/hysteria/core/v2/server
+# github.com/apernet/quic-go v0.65.1-0.20261109005002-2895f039137a
+## explicit; go 1.26.0
+github.com/apernet/quic-go
+github.com/apernet/quic-go/congestion
+github.com/apernet/quic-go/http3
+github.com/apernet/quic-go/http3/qlog
+github.com/apernet/quic-go/internal/ackhandler
+github.com/apernet/quic-go/internal/congestion
+github.com/apernet/quic-go/internal/handshake
+github.com/apernet/quic-go/internal/monotime
+github.com/apernet/quic-go/internal/protocol
+github.com/apernet/quic-go/internal/qerr
+github.com/apernet/quic-go/internal/utils
+github.com/apernet/quic-go/internal/utils/linkedlist
+github.com/apernet/quic-go/internal/utils/minheap
+github.com/apernet/quic-go/internal/utils/ringbuffer
+github.com/apernet/quic-go/internal/utils/tree
+github.com/apernet/quic-go/internal/wire
+github.com/apernet/quic-go/monotime
+github.com/apernet/quic-go/qlog
+github.com/apernet/quic-go/qlogwriter
+github.com/apernet/quic-go/qlogwriter/jsontext
+github.com/apernet/quic-go/quicvarint
 # github.com/bep/debounce v1.2.1
 ## explicit
 github.com/bep/debounce
@@ -123,19 +173,59 @@ github.com/pkg/browser
 # github.com/pkg/errors v0.9.1
 ## explicit
 github.com/pkg/errors
+# github.com/quic-go/qpack v0.6.0
+## explicit; go 1.24
+github.com/quic-go/qpack
+# github.com/refraction-networking/utls v1.8.2
+## explicit; go 1.24
+github.com/refraction-networking/utls
+github.com/refraction-networking/utls/dicttls
+github.com/refraction-networking/utls/internal/boring
+github.com/refraction-networking/utls/internal/byteorder
+github.com/refraction-networking/utls/internal/fips140tls
+github.com/refraction-networking/utls/internal/helper
+github.com/refraction-networking/utls/internal/hkdf
+github.com/refraction-networking/utls/internal/hpke
+github.com/refraction-networking/utls/internal/quicvarint
+github.com/refraction-networking/utls/internal/quicvarint/protocol
+github.com/refraction-networking/utls/internal/tls12
+github.com/refraction-networking/utls/internal/tls13
 # github.com/rivo/uniseg v0.4.7
 ## explicit; go 1.18
 github.com/rivo/uniseg
 # github.com/rogpeppe/go-internal v1.16.0
 ## explicit; go 1.25
+# github.com/sagernet/sing v0.6.1
+## explicit; go 1.20
+github.com/sagernet/sing/common
+github.com/sagernet/sing/common/atomic
+github.com/sagernet/sing/common/auth
+github.com/sagernet/sing/common/buf
+github.com/sagernet/sing/common/bufio
+github.com/sagernet/sing/common/debug
+github.com/sagernet/sing/common/exceptions
+github.com/sagernet/sing/common/format
+github.com/sagernet/sing/common/logger
+github.com/sagernet/sing/common/metadata
+github.com/sagernet/sing/common/network
+github.com/sagernet/sing/common/task
+github.com/sagernet/sing/common/x/constraints
 # github.com/samber/lo v1.49.1
 ## explicit; go 1.18
 github.com/samber/lo
 github.com/samber/lo/internal/constraints
 github.com/samber/lo/internal/rand
 github.com/samber/lo/mutable
+# github.com/stretchr/objx v0.5.3
+## explicit; go 1.20
+github.com/stretchr/objx
 # github.com/stretchr/testify v1.12.1
 ## explicit; go 1.17
+github.com/stretchr/testify/assert
+github.com/stretchr/testify/assert/yaml
+github.com/stretchr/testify/internal/difflib
+github.com/stretchr/testify/internal/spew
+github.com/stretchr/testify/mock
 # github.com/tkrajina/go-reflector v0.5.8
 ## explicit; go 1.17
 github.com/tkrajina/go-reflector/reflector
@@ -219,10 +309,14 @@ github.com/xtls/utls/internal/quicvarint
 github.com/xtls/utls/internal/quicvarint/protocol
 github.com/xtls/utls/internal/tls12
 github.com/xtls/utls/internal/tls13
+# go.yaml.in/yaml/v3 v3.0.5
+## explicit; go 1.16
+go.yaml.in/yaml/v3
 # golang.org/x/crypto v0.57.0
 ## explicit; go 1.26.0
 golang.org/x/crypto/acme
 golang.org/x/crypto/acme/autocert
+golang.org/x/crypto/blake2b
 golang.org/x/crypto/chacha20
 golang.org/x/crypto/chacha20poly1305
 golang.org/x/crypto/cryptobyte
@@ -231,8 +325,12 @@ golang.org/x/crypto/hkdf
 golang.org/x/crypto/internal/alias
 golang.org/x/crypto/internal/poly1305
 golang.org/x/crypto/sha3
+# golang.org/x/exp v0.0.0-20240506185415-9bf2ced13842
+## explicit; go 1.20
+golang.org/x/exp/constraints
 # golang.org/x/net v0.59.0
 ## explicit; go 1.26.0
+golang.org/x/net/bpf
 golang.org/x/net/dns/dnsmessage
 golang.org/x/net/html
 golang.org/x/net/html/atom
@@ -243,6 +341,10 @@ golang.org/x/net/http2/hpack
 golang.org/x/net/idna
 golang.org/x/net/internal/httpcommon
 golang.org/x/net/internal/httpsfv
+golang.org/x/net/internal/iana
+golang.org/x/net/internal/socket
+golang.org/x/net/ipv4
+golang.org/x/net/ipv6
 # golang.org/x/sys v0.48.0
 ## explicit; go 1.26.0
 golang.org/x/sys/cpu

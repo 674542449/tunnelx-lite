@@ -16,7 +16,7 @@ func (m *Mux) IsVLESS() bool {
 func (m *Mux) vlessClient() (*vless.Client, error) {
 	m.vlessMu.Lock()
 	defer m.vlessMu.Unlock()
-	if m.closed {
+	if m.closed.Load() {
 		return nil, errors.New("client closed")
 	}
 	if m.vless != nil {

@@ -35,9 +35,11 @@ async function refreshStatus() {
     ['磁盘占用', sys.disk_total ? bytes(sys.disk_total - sys.disk_free) + ' / ' + bytes(sys.disk_total) : '—'],
     ['拥塞控制', (sys.congestion || '—') + (sys.qdisc ? ' + ' + sys.qdisc : '')],
     ['公网 IPv4', s.ipv4 || '未检测到'], ['公网 IPv6', s.ipv6 || '未检测到'],
-    ['TCP 代理端口', s.port + ' / TCP（TXWarp + Vision' + (s.reality_enabled ? ' + REALITY 复用' : ' 复用') + '）'],
-    ['TXWarp 协议', s.warp_enabled === false ? '未就绪' : '已启用（多路流复用）'],
-    ['VLESS + REALITY', s.reality_enabled ? '已启用（目标域名 ' + (s.reality_sni || 'itunes.apple.com') + '）' : '已停用'],
+    ['TXWarp', s.warp_enabled ? (s.port + ' / TCP（已启用）') : '已停用'],
+    ['VLESS + REALITY', s.vless_enabled ? (s.vless_port + ' / TCP（SNI: ' + (s.reality_sni || 'itunes.apple.com') + '）') : '已停用'],
+    ['Hysteria 2', s.hy2_enabled ? (s.hy2_port + ' / UDP' + (s.hy2_obfs ? ' · ' + s.hy2_obfs : ' · 原生 UDP')) : '已停用'],
+    ['TUIC v5', s.tuic_enabled ? (s.tuic_port + ' / UDP（原生 UDP）') : '已停用'],
+    ['AnyTLS', s.anytls_enabled ? (s.anytls_port + ' / TCP（TLS SNI: ' + (s.tls_sni || 'bing.com') + '）') : '已停用'],
     ['管理面板端口', s.panel_port + ' / TCP'],
     ['入站监听方式', { '': '双栈监听（IPv4 + IPv6）', ipv4: '仅限 IPv4', ipv6: '仅限 IPv6' }[s.inbound || '']],
     ['出站连接策略', '仅限 IPv4（固定）'],
@@ -61,8 +63,26 @@ async function loadLinks() {
 
 async function loadSettings() {
   const s = await api('settings'), f = $('settings');
-  f.name.value = s.name; f.port.value = s.port; f.reality_enabled.value = s.reality_enabled === false ? 'false' : 'true'; f.reality_sni.value = s.reality_sni || ''; f.inbound.value = s.inbound || ''; f.outbound_ip.value = 'ipv4'; f.bandwidth_mbps.value = Math.round(s.bandwidth_mbps * 100) / 100; f.hosts.value = (s.hosts || []).join('\n');
+  f.name.value = s.name;
+  f.warp_enabled.value = s.warp_enabled === false ? 'false' : 'true';
+  f.port.value = s.port ?? 0;
+  f.reality_enabled.value = s.reality_enabled === false ? 'false' : 'true';
+  f.vless_port.value = s.vless_port ?? 0;
+  f.hy2_enabled.value = s.hy2_enabled === false ? 'false' : 'true';
+  f.hy2_port.value = s.hy2_port ?? 0;
+  f.hy2_obfs.value = s.hy2_obfs || '';
+  f.tuic_enabled.value = s.tuic_enabled === false ? 'false' : 'true';
+  f.tuic_port.value = s.tuic_port ?? 0;
+  f.anytls_enabled.value = s.anytls_enabled === false ? 'false' : 'true';
+  f.anytls_port.value = s.anytls_port ?? 0;
+  f.reality_sni.value = s.reality_sni || '';
+  f.tls_sni.value = s.tls_sni || 'bing.com';
+  f.inbound.value = s.inbound || '';
+  f.outbound_ip.value = 'ipv4';
+  f.bandwidth_mbps.value = Number(s.bandwidth_mbps) > 0 ? Number(Number(s.bandwidth_mbps).toFixed(4)) : 0;
+  f.hosts.value = (s.hosts || []).join('\n');
 }
+
 async function loadLogs() { const lines = await api('logs'); $('logs').textContent = lines.length ? lines.slice(-200).join('\n') : '暂无日志'; $('logs').scrollTop = $('logs').scrollHeight; }
 
 async function afterChange(result) {
@@ -73,9 +93,32 @@ async function afterChange(result) {
 async function guard(button, fn) { button.disabled = true; try { await fn(); } catch (e) { notice(e.message, true); } finally { button.disabled = false; } }
 
 $('login-form').onsubmit = async e => { e.preventDefault(); $('login-error').textContent = ''; try { await api('login', { password: $('password').value }); $('password').value = ''; await showApp(); } catch (err) { $('login-error').textContent = err.message; } };
-$('settings').onsubmit = e => { e.preventDefault(); const f = e.target; guard(f.querySelector('button'), async () => afterChange(await api('settings', { name: f.name.value, port: Number(f.port.value), reality_enabled: f.reality_enabled.value === 'true', reality_sni: f.reality_sni.value.trim(), inbound: f.inbound.value, outbound_ip: 'ipv4', bandwidth_mbps: Number(f.bandwidth_mbps.value), hosts: f.hosts.value.split(/\s+/).filter(Boolean) }))); };
+$('settings').onsubmit = e => {
+  e.preventDefault();
+  const f = e.target;
+  guard(f.querySelector('button'), async () => afterChange(await api('settings', {
+    name: f.name.value,
+    warp_enabled: f.warp_enabled.value === 'true',
+    port: Number(f.port.value),
+    reality_enabled: f.reality_enabled.value === 'true',
+    vless_port: Number(f.vless_port.value),
+    hy2_enabled: f.hy2_enabled.value === 'true',
+    hy2_port: Number(f.hy2_port.value),
+    hy2_obfs: f.hy2_obfs.value,
+    tuic_enabled: f.tuic_enabled.value === 'true',
+    tuic_port: Number(f.tuic_port.value),
+    anytls_enabled: f.anytls_enabled.value === 'true',
+    anytls_port: Number(f.anytls_port.value),
+    reality_sni: f.reality_sni.value.trim(),
+    tls_sni: f.tls_sni.value.trim(),
+    inbound: f.inbound.value,
+    outbound_ip: 'ipv4',
+    bandwidth_mbps: Number(f.bandwidth_mbps.value),
+    hosts: f.hosts.value.split(/\s+/).filter(Boolean),
+  })));
+};
 $('password-form').onsubmit = e => { e.preventDefault(); const f = e.target; guard(f.querySelector('button'), async () => { await api('password', { current: f.current.value, new: f.new.value }); f.reset(); notice('面板密码已修改，其他已登录会话需重新登录'); }); };
-$('reset-token').onclick = e => { if (!confirm('重置密钥后原有分享链接将立即失效，客户端需重新导入新链接。是否确认重置？')) return; guard(e.target, async () => afterChange(await api('token/reset', {}))); };
+$('reset-token').onclick = e => { if (!confirm('重置全部协议密钥后，原有分享链接将立即失效，客户端需重新导入新链接。是否确认重置？')) return; guard(e.target, async () => afterChange(await api('token/reset', {}))); };
 $('reset-traffic').onclick = e => { if (!confirm('是否确认清零累计流量统计数据？')) return; guard(e.target, async () => { notice((await api('traffic/reset', {})).message); prev = null; await refreshStatus(); }); };
 $('restart').onclick = e => { if (!confirm('是否确认重启服务？现有连接将短暂中断。')) return; guard(e.target, async () => afterChange(await api('restart', {}))); };
 $('refresh-logs').onclick = e => guard(e.target, loadLogs);

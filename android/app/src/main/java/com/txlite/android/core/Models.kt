@@ -6,7 +6,7 @@ data class ServerItem(
     val host: String,
     val port: Int,
     val family: String,
-    val protocol: String = "txlite",
+    val protocol: String = "txwarp",
 )
 
 data class ProbeResultItem(
@@ -42,7 +42,8 @@ data class EngineStatus(
     val directPresets: List<String> = emptyList(),
     val availableDirectPresets: List<DirectPresetItem> = emptyList(),
     val transportPreference: String = "tcp",
-    val activeTransport: String = "tcp",
+    val activeTransport: String = "txwarp",
+    val udpSupported: Boolean = false,
     val dnsOverride: Boolean = true,
     val domesticDns: List<String> = emptyList(),
     val remoteDns: List<String> = emptyList(),

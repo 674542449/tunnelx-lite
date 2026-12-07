@@ -14,6 +14,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"strconv"
 	"strings"
@@ -74,7 +75,7 @@ type Client struct {
 
 func selectClientHelloID(fp string) utls.ClientHelloID {
 	switch strings.ToLower(strings.TrimSpace(fp)) {
-	case "", "chrome":
+	case "", "chrome", "android":
 		return utls.HelloChrome_Auto
 	case "ios":
 		return utls.HelloIOS_Auto
@@ -84,10 +85,15 @@ func selectClientHelloID(fp string) utls.ClientHelloID {
 		return utls.HelloFirefox_Auto
 	case "edge":
 		return utls.HelloEdge_Auto
-	case "android":
-		return utls.HelloAndroid_11_OkHttp
 	case "random", "randomized":
-		return utls.HelloRandomizedALPN
+		choices := []utls.ClientHelloID{
+			utls.HelloChrome_Auto,
+			utls.HelloFirefox_Auto,
+			utls.HelloSafari_Auto,
+			utls.HelloIOS_Auto,
+			utls.HelloEdge_Auto,
+		}
+		return choices[rand.IntN(len(choices))]
 	default:
 		return utls.HelloChrome_Auto
 	}
@@ -303,15 +309,62 @@ func dialRealityParsed(ctx context.Context, cfg RealityDialConfig, serverPub *ec
 	return uConn, nil
 }
 
-// Probe 执行一次 1-RTT REALITY 握手校验并测量往返延迟。
+// Probe 执行一次 1-RTT REALITY 握手与 VLESS UUID 鉴权校验并测量往返延迟。
 func (c *Client) Probe(ctx context.Context) (time.Duration, error) {
-	started := time.Now()
-	uc, err := c.DialReality(ctx)
-	if err != nil {
+	probeTarget := func(host string, port uint16, httpReq string) (time.Duration, error) {
+		reqHdr, err := EncodeRequestHeader(Request{
+			UUID:    c.uuid,
+			Flow:    "",
+			Command: CommandTCP,
+			Host:    host,
+			Port:    port,
+		})
+		if err != nil {
+			return 0, err
+		}
+		started := time.Now()
+		uc, err := c.DialReality(ctx)
+		if err != nil {
+			return 0, err
+		}
+		stopClose := context.AfterFunc(ctx, func() { _ = uc.Close() })
+		defer func() {
+			stopClose()
+			_ = uc.Close()
+		}()
+		_ = uc.SetDeadline(time.Now().Add(6 * time.Second))
+		payload := reqHdr
+		if httpReq != "" {
+			payload = append(append([]byte(nil), reqHdr...), httpReq...)
+		}
+		if _, err := uc.Write(payload); err != nil {
+			return 0, err
+		}
+		if rerr := ReadResponse(uc); rerr != nil {
+			return 0, rerr
+		}
+		return max(time.Millisecond, time.Since(started)), nil
+	}
+
+	rtt, err := probeTarget("127.0.0.1", 9, "")
+	if err == nil {
+		return rtt, nil
+	}
+	var ra *RealityAuthError
+	if errors.As(err, &ra) {
 		return 0, err
 	}
-	_ = uc.Close()
-	return max(time.Millisecond, time.Since(started)), nil
+	if ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+	// 第三方标准 Xray 服务端可能直接拒绝 127.0.0.1:9 而不返回 VLESS 响应头；回退一次最小公网头探测以区分 UUID 有效与错误
+	if rtt2, err2 := probeTarget("1.1.1.1", 80, "HEAD /generate_204 HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: close\r\n\r\n"); err2 == nil {
+		return rtt2, nil
+	}
+	if ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+	return 0, errors.New("vless: UUID authentication failed or connection rejected")
 }
 
 // OpenTCP 通过 VLESS + REALITY 打开到 target 的纯 TCP 隧道，并按 Flow 配置启用 Vision 零拷贝流控。

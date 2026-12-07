@@ -45,7 +45,7 @@ func (m *Mux) warpRealityDialer() func(context.Context) (net.Conn, error) {
 func (m *Mux) warpClient() (*warp.Client, error) {
 	m.warpMu.Lock()
 	defer m.warpMu.Unlock()
-	if m.closed {
+	if m.closed.Load() {
 		return nil, errors.New("client closed")
 	}
 	if m.warp != nil {

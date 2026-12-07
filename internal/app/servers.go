@@ -29,7 +29,7 @@ type ServerView struct {
 	Host     string `json:"host"`
 	Port     int    `json:"port"`
 	Family   string `json:"family"`
-	Protocol string `json:"protocol"` // "txwarp"、"vless" 或 "txlite"
+	Protocol string `json:"protocol"` // "txwarp"、"vless"、"hysteria2"、"tuic" 或 "anytls"
 }
 
 const serversFile = "servers.dpapi"
@@ -50,10 +50,11 @@ func (e *Engine) loadServers() error {
 	if err := json.Unmarshal(plain, &loaded); err != nil {
 		return err
 	}
-	// 自动过滤已下线的旧版 txpulse 节点记录，避免升级后列表残留失效节点
+	// 自动过滤已下线的旧版 txpulse 与 txlite 节点记录，避免升级后列表残留失效节点
 	kept := loaded[:0]
 	for _, s := range loaded {
-		if strings.EqualFold(s.Link.Protocol, "txpulse") {
+		p := strings.ToLower(strings.TrimSpace(s.Link.Protocol))
+		if p == "" || p == "txlite" || p == "txpulse" {
 			continue
 		}
 		kept = append(kept, s)
@@ -106,8 +107,8 @@ func (e *Engine) Servers() []ServerView {
 	return out
 }
 
-// Import accepts one or more links separated by whitespace (txwarp://, txlite://, or vless://).
-// A link for a server already in the list (same protocol, host, port and key) updates its name.
+// Import accepts one or more links separated by whitespace (txwarp://, vless://, hysteria2://, tuic://, or anytls://).
+// A link for a server already in the list (same protocol, host, port, uuid and token) updates its metadata.
 func (e *Engine) Import(text string) (added int, updated int, err error) {
 	var links []share.Link
 	for _, field := range strings.Fields(text) {
@@ -121,7 +122,7 @@ func (e *Engine) Import(text string) (added int, updated int, err error) {
 		links = append(links, l)
 	}
 	if len(links) == 0 {
-		return 0, 0, errors.New("未识别到有效的 txwarp://、txlite:// 或 vless:// 分享链接，请从服务器管理面板复制完整链接后重试")
+		return 0, 0, errors.New("未识别到有效的 txwarp://、vless://、hysteria2://、tuic:// 或 anytls:// 分享链接，请从服务器管理面板复制完整链接后重试")
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -129,7 +130,7 @@ func (e *Engine) Import(text string) (added int, updated int, err error) {
 	for _, l := range links {
 		found := false
 		for i := range list {
-			if list[i].Link.NormalizedProtocol() == l.NormalizedProtocol() && list[i].Link.Host == l.Host && list[i].Link.Port == l.Port && list[i].Link.Token == l.Token {
+			if list[i].Link.NormalizedProtocol() == l.NormalizedProtocol() && list[i].Link.Host == l.Host && list[i].Link.Port == l.Port && list[i].Link.UUID == l.UUID && list[i].Link.Token == l.Token {
 				list[i].Link = l
 				found = true
 				updated++

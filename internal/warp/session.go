@@ -358,7 +358,10 @@ func (s *Session) dispatchFrame(f parsedFrame) error {
 		}
 
 	case framePing:
-		_ = s.sendRawFrame(appendPingFrame(nil, framePong, f.pingID), true)
+		pid := f.pingID
+		go func() {
+			_ = s.sendRawFrame(appendPingFrame(nil, framePong, pid), true)
+		}()
 
 	case framePong:
 		s.mu.Lock()
@@ -396,6 +399,8 @@ type Stream struct {
 	readWake     chan struct{}
 
 	wmu           sync.Mutex
+	openSendMu    sync.Mutex
+	openSent      atomic.Bool
 	needFastOpen  bool
 	fastOpenTimer *time.Timer
 	sendWin       int64
@@ -411,7 +416,7 @@ type Stream struct {
 
 func newStream(sess *Session, id uint32, target string, isClient bool, needFastOpen bool) *Stream {
 	_ = isClient
-	return &Stream{
+	st := &Stream{
 		sess:         sess,
 		id:           id,
 		target:       target,
@@ -421,6 +426,8 @@ func newStream(sess *Session, id uint32, target string, isClient bool, needFastO
 		sendWin:      initialStreamWindow,
 		writeWake:    make(chan struct{}, 1),
 	}
+	st.openSent.Store(!needFastOpen)
+	return st
 }
 
 func (st *Stream) Target() string { return st.target }
@@ -430,6 +437,8 @@ func (st *Stream) armFastOpenTimer() {
 	st.wmu.Lock()
 	if st.needFastOpen {
 		st.fastOpenTimer = time.AfterFunc(12*time.Millisecond, func() {
+			st.openSendMu.Lock()
+			defer st.openSendMu.Unlock()
 			st.wmu.Lock()
 			if !st.needFastOpen || st.writeClosed {
 				st.wmu.Unlock()
@@ -440,6 +449,7 @@ func (st *Stream) armFastOpenTimer() {
 			fb := frameBufPool.Get().(*[]byte)
 			f := appendOpenTCPFrame((*fb)[:0], st.id, false, st.target, nil)
 			_ = st.sess.sendRawFrame(f, true)
+			st.openSent.Store(true)
 			*fb = f[:0]
 			frameBufPool.Put(fb)
 		})
@@ -476,7 +486,7 @@ func (st *Stream) deliver(data []byte, fin bool) {
 			st.recvErr = errors.New("stream receive window exceeded")
 			st.rmu.Unlock()
 			signalWake(st.readWake)
-			_ = st.Close()
+			go func() { _ = st.Close() }()
 			return
 		}
 		st.recvBuf = append(st.recvBuf, data...)
@@ -556,19 +566,32 @@ func (st *Stream) Read(p []byte) (int, error) {
 func (st *Stream) Write(p []byte) (int, error) {
 	total := 0
 	for len(p) > 0 {
+		needOpenLock := !st.openSent.Load()
+		if needOpenLock {
+			st.openSendMu.Lock()
+		}
 		st.wmu.Lock()
 		if st.writeErr != nil {
 			err := st.writeErr
 			st.wmu.Unlock()
+			if needOpenLock {
+				st.openSendMu.Unlock()
+			}
 			return total, err
 		}
 		if st.writeClosed {
 			st.wmu.Unlock()
+			if needOpenLock {
+				st.openSendMu.Unlock()
+			}
 			return total, io.ErrClosedPipe
 		}
 		if st.sendWin <= 0 {
 			dl := st.writeDeadline
 			st.wmu.Unlock()
+			if needOpenLock {
+				st.openSendMu.Unlock()
+			}
 			if !dl.IsZero() && !time.Now().Before(dl) {
 				return total, os.ErrDeadlineExceeded
 			}
@@ -614,6 +637,12 @@ func (st *Stream) Write(p []byte) (int, error) {
 			f = appendDataFrame((*fb)[:0], st.id, false, p[:chunk])
 		}
 		err := st.sess.sendRawFrame(f, firstOpen)
+		if firstOpen {
+			st.openSent.Store(true)
+		}
+		if needOpenLock {
+			st.openSendMu.Unlock()
+		}
 		*fb = f[:0]
 		frameBufPool.Put(fb)
 		if err != nil {
@@ -626,9 +655,16 @@ func (st *Stream) Write(p []byte) (int, error) {
 }
 
 func (st *Stream) CloseWrite() error {
+	needOpenLock := !st.openSent.Load()
+	if needOpenLock {
+		st.openSendMu.Lock()
+	}
 	st.wmu.Lock()
 	if st.writeClosed {
 		st.wmu.Unlock()
+		if needOpenLock {
+			st.openSendMu.Unlock()
+		}
 		return nil
 	}
 	st.writeClosed = true
@@ -645,17 +681,26 @@ func (st *Stream) CloseWrite() error {
 		f := appendOpenTCPFrame((*fb)[:0], st.id, false, st.target, nil)
 		f = appendDataFrame(f, st.id, true, nil)
 		err := st.sess.sendRawFrame(f, true)
+		st.openSent.Store(true)
+		if needOpenLock {
+			st.openSendMu.Unlock()
+		}
 		*fb = f[:0]
 		frameBufPool.Put(fb)
 		return err
 	}
-	return st.sess.sendRawFrame(appendDataFrame(nil, st.id, true, nil), false)
+	err := st.sess.sendRawFrame(appendDataFrame(nil, st.id, true, nil), false)
+	if needOpenLock {
+		st.openSendMu.Unlock()
+	}
+	return err
 }
 
 func (st *Stream) Close() error {
 	st.closedOnce.Do(func() {
 		st.wmu.Lock()
 		finAlreadySent := st.finSent
+		wasUnopened := st.needFastOpen
 		st.writeClosed = true
 		st.needFastOpen = false
 		if st.fastOpenTimer != nil {
@@ -677,7 +722,7 @@ func (st *Stream) Close() error {
 		signalWake(st.readWake)
 		signalWake(st.writeWake)
 		st.sess.removeStream(st.id)
-		if !cleanBothEOF {
+		if !cleanBothEOF && !wasUnopened {
 			_ = st.sess.sendRawFrame(appendResetFrame(nil, st.id), false)
 		}
 	})

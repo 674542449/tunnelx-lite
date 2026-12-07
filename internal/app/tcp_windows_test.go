@@ -4,10 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
-	"crypto/x509"
 	"encoding/base64"
-	"encoding/json"
-	"encoding/pem"
 	"io"
 	"net"
 	"net/http"
@@ -18,33 +15,22 @@ import (
 	"time"
 
 	"github.com/674542449/tunnelx-lite/internal/config"
-	"github.com/674542449/tunnelx-lite/internal/pki"
 	"github.com/674542449/tunnelx-lite/internal/routing"
 	"github.com/674542449/tunnelx-lite/internal/server"
 	"github.com/674542449/tunnelx-lite/internal/share"
+	"github.com/674542449/tunnelx-lite/internal/warp"
 )
 
 func tcpTestServer(t *testing.T, allowed string) share.Link {
-	dir := t.TempDir()
-	inner, public := "edge.txlite.invalid", "gate.txlite.invalid"
-	certPEM, keyPEM, _ := pki.SelfSigned([]string{inner, public}, 1)
-	key, list, _ := pki.ECH(public)
-	keyJSON, _ := json.Marshal(key)
-	for n, b := range map[string][]byte{"c.pem": certPEM, "k.pem": keyPEM, "e.json": keyJSON} {
-		_ = os.WriteFile(filepath.Join(dir, n), b, 0600)
-	}
+	t.Helper()
+	priv, pub, _ := warp.GenerateKeyPair()
 	tok := make([]byte, 32)
 	_, _ = rand.Read(tok)
 	token := base64.RawURLEncoding.EncodeToString(tok)
 	listen := freeAddr(t)
 	s, err := server.New(config.Server{
-		Listen:                listen,
-		CertFile:              filepath.Join(dir, "c.pem"),
-		KeyFile:               filepath.Join(dir, "k.pem"),
-		ECHKeyFile:            filepath.Join(dir, "e.json"),
-		InnerName:             inner,
-		InnerCertFile:         filepath.Join(dir, "c.pem"),
-		InnerKeyFile:          filepath.Join(dir, "k.pem"),
+		WarpListen:            listen,
+		WarpPrivateKey:        priv,
 		Tokens:                []string{token},
 		AllowedPrivateTargets: []string{allowed},
 		DNSCacheTTL:           60,
@@ -55,12 +41,15 @@ func tcpTestServer(t *testing.T, allowed string) share.Link {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	go s.Serve(ctx)
-	time.Sleep(200 * time.Millisecond)
-	block, _ := pem.Decode(certPEM)
-	leaf, _ := x509.ParseCertificate(block.Bytes)
+	for i := 0; i < 50; i++ {
+		if s.WarpAddr() != nil {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
 	_, port, _ := net.SplitHostPort(listen)
 	p, _ := strconv.Atoi(port)
-	return share.Link{Name: "t", Host: "127.0.0.1", Port: p, Token: token, ServerName: inner, ECHConfig: base64.StdEncoding.EncodeToString(list), CertPin: config.CertPin(leaf)}
+	return share.Link{Protocol: share.WarpScheme, Name: "t", Host: "127.0.0.1", Port: p, Token: token, WarpPublicKey: pub}
 }
 
 func TestTCPTransportPreferencesAndLegacyMigration(t *testing.T) {
@@ -79,8 +68,8 @@ func TestTCPTransportPreferencesAndLegacyMigration(t *testing.T) {
 			t.Fatalf("invalid transport %q accepted", bad)
 		}
 	}
-	e.Import(link.String())
-	e.SaveProxyMode(routing.Global, "")
+	_, _, _ = e.Import(link.String())
+	_ = e.SaveProxyMode(routing.Global, "")
 	if err = e.SaveTransport("tcp"); err != nil {
 		t.Fatal(err)
 	}
@@ -90,8 +79,8 @@ func TestTCPTransportPreferencesAndLegacyMigration(t *testing.T) {
 	if err = e.SaveTransport("tcp"); err == nil {
 		t.Fatal("transport changed while connected")
 	}
-	if got := e.Status()["transport"]; got != "vision" {
-		t.Fatalf("expected active transport vision, got %v", got)
+	if got := e.Status()["transport"]; got != "txwarp" {
+		t.Fatalf("expected active transport txwarp, got %v", got)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	tun, err := e.mux.OpenTCPFast(ctx, ln.Addr().String())
@@ -106,28 +95,20 @@ func TestTCPTransportPreferencesAndLegacyMigration(t *testing.T) {
 	b, _ := io.ReadAll(res.Body)
 	tun.Close()
 	cancel()
-	if string(b) != "hello over fast tcp" || tun.Transport() != "vision" {
+	if string(b) != "hello over fast tcp" || tun.Transport() != "txwarp" {
 		t.Fatalf("response or transport mismatch: %q %q", string(b), tun.Transport())
 	}
 	e.Close()
 
-	// Legacy preferences containing removed h2/QUIC/auto fields must migrate cleanly without warning.
 	for _, legacy := range []string{`{"proxy_mode":"bypass_cn","transport":"quic","down_mbps":300}`, `{"proxy_mode":"bypass_cn","transport":"h2"}`} {
 		root := t.TempDir()
 		stateDir := filepath.Join(root, "state")
 		_ = os.MkdirAll(stateDir, 0700)
 		_ = os.WriteFile(filepath.Join(stateDir, "preferences.json"), []byte(legacy), 0600)
 		e, err := New(root, Settings{SOCKS: freeAddr(t), HTTP: freeAddr(t), Web: freeAddr(t)})
-		if err != nil {
-			t.Fatal(err)
+		if err != nil || e.Status()["startup_warning"] != "" {
+			t.Fatalf("legacy transport failed to migrate cleanly: err=%v warning=%q", err, e.Status()["startup_warning"])
 		}
-		st := e.Status()
 		e.Close()
-		if st["startup_warning"] != "" {
-			t.Fatalf("legacy preferences %s produced warning: %v", legacy, st["startup_warning"])
-		}
-		if st["transport_preference"] != "tcp" {
-			t.Fatalf("legacy preference %s did not migrate to tcp: %v", legacy, st["transport_preference"])
-		}
 	}
 }

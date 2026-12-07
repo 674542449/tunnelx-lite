@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
@@ -25,30 +26,30 @@ type traffic struct {
 	Downloaded int64 `json:"downloaded"`
 }
 
-// Runtime owns the unified single-port TCP proxy (TXWarp + TCP Vision + iOS REALITY) alongside the HTTPS panel.
+// Runtime 统筹独立多协议代理服务（TXWarp / VLESS+REALITY / Hysteria 2 / TUIC v5 / AnyTLS）与 HTTPS 管理面板。
 type Runtime struct {
 	Dir      Dir
-	Restart  func() // replaced in tests; systemd restarts the process
+	Restart  func() // 测试中可注入替换；生产环境退出后由 systemd 自动拉起
 	mu       sync.Mutex
 	cfg      Config
 	id       Identity
 	srv      *server.Server
 	started  time.Time
-	base     traffic // persisted totals minus what srv has counted in this run
+	base     traffic
 	logs     *ring
 	auth     sessions
 	proxyErr atomic.Value
 }
 
 func Open(d Dir) (*Runtime, error) {
-	c, e := Load(d)
+	c, e := LoadRaw(d)
 	if e != nil {
 		return nil, e
 	}
-	if _, e = EnsureWarpIdentity(d, &c); e != nil {
+	if _, e = EnsureMultiProtocolIdentity(d, &c); e != nil {
 		return nil, e
 	}
-	if _, e = EnsureRealityIdentity(d, &c); e != nil {
+	if e = c.Validate(); e != nil {
 		return nil, e
 	}
 	id, e := LoadIdentity(d)
@@ -94,28 +95,58 @@ func (r *Runtime) resetTraffic() {
 	r.persist()
 }
 
-// Run serves the unified TCP proxy (TXWarp + Vision + iOS REALITY) and HTTPS panel until ctx ends.
+// Run 同时启动所有已启用协议的独立端口服务与 HTTPS 管理面板，直至 ctx 取消。
 func (r *Runtime) Run(ctx context.Context) error {
 	log.SetOutput(io.MultiWriter(os.Stderr, r.logs))
 	cert, e := tls.LoadX509KeyPair(r.Dir.Cert(), r.Dir.Key())
 	if e != nil {
 		return e
 	}
-	panel := &http.Server{Addr: ":" + strconv.Itoa(r.cfg.PanelPort), Handler: r, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}, ErrorLog: log.New(io.Discard, "", 0)}
-	proxyErrs, errs := make(chan error, 1), make(chan error, 1)
-	go func() { proxyErrs <- r.srv.Serve(ctx) }()
-	go func() { errs <- panel.ListenAndServeTLS("", "") }()
-	realityDesc := ""
-	if r.cfg.IsRealityEnabled() {
-		realityDesc = fmt.Sprintf(" + REALITY(%s)", r.cfg.RealitySNI)
+	panel := &http.Server{Handler: r, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}, ErrorLog: log.New(io.Discard, "", 0)}
+	panelNet := map[string]string{"ipv4": "tcp4", "ipv6": "tcp6"}[r.cfg.Inbound]
+	if panelNet == "" {
+		panelNet = "tcp"
 	}
-	log.Printf("txlite %s 已启动：代理端口 %d/TCP（TXWarp + Vision%s），管理面板端口 %d/TCP", Version, r.cfg.Port, realityDesc, r.cfg.PanelPort)
+	panelLn, e := net.Listen(panelNet, ":"+strconv.Itoa(r.cfg.PanelPort))
+	if e != nil {
+		return e
+	}
+	serveCtx, cancelServe := context.WithCancel(ctx)
+	defer cancelServe()
+	proxyErrs, errs := make(chan error, 1), make(chan error, 1)
+	proxyDone := make(chan struct{})
+	go func() {
+		defer close(proxyDone)
+		proxyErrs <- r.srv.Serve(serveCtx)
+	}()
+	go func() { errs <- panel.ServeTLS(panelLn, "", "") }()
+
+	var activeProtos []string
+	if r.cfg.IsWarpEnabled() {
+		activeProtos = append(activeProtos, fmt.Sprintf("TXWarp %d/TCP", r.cfg.Port))
+	}
+	if r.cfg.IsVLESSEnabled() {
+		activeProtos = append(activeProtos, fmt.Sprintf("VLESS+REALITY(%s) %d/TCP", r.cfg.RealitySNI, r.cfg.VLESSPort))
+	}
+	if r.cfg.IsHy2Enabled() {
+		activeProtos = append(activeProtos, fmt.Sprintf("Hysteria2 %d/UDP", r.cfg.Hy2Port))
+	}
+	if r.cfg.IsTUICEnabled() {
+		activeProtos = append(activeProtos, fmt.Sprintf("TUICv5 %d/UDP", r.cfg.TUICPort))
+	}
+	if r.cfg.IsAnyTLSEnabled() {
+		activeProtos = append(activeProtos, fmt.Sprintf("AnyTLS %d/TCP", r.cfg.AnyTLSPort))
+	}
+	log.Printf("txlite %s 已启动：%s；管理面板端口 %d/TCP", Version, strings.Join(activeProtos, " | "), r.cfg.PanelPort)
+
 	tick := time.NewTicker(30 * time.Second)
 	defer tick.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			panel.Close()
+			cancelServe()
+			<-proxyDone
 			r.persist()
 			return nil
 		case e = <-proxyErrs:
@@ -125,11 +156,13 @@ func (r *Runtime) Run(ctx context.Context) error {
 			if e == nil {
 				e = errors.New("listener stopped")
 			}
-			msg := fmt.Sprintf("TCP 代理端口 %d 启动失败：%v。管理面板仍可正常访问，请在设置中更换端口或入站监听方式", r.cfg.Port, e)
+			msg := fmt.Sprintf("代理服务启动失败：%v。管理面板仍可正常访问，请在设置中调整端口或入站监听方式", e)
 			r.proxyErr.Store(msg)
 			log.Print(msg)
 		case e = <-errs:
 			panel.Close()
+			cancelServe()
+			<-proxyDone
 			r.persist()
 			if e == nil || errors.Is(e, http.ErrServerClosed) {
 				e = errors.New("listener stopped")

@@ -1,4 +1,4 @@
-// txlite is the standalone server: `txlite` opens a menu, `txlite run` is the service.
+// txlite 是独立多协议代理服务端与运维终端工具：`txlite` 打开菜单，`txlite run` 运行服务。
 package main
 
 import (
@@ -7,7 +7,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -15,6 +14,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"net"
 
 	"github.com/674542449/tunnelx-lite/internal/lite"
 )
@@ -24,14 +24,18 @@ const service = "txlite"
 func main() {
 	dir := flag.String("dir", "/var/lib/txlite", "state directory")
 	name := flag.String("name", "", "server name for share links (init)")
-	port := flag.Int("port", 0, "proxy TCP port (init; 0 picks a random port)")
+	port := flag.Int("port", 0, "TXWarp TCP port (init; 0 picks a free port)")
+	vlessPort := flag.Int("vless-port", 0, "VLESS + REALITY TCP port (init; 0 prefers 443 or free port)")
+	hy2Port := flag.Int("hy2-port", 0, "Hysteria 2 UDP port (init; 0 picks a free port)")
+	tuicPort := flag.Int("tuic-port", 0, "TUIC v5 UDP port (init; 0 picks a free port)")
+	anytlsPort := flag.Int("anytls-port", 0, "AnyTLS TCP port (init; 0 picks a free port)")
+	panelPort := flag.Int("panel-port", 0, "panel HTTPS port (init; 0 picks a free port)")
 	_ = flag.Int("pulse-port", 0, "deprecated (ignored)")
 	_ = flag.String("pulse-hop", "", "deprecated (ignored)")
-	panelPort := flag.Int("panel-port", 0, "panel HTTPS port (init; 0 picks a random port)")
 	inbound := flag.String("inbound", "", "init: inbound family: empty (dual stack), ipv4 or ipv6")
 	outbound := flag.String("outbound", "ipv4", "init: outbound egress policy (fixed to ipv4)")
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "用法：txlite [-dir 目录] [init|run|link|info|password|connect|version]\n不带参数运行时打开管理菜单；使用 txlite connect 可在 Linux/终端运行代理客户端（支持 txwarp://、txlite://、vless://）。")
+		fmt.Fprintln(os.Stderr, "用法：txlite [-dir 目录] [init|run|link|info|password|connect|version]\n不带参数运行时打开管理菜单；使用 txlite connect 可在 Linux/终端运行代理客户端（支持 txwarp://、vless://、hysteria2://、tuic://、anytls://）。")
 	}
 	flag.Parse()
 	d := lite.Dir(*dir)
@@ -40,7 +44,14 @@ func main() {
 	case "":
 		err = menu(d)
 	case "init":
-		err = initialize(d, *name, *port, *panelPort, *inbound, *outbound)
+		err = initialize(d, *name, lite.InitPorts{
+			WarpPort:   *port,
+			VLESSPort:  *vlessPort,
+			Hy2Port:    *hy2Port,
+			TUICPort:   *tuicPort,
+			AnyTLSPort: *anytlsPort,
+			PanelPort:  *panelPort,
+		}, *inbound, *outbound)
 	case "run":
 		err = run(d)
 	case "link":
@@ -63,27 +74,12 @@ func main() {
 	}
 }
 
-func randomPort(avoid int) int {
-	for i := 0; i < 50; i++ {
-		l, e := net.Listen("tcp", ":0")
-		if e != nil {
-			break
-		}
-		p := l.Addr().(*net.TCPAddr).Port
-		l.Close()
-		if p >= 10000 && p <= 60000 && p != avoid {
-			return p
-		}
-	}
-	return 20000 + int(time.Now().UnixNano()%30000)
-}
-
-func initialize(d lite.Dir, name string, port, panelPort int, inbound, outbound string) error {
-	// Inbound may be dual-stack / ipv4 / ipv6; outbound egress is always IPv4-only.
+func initialize(d lite.Dir, name string, ports lite.InitPorts, inbound, outbound string) error {
 	outbound = "ipv4"
-	probe := lite.Config{Name: "x", Port: 1, PanelPort: 2, PanelPath: "abcdefghij", Token: lite.NewToken(), Inbound: inbound, OutboundIP: outbound}
-	if err := probe.Validate(); err != nil {
-		return err
+	switch inbound {
+	case "", "ipv4", "ipv6":
+	default:
+		return errors.New("入站方式无效，仅支持空、ipv4 或 ipv6")
 	}
 	if name == "" {
 		host, _ := os.Hostname()
@@ -93,13 +89,15 @@ func initialize(d lite.Dir, name string, port, panelPort int, inbound, outbound 
 			name = string(r[:48])
 		}
 	}
-	if port == 0 {
-		port = randomPort(panelPort)
-	}
-	if panelPort == 0 {
-		panelPort = randomPort(port)
-	}
-	c, password, err := lite.Init(d, name, port, panelPort)
+	c, password, err := lite.Init(d, name, lite.InitPorts{
+		WarpPort:   ports.WarpPort,
+		VLESSPort:  ports.VLESSPort,
+		Hy2Port:    ports.Hy2Port,
+		TUICPort:   ports.TUICPort,
+		AnyTLSPort: ports.AnyTLSPort,
+		PanelPort:  ports.PanelPort,
+		Inbound:    inbound,
+	})
 	if err != nil {
 		return err
 	}
@@ -109,7 +107,7 @@ func initialize(d lite.Dir, name string, port, panelPort int, inbound, outbound 
 			return err
 		}
 	}
-	fmt.Println("初始化完成（单 TCP 端口已启用 TXWarp、TCP Vision 与 VLESS + REALITY 多路复用）。")
+	fmt.Println("初始化完成（五协议独立端口服务：TXWarp / VLESS+REALITY / Hysteria 2 / TUIC v5 / AnyTLS）。")
 	fmt.Printf("管理面板密码：%s\n（该密码仅显示一次；如遗忘可执行 txlite password 重置）\n", password)
 	return nil
 }
@@ -126,26 +124,31 @@ func run(d lite.Dir) error {
 
 func panelURLs(c lite.Config, v4, v6 string) []string {
 	var out []string
-	for _, h := range []string{v4, v6} {
-		if h != "" {
-			out = append(out, "https://"+net.JoinHostPort(h, strconv.Itoa(c.PanelPort))+"/"+c.PanelPath+"/")
-		}
+	if v4 != "" && c.Inbound != "ipv6" {
+		out = append(out, "https://"+net.JoinHostPort(v4, strconv.Itoa(c.PanelPort))+"/"+c.PanelPath+"/")
+	}
+	if v6 != "" && c.Inbound != "ipv4" {
+		out = append(out, "https://"+net.JoinHostPort(v6, strconv.Itoa(c.PanelPort))+"/"+c.PanelPath+"/")
 	}
 	return out
 }
 
-func printLinks(d lite.Dir) error {
-	c, err := lite.Load(d)
+func loadAndEnsure(d lite.Dir) (lite.Config, lite.Identity, error) {
+	c, err := lite.LoadRaw(d)
 	if err != nil {
-		return err
+		return c, lite.Identity{}, err
+	}
+	if _, err := lite.EnsureMultiProtocolIdentity(d, &c); err != nil {
+		return c, lite.Identity{}, err
+	}
+	if err := c.Validate(); err != nil {
+		return c, lite.Identity{}, err
 	}
 	id, err := lite.LoadIdentity(d)
-	if err != nil {
-		return err
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	v4, v6 := lite.PublicIPs(ctx)
+	return c, id, err
+}
+
+func printLinksWith(c lite.Config, id lite.Identity, v4, v6 string) error {
 	links := lite.Links(c, id, v4, v6)
 	if len(links) == 0 {
 		return errors.New("未检测到公网地址，请在管理面板设置中填写自定义分享地址")
@@ -156,31 +159,61 @@ func printLinks(d lite.Dir) error {
 	return nil
 }
 
-func printInfo(d lite.Dir) error {
-	c, err := lite.Load(d)
+func printLinks(d lite.Dir) error {
+	c, id, err := loadAndEnsure(d)
 	if err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	v4, v6 := lite.PublicIPs(ctx)
-	if c.IsRealityEnabled() {
-		fmt.Printf("节点名称：%s\nTCP 代理端口：%d/TCP（TXWarp + Vision + VLESS/REALITY 单端口复用）\n", c.Name, c.Port)
-		fmt.Printf("VLESS + REALITY：已启用（目标域名 %s，xtls-rprx-vision）\n", c.RealitySNI)
+	return printLinksWith(c, id, v4, v6)
+}
+
+func printInfo(d lite.Dir) error {
+	c, id, err := loadAndEnsure(d)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	v4, v6 := lite.PublicIPs(ctx)
+	fmt.Printf("节点名称：%s\n", c.Name)
+	if c.IsWarpEnabled() {
+		fmt.Printf("1) TXWarp：%d/TCP（自研多路条带 + 可选 REALITY 外层）\n", c.Port)
 	} else {
-		fmt.Printf("节点名称：%s\nTCP 代理端口：%d/TCP（TXWarp + Vision 单端口复用）\n", c.Name, c.Port)
-		fmt.Println("VLESS + REALITY：已停用")
+		fmt.Println("1) TXWarp：已停用")
+	}
+	if c.IsVLESSEnabled() {
+		fmt.Printf("2) VLESS + REALITY + Vision：%d/TCP（SNI: %s）\n", c.VLESSPort, c.RealitySNI)
+	} else {
+		fmt.Println("2) VLESS + REALITY + Vision：已停用")
+	}
+	if c.IsHy2Enabled() {
+		fmt.Printf("3) Hysteria 2：%d/UDP（QUIC + 原生 UDP）\n", c.Hy2Port)
+	} else {
+		fmt.Println("3) Hysteria 2：已停用")
+	}
+	if c.IsTUICEnabled() {
+		fmt.Printf("4) TUIC v5：%d/UDP（QUIC + 原生 UDP）\n", c.TUICPort)
+	} else {
+		fmt.Println("4) TUIC v5：已停用")
+	}
+	if c.IsAnyTLSEnabled() {
+		fmt.Printf("5) AnyTLS：%d/TCP（自研轻量填充 TLS）\n", c.AnyTLSPort)
+	} else {
+		fmt.Println("5) AnyTLS：已停用")
 	}
 	fmt.Printf("管理面板端口：%d/TCP\n", c.PanelPort)
 	for _, u := range panelURLs(c, v4, v6) {
 		fmt.Println("管理面板地址：" + u)
 	}
-	fmt.Println("（管理面板使用自签名证书；首次通过浏览器访问提示证书不受信任时请选择继续访问，客户端通过公钥指纹自动完成校验）")
-	return printLinks(d)
+	fmt.Println("（管理面板使用自签名证书；首次通过浏览器访问提示证书不受信任时请选择继续访问，客户端通过 SHA-256 指纹自动完成校验）")
+	return printLinksWith(c, id, v4, v6)
 }
 
 func resetPassword(d lite.Dir, restart bool) error {
-	c, err := lite.Load(d)
+	c, _, err := loadAndEnsure(d)
 	if err != nil {
 		return err
 	}
@@ -252,7 +285,7 @@ func menu(d lite.Dir) error {
 			e = c.Run()
 		case "7", "8":
 			arg := map[string]string{"7": "update", "8": "uninstall"}[strings.TrimSpace(line)]
-			c := exec.Command("bash", "-c", "curl -fsSL https://raw.githubusercontent.com/674542449/tunnelx-lite/main/scripts/install.sh | bash -s -- "+arg)
+			c := exec.Command("bash", "-c", "set -o pipefail; curl -fsSL https://raw.githubusercontent.com/674542449/tunnelx-lite/main/scripts/install.sh | bash -s -- "+arg)
 			c.Stdin, c.Stdout, c.Stderr = os.Stdin, os.Stdout, os.Stderr
 			e = c.Run()
 			if e == nil {

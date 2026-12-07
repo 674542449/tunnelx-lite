@@ -36,7 +36,7 @@
   </section>
 
   <section class="card">
-    <div class="card-head"><h2>分享链接</h2><span class="muted">单端口多路复用，同时支持 TXWarp（txwarp://）、TCP Vision（txlite://）与 VLESS + REALITY（vless://）</span></div>
+    <div class="card-head"><h2>分享链接</h2><span class="muted">五协议各自使用独立端口，兼容 Shadowrocket、Clash Verge (Mihomo)、v2rayN、sing-box 与官方客户端</span></div>
     <div id="links"><p class="muted">正在检测服务器公网地址…</p></div>
   </section>
 
@@ -48,15 +48,57 @@
     <div class="card">
       <div class="card-head"><h2>服务设置</h2></div>
       <form id="settings" class="form">
-        <label>节点名称<input name="name" maxlength="48" required></label>
-        <label>TCP 代理端口（TXWarp / Vision / REALITY 单端口复用）<input name="port" type="number" min="1" max="65535" required></label>
-        <label>VLESS + REALITY（跨平台兼容协议，支持 Windows / Android / Linux / iOS）
-          <select name="reality_enabled">
-            <option value="true">启用（复用当前 TCP 代理端口）</option>
-            <option value="false">停用（仅启用 TXWarp 与 Vision）</option>
+        <label class="wide">节点名称<input name="name" maxlength="48" required></label>
+
+        <label>TXWarp（TCP 独立端口）
+          <select name="warp_enabled">
+            <option value="true">启用（推荐，抗动态黑洞）</option>
+            <option value="false">停用</option>
           </select>
         </label>
-        <label>REALITY 目标域名（SNI，建议使用同地区支持 TLS 1.3 的域名）<input name="reality_sni" type="text" placeholder="默认 itunes.apple.com"></label>
+        <label>TXWarp TCP 端口<input name="port" type="number" min="0" max="65535" required></label>
+
+        <label>VLESS + REALITY + Vision（TCP）
+          <select name="reality_enabled">
+            <option value="true">启用（全平台综合首选）</option>
+            <option value="false">停用</option>
+          </select>
+        </label>
+        <label>VLESS TCP 端口<input name="vless_port" type="number" min="0" max="65535" required></label>
+
+        <label>Hysteria 2（QUIC / UDP）
+          <select name="hy2_enabled">
+            <option value="true">启用（高丢包线路提速利器 + 原生 UDP）</option>
+            <option value="false">停用</option>
+          </select>
+        </label>
+        <label>Hysteria 2 UDP 端口<input name="hy2_port" type="number" min="0" max="65535" required></label>
+
+        <label>Hysteria 2 混淆模式
+          <select name="hy2_obfs">
+            <option value="">关闭（原生 QUIC/HTTP3，速度最优）</option>
+            <option value="salamander">Salamander（UDP 包加密混淆）</option>
+          </select>
+        </label>
+        <label>TUIC v5（QUIC / UDP）
+          <select name="tuic_enabled">
+            <option value="true">启用（低延迟游戏与原生 UDP）</option>
+            <option value="false">停用</option>
+          </select>
+        </label>
+        <label>TUIC v5 UDP 端口<input name="tuic_port" type="number" min="0" max="65535" required></label>
+
+        <label>AnyTLS（TCP）
+          <select name="anytls_enabled">
+            <option value="true">启用（轻量抗特征 TLS）</option>
+            <option value="false">停用</option>
+          </select>
+        </label>
+        <label>AnyTLS TCP 端口<input name="anytls_port" type="number" min="0" max="65535" required></label>
+
+        <label>REALITY 目标域名（SNI）<input name="reality_sni" type="text" placeholder="默认 itunes.apple.com"></label>
+        <label>自签名 TLS 伪装域名（Hy2 / TUIC / AnyTLS）<input name="tls_sni" type="text" placeholder="默认 bing.com"></label>
+
         <label>入站监听方式（客户端连接服务器的协议族）
           <select name="inbound">
             <option value="">双栈监听（IPv4 + IPv6）</option>
@@ -71,7 +113,7 @@
         </label>
         <label>带宽上限 Mbps（整机共享，0 表示不限速）<input name="bandwidth_mbps" type="number" min="0" max="8589" step="any" required></label>
         <label class="wide">自定义分享地址（每行填写一个 IP 或域名，留空则自动检测公网 IPv4 / IPv6）<textarea name="hosts" rows="2"></textarea></label>
-        <div class="wide actions"><button type="submit" class="primary">保存设置</button><span class="muted">修改端口、REALITY 配置、入站监听方式或带宽上限后服务将自动重启</span></div>
+        <div class="wide actions"><button type="submit" class="primary">保存设置</button><span class="muted">修改端口、协议开关、SNI、入站方式或带宽上限后服务将自动重启</span></div>
       </form>
     </div>
   </section>
@@ -85,8 +127,8 @@
         <div class="wide actions"><button type="submit">修改面板密码</button></div>
       </form>
       <div class="danger-zone">
-        <button id="reset-token" type="button" class="danger">重置协议密钥</button>
-        <span class="muted">重新生成密钥后，原有分享链接将立即失效</span>
+        <button id="reset-token" type="button" class="danger">重置全部协议密钥</button>
+        <span class="muted">重新生成所有 5 个协议的密钥/UUID/密码，原有分享链接将立即失效</span>
       </div>
       <div class="danger-zone">
         <button id="reset-traffic" type="button">重置流量统计</button>

@@ -166,7 +166,7 @@ function renderTable(active) {
     filter,
     on: connected(),
     nodeId: status.node_id || '',
-    servers: shown.map(s => [s.id, s.name, s.host, s.port, s.family, s.protocol || 'txlite']),
+    servers: shown.map(s => [s.id, s.name, s.host, s.port, s.family, s.protocol || 'txwarp']),
     probes: shown.map(s => { const p = probes.get(s.id); return p ? [p.busy, p.ms, p.error] : null; }),
   });
   if (sig === lastTableSignature) return;
@@ -197,16 +197,17 @@ function renderTable(active) {
     hostTd.title = s.host + ':' + s.port;
 
     const famTd = el('td', undefined, 'col-fam');
-    const proto = s.protocol || 'txlite';
-    const isWarp = proto === 'txwarp';
-    const isVless = proto === 'vless';
-    const protoText = isWarp ? 'TXWarp' : isVless ? 'REALITY' : 'Vision';
-    const protoEl = el('span', protoText, 'proto-pill ' + proto);
-    protoEl.title = isWarp
-      ? 'TXWarp 多路复用加密传输协议（X25519 前向保密）'
-      : isVless
-      ? 'VLESS + REALITY 传输协议（支持 xtls-rprx-vision）'
-      : 'TCP Vision 传输协议（TLS 1.3 + ECH）';
+    const protoMeta = {
+      txwarp: { pill: 'TXWarp', chip: 'TXWARP', desc: 'TXWarp 多路复用加密传输协议（X25519 前向保密）' },
+      vless: { pill: 'REALITY', chip: 'REALITY', desc: 'VLESS + REALITY + Vision（xtls-rprx-vision）传输协议' },
+      hysteria2: { pill: 'Hysteria 2', chip: 'HY2', desc: 'Hysteria 2（QUIC / UDP，支持原生 UDP 中继与拥塞控制）' },
+      tuic: { pill: 'TUIC v5', chip: 'TUIC', desc: 'TUIC v5（QUIC / UDP，支持原生 UDP 转发与 BBR）' },
+      anytls: { pill: 'AnyTLS', chip: 'ANYTLS', desc: 'AnyTLS（轻量抗特征 TLS 1.3 + 填充混淆）' },
+    };
+    const proto = protoMeta[s.protocol] ? s.protocol : 'txwarp';
+    const meta = protoMeta[proto];
+    const protoEl = el('span', meta.pill, 'proto-pill ' + proto);
+    protoEl.title = meta.desc;
     famTd.append(protoEl, el('span', s.family, 'fam-pill'));
 
     const msTd = el('td', undefined, 'col-ms');
@@ -276,36 +277,25 @@ function render() {
 
   // Transport chip
   const chip = $('transport-chip');
+  const protoChipMeta = {
+    txwarp: { chip: 'TXWARP', desc: 'TXWarp 多路复用加密传输（X25519 前向保密）' },
+    vless: { chip: 'REALITY', desc: 'VLESS + REALITY + Vision（xtls-rprx-vision）传输' },
+    hysteria2: { chip: 'HY2', desc: 'Hysteria 2（QUIC / UDP，支持原生 UDP 中继）' },
+    tuic: { chip: 'TUIC', desc: 'TUIC v5（QUIC / UDP，支持原生 UDP 转发）' },
+    anytls: { chip: 'ANYTLS', desc: 'AnyTLS（轻量抗特征 TLS 1.3 + 填充混淆）' },
+  };
   if (on) {
-    const actual = status.transport === 'txwarp' ? 'txwarp'
-      : status.transport === 'vless' ? 'vless'
-      : status.transport === 'vision' ? 'vision'
-      : status.transport === 'h2' ? 'h2' : 'tcp';
-    chip.textContent = actual === 'txwarp' ? 'TXWARP' : actual === 'vless' ? 'REALITY' : actual === 'vision' ? 'VISION' : actual === 'tcp' ? 'TCP' : 'H2';
+    const actual = protoChipMeta[status.transport] ? status.transport : 'txwarp';
+    const meta = protoChipMeta[actual];
+    chip.textContent = meta.chip;
     chip.className = 'transport-chip ' + actual;
-    if (actual === 'txwarp') {
-      chip.title = '当前传输协议：TXWarp 多路复用加密传输（X25519 前向保密）';
-    } else if (actual === 'vless') {
-      chip.title = '当前传输协议：VLESS + REALITY 传输（支持 xtls-rprx-vision）';
-    } else {
-      chip.title = actual === 'vision'
-        ? '当前传输协议：TCP Vision 直通传输（TLS 1.3 + ECH）'
-        : actual === 'tcp'
-        ? '当前传输协议：TCP 多通道传输（更新服务端可启用 Vision）'
-        : '当前传输协议：HTTP/2 兼容模式（更新服务端可启用 Vision）';
-    }
-  } else if (currentNode && currentNode.protocol === 'txwarp') {
-    chip.textContent = 'TXWARP';
-    chip.className = 'transport-chip txwarp';
-    chip.title = '所选节点协议：TXWarp 多路复用加密传输（X25519 前向保密）';
-  } else if (currentNode && currentNode.protocol === 'vless') {
-    chip.textContent = 'REALITY';
-    chip.className = 'transport-chip vless';
-    chip.title = '所选节点协议：VLESS + REALITY 传输（支持 xtls-rprx-vision）';
+    chip.title = '当前传输协议：' + meta.desc;
   } else {
-    chip.textContent = 'VISION';
-    chip.className = 'transport-chip';
-    chip.title = '所选节点协议：TCP Vision 传输（TLS 1.3 + ECH）';
+    const nodeProto = (currentNode && protoChipMeta[currentNode.protocol]) ? currentNode.protocol : 'txwarp';
+    const meta = protoChipMeta[nodeProto];
+    chip.textContent = meta.chip;
+    chip.className = 'transport-chip ' + nodeProto;
+    chip.title = '所选节点协议：' + meta.desc;
   }
 
   // Orthogonal routing mode segmented control (hot-switchable while connected!)
@@ -323,9 +313,10 @@ function render() {
   tunToggle.disabled = busy || on || going;
   const tunSub = $('tun-sub');
   if (tunActive) {
-    tunSub.textContent = mode === 'global'
+    const udpSuffix = status.udp_supported === true ? '（TCP + UDP）' : '（TCP）';
+    tunSub.textContent = (mode === 'global'
       ? '已启用 · 全局代理'
-      : '已启用 · 绕过大陆';
+      : '已启用 · 绕过大陆') + udpSuffix;
     tunSub.className = 'tun-sub ok';
   } else if (tunEnabled && tun.supported && !tun.elevated) {
     tunSub.textContent = '需以管理员权限运行';
@@ -339,7 +330,7 @@ function render() {
   } else {
     tunSub.textContent = tunEnabled
       ? (mode === 'global' ? '下次连接生效（全局代理）' : '下次连接生效（绕过大陆）')
-      : '全局流量接管（仅 TCP）';
+      : '全局流量接管（支持 TCP / 原生 UDP）';
     tunSub.className = 'tun-sub';
   }
 
@@ -927,7 +918,7 @@ async function command(cmd, id) {
 
 function openManualImport() {
   const t = el('textarea');
-  t.placeholder = 'txwarp://…、txlite://… 或 vless://…\n可一次粘贴多个链接，每行一个';
+  t.placeholder = 'txwarp://…、vless://…、hysteria2://…、tuic://… 或 anytls://…\n可一次粘贴多个链接，每行一个';
   dialog('添加分享链接', [field('分享链接', t)], () => importText(t.value), '导入');
 }
 
@@ -1159,7 +1150,7 @@ $('clear-log').onclick = () => { logEntries = []; renderLogs(); };
 $('filter').oninput = () => render();
 
 document.addEventListener('keydown', e => {
-  if (dlg.open || e.target.matches('input, textarea, select')) return;
+  if (dlg.open || closeDlg.open || e.target.matches('input, textarea, select')) return;
   if (e.ctrlKey && e.key.toLowerCase() === 'v') {
     e.preventDefault();
     $('import-clipboard').click();
@@ -1179,6 +1170,6 @@ document.addEventListener('keydown', e => {
 });
 
 applyTheme(getStoredTheme());
-log('客户端已就绪。请从服务器管理面板复制 txwarp://、txlite:// 或 vless:// 分享链接，按 Ctrl+V 完成导入。');
+log('客户端已就绪。请从服务器管理面板复制 txwarp://、vless://、hysteria2://、tuic:// 或 anytls:// 分享链接，按 Ctrl+V 完成导入。');
 refresh();
 setInterval(() => { if (!busy) refresh(); }, 1000);

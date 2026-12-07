@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"embed"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"math"
@@ -227,6 +228,10 @@ func (r *Runtime) login(w http.ResponseWriter, req *http.Request, prefix string)
 	case <-req.Context().Done():
 		return
 	}
+	if r.auth.limited(ip, false) {
+		fail(w, 429, "失败次数过多，请 10 分钟后再试")
+		return
+	}
 	if !CheckPassword(r.config().PanelHash, b.Password) {
 		r.auth.limited(ip, true)
 		log.Printf("面板登录失败：%s", ip)
@@ -240,9 +245,19 @@ func (r *Runtime) login(w http.ResponseWriter, req *http.Request, prefix string)
 type settings struct {
 	Name           string   `json:"name"`
 	Hosts          []string `json:"hosts"`
+	WarpEnabled    *bool    `json:"warp_enabled,omitempty"`
 	Port           int      `json:"port"`
 	RealityEnabled *bool    `json:"reality_enabled,omitempty"`
-	RealitySNI     string   `json:"reality_sni,omitempty"`
+	VLESSPort      int      `json:"vless_port"`
+	RealitySNI     *string  `json:"reality_sni,omitempty"`
+	Hy2Enabled     *bool    `json:"hy2_enabled,omitempty"`
+	Hy2Port        int      `json:"hy2_port"`
+	Hy2Obfs        string   `json:"hy2_obfs,omitempty"`
+	TUICEnabled    *bool    `json:"tuic_enabled,omitempty"`
+	TUICPort       int      `json:"tuic_port"`
+	AnyTLSEnabled  *bool    `json:"anytls_enabled,omitempty"`
+	AnyTLSPort     int      `json:"anytls_port"`
+	TLSSNI         *string  `json:"tls_sni,omitempty"`
 	Inbound        string   `json:"inbound"`
 	OutboundIP     string   `json:"outbound_ip"`
 	BandwidthMbps  float64  `json:"bandwidth_mbps"`
@@ -256,7 +271,36 @@ func (r *Runtime) api(w http.ResponseWriter, req *http.Request, api, session, pr
 		ctx, cancel := context.WithTimeout(req.Context(), 10*time.Second)
 		v4, v6 := detectIPs(ctx)
 		cancel()
-		reply(w, 200, map[string]any{"version": Version, "name": c.Name, "uptime": int64(time.Since(r.started).Seconds()), "active": r.srv.Active.Load(), "uploaded": t.Uploaded, "downloaded": t.Downloaded, "port": c.Port, "warp_enabled": c.WarpPrivateKey != "", "reality_enabled": c.IsRealityEnabled(), "reality_sni": c.RealitySNI, "panel_port": c.PanelPort, "inbound": c.Inbound, "outbound_ip": c.OutboundIP, "bandwidth_limit": c.BandwidthLimit, "ipv4": v4, "ipv6": v6, "system": systemInfo(), "proxy_error": r.ProxyError()})
+		reply(w, 200, map[string]any{
+			"version":         Version,
+			"name":            c.Name,
+			"uptime":          int64(time.Since(r.started).Seconds()),
+			"active":          r.srv.Active.Load(),
+			"uploaded":        t.Uploaded,
+			"downloaded":      t.Downloaded,
+			"port":            c.Port,
+			"warp_enabled":    c.IsWarpEnabled(),
+			"vless_enabled":   c.IsVLESSEnabled(),
+			"reality_enabled": c.IsVLESSEnabled(),
+			"vless_port":      c.VLESSPort,
+			"reality_sni":     c.RealitySNI,
+			"hy2_enabled":     c.IsHy2Enabled(),
+			"hy2_port":        c.Hy2Port,
+			"hy2_obfs":        c.Hy2Obfs,
+			"tuic_enabled":    c.IsTUICEnabled(),
+			"tuic_port":       c.TUICPort,
+			"anytls_enabled":  c.IsAnyTLSEnabled(),
+			"anytls_port":     c.AnyTLSPort,
+			"tls_sni":         c.EffectiveTLSSNI(),
+			"panel_port":      c.PanelPort,
+			"inbound":         c.Inbound,
+			"outbound_ip":     c.OutboundIP,
+			"bandwidth_limit": c.BandwidthLimit,
+			"ipv4":            v4,
+			"ipv6":            v6,
+			"system":          systemInfo(),
+			"proxy_error":     r.ProxyError(),
+		})
 	case api == "links" && req.Method == "GET":
 		reply(w, 200, r.links(req.Context()))
 	case api == "qr" && req.Method == "GET":
@@ -276,7 +320,28 @@ func (r *Runtime) api(w http.ResponseWriter, req *http.Request, api, session, pr
 		w.Write(code.PNG())
 	case api == "settings" && req.Method == "GET":
 		c := r.config()
-		reply(w, 200, settings{Name: c.Name, Hosts: append([]string{}, c.Hosts...), Port: c.Port, RealityEnabled: boolPtr(c.IsRealityEnabled()), RealitySNI: c.RealitySNI, Inbound: c.Inbound, OutboundIP: c.OutboundIP, BandwidthMbps: float64(c.BandwidthLimit) / 125000})
+		rsni := c.RealitySNI
+		tsni := c.EffectiveTLSSNI()
+		reply(w, 200, settings{
+			Name:           c.Name,
+			Hosts:          append([]string{}, c.Hosts...),
+			WarpEnabled:    boolPtr(c.IsWarpEnabled()),
+			Port:           c.Port,
+			RealityEnabled: boolPtr(c.IsVLESSEnabled()),
+			VLESSPort:      c.VLESSPort,
+			RealitySNI:     &rsni,
+			Hy2Enabled:     boolPtr(c.IsHy2Enabled()),
+			Hy2Port:        c.Hy2Port,
+			Hy2Obfs:        c.Hy2Obfs,
+			TUICEnabled:    boolPtr(c.IsTUICEnabled()),
+			TUICPort:       c.TUICPort,
+			AnyTLSEnabled:  boolPtr(c.IsAnyTLSEnabled()),
+			AnyTLSPort:     c.AnyTLSPort,
+			TLSSNI:         &tsni,
+			Inbound:        c.Inbound,
+			OutboundIP:     c.OutboundIP,
+			BandwidthMbps:  float64(c.BandwidthLimit) / 125000,
+		})
 	case api == "settings" && req.Method == "POST":
 		r.saveSettings(w, req)
 	case api == "token/reset" && req.Method == "POST":
@@ -290,8 +355,17 @@ func (r *Runtime) api(w http.ResponseWriter, req *http.Request, api, session, pr
 				c.RealityPrivateKey = priv
 			}
 			c.RealityShortID = vless.GenerateShortID()
+			c.Hy2Password = randomToken(18)
+			if c.Hy2Obfs == "salamander" {
+				c.Hy2ObfsPassword = randomToken(18)
+			} else {
+				c.Hy2ObfsPassword = ""
+			}
+			c.TUICUUID = vless.GenerateUUID()
+			c.TUICPassword = randomToken(18)
+			c.AnyTLSPassword = randomToken(18)
 			return true
-		}, "全部协议密钥（TXWarp / Vision / REALITY）已重置，原有分享链接已失效")
+		}, "全部 5 协议密钥（TXWarp / VLESS / Hysteria 2 / TUIC v5 / AnyTLS）已重置，原有分享链接已失效")
 	case api == "password" && req.Method == "POST":
 		var b struct {
 			Current string `json:"current"`
@@ -315,8 +389,9 @@ func (r *Runtime) api(w http.ResponseWriter, req *http.Request, api, session, pr
 			fail(w, 400, e.Error())
 			return
 		}
-		r.update(w, func(c *Config) bool { c.PanelHash = hash; return false }, "面板密码已修改")
-		r.auth.keepOnly(session)
+		if r.update(w, func(c *Config) bool { c.PanelHash = hash; return false }, "面板密码已修改") {
+			r.auth.keepOnly(session)
+		}
 	case api == "traffic/reset" && req.Method == "POST":
 		r.resetTraffic()
 		reply(w, 200, map[string]any{"ok": true, "message": "流量统计已清零"})
@@ -352,42 +427,132 @@ func (r *Runtime) saveSettings(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	old := r.config()
-	// A listener the kernel refuses would leave the proxy down after the
-	// restart, so try the new port and address family first.
-	network := map[string]string{"ipv4": "tcp4", "ipv6": "tcp6"}[b.Inbound]
-	if network == "" {
-		network = "tcp"
+
+	warpOn := old.IsWarpEnabled()
+	if b.WarpEnabled != nil {
+		warpOn = *b.WarpEnabled
 	}
-	if b.Port != old.Port || b.Inbound != old.Inbound {
-		addr := ":0"
-		if b.Port != old.Port {
-			addr = ":" + strconv.Itoa(b.Port)
+	warpPort := old.Port
+	if b.Port != 0 {
+		warpPort = b.Port
+	}
+
+	vlessOn := old.IsVLESSEnabled()
+	if b.RealityEnabled != nil {
+		vlessOn = *b.RealityEnabled
+	}
+	vlessPort := old.VLESSPort
+	if b.VLESSPort != 0 {
+		vlessPort = b.VLESSPort
+	}
+
+	hy2On := old.IsHy2Enabled()
+	if b.Hy2Enabled != nil {
+		hy2On = *b.Hy2Enabled
+	}
+	hy2Port := old.Hy2Port
+	if b.Hy2Port != 0 {
+		hy2Port = b.Hy2Port
+	}
+	hy2Obfs := strings.ToLower(strings.TrimSpace(b.Hy2Obfs))
+	if hy2Obfs != "" && hy2Obfs != "salamander" {
+		fail(w, 400, "Hysteria 2 混淆仅支持关闭或 salamander")
+		return
+	}
+
+	tuicOn := old.IsTUICEnabled()
+	if b.TUICEnabled != nil {
+		tuicOn = *b.TUICEnabled
+	}
+	tuicPort := old.TUICPort
+	if b.TUICPort != 0 {
+		tuicPort = b.TUICPort
+	}
+
+	anyOn := old.IsAnyTLSEnabled()
+	if b.AnyTLSEnabled != nil {
+		anyOn = *b.AnyTLSEnabled
+	}
+	anyPort := old.AnyTLSPort
+	if b.AnyTLSPort != 0 {
+		anyPort = b.AnyTLSPort
+	}
+
+	// 统计当前本进程已实际占用的端口集合（避免更换入站方式、互换协议端口或复用停用端口时被自占端口预检误报 EADDRINUSE）
+	selfTCP := map[int]bool{}
+	selfUDP := map[int]bool{}
+	if r.srv != nil {
+		if r.srv.WarpAddr() != nil && old.Port > 0 {
+			selfTCP[old.Port] = true
 		}
-		l, e := net.Listen(network, addr)
+		if r.srv.VLESSAddr() != nil && old.VLESSPort > 0 {
+			selfTCP[old.VLESSPort] = true
+		}
+		if r.srv.AnyTLSAddr() != nil && old.AnyTLSPort > 0 {
+			selfTCP[old.AnyTLSPort] = true
+		}
+		if r.srv.Hy2Addr() != nil && old.Hy2Port > 0 {
+			selfUDP[old.Hy2Port] = true
+		}
+		if r.srv.TUICAddr() != nil && old.TUICPort > 0 {
+			selfUDP[old.TUICPort] = true
+		}
+	}
+
+	// 内核监听可用性预检（仅对新增或改用外部未知端口先做绑定测试）
+	tcpNet := map[string]string{"ipv4": "tcp4", "ipv6": "tcp6"}[b.Inbound]
+	if tcpNet == "" {
+		tcpNet = "tcp"
+	}
+	udpNet := map[string]string{"ipv4": "udp4", "ipv6": "udp6"}[b.Inbound]
+	if udpNet == "" {
+		udpNet = "udp"
+	}
+
+	checkTCP := func(label string, enabled bool, newPort, prevPort int, wasOn bool) bool {
+		if !enabled || selfTCP[newPort] || (newPort == prevPort && wasOn && b.Inbound == old.Inbound) {
+			return true
+		}
+		l, e := net.Listen(tcpNet, ":"+strconv.Itoa(newPort))
 		if e != nil {
-			if b.Port != old.Port {
-				fail(w, 400, "TCP 端口 "+strconv.Itoa(b.Port)+" 已被占用或无权限监听")
-			} else {
-				fail(w, 400, "当前系统不支持所选入站监听方式")
-			}
-			return
+			fail(w, 400, label+" TCP 端口 "+strconv.Itoa(newPort)+" 已被占用或无权限监听")
+			return false
 		}
-		l.Close()
+		_ = l.Close()
+		return true
 	}
+	checkUDP := func(label string, enabled bool, newPort, prevPort int, wasOn bool) bool {
+		if !enabled || selfUDP[newPort] || (newPort == prevPort && wasOn && b.Inbound == old.Inbound) {
+			return true
+		}
+		pc, e := net.ListenPacket(udpNet, ":"+strconv.Itoa(newPort))
+		if e != nil {
+			fail(w, 400, label+" UDP 端口 "+strconv.Itoa(newPort)+" 已被占用或无权限监听")
+			return false
+		}
+		_ = pc.Close()
+		return true
+	}
+
+	if !checkTCP("TXWarp", warpOn, warpPort, old.Port, old.IsWarpEnabled()) ||
+		!checkTCP("VLESS + REALITY", vlessOn, vlessPort, old.VLESSPort, old.IsVLESSEnabled()) ||
+		!checkUDP("Hysteria 2", hy2On, hy2Port, old.Hy2Port, old.IsHy2Enabled()) ||
+		!checkUDP("TUIC v5", tuicOn, tuicPort, old.TUICPort, old.IsTUICEnabled()) ||
+		!checkTCP("AnyTLS", anyOn, anyPort, old.AnyTLSPort, old.IsAnyTLSEnabled()) {
+		return
+	}
+
 	hosts := []string{}
 	for _, h := range b.Hosts {
 		if h = strings.TrimSpace(h); h != "" {
 			hosts = append(hosts, h)
 		}
 	}
-	// Outbound egress is strictly IPv4-only; inbound stays selectable (dual / ipv4 / ipv6).
 	if b.OutboundIP != "" && b.OutboundIP != "ipv4" {
 		fail(w, 400, "出站连接策略仅支持 IPv4")
 		return
 	}
 	b.OutboundIP = "ipv4"
-	// IPv6-only inbound on a server without working public IPv6 would cut off
-	// every client; refuse it unless the owner supplies their own address.
 	if b.Inbound == "ipv6" && b.Inbound != old.Inbound && len(hosts) == 0 {
 		ctx, cancel := context.WithTimeout(req.Context(), 10*time.Second)
 		_, v6 := detectIPs(ctx)
@@ -397,51 +562,100 @@ func (r *Runtime) saveSettings(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 	}
-	realityOn := old.IsRealityEnabled()
-	if b.RealityEnabled != nil {
-		realityOn = *b.RealityEnabled
-	}
+
 	realitySNI := old.RealitySNI
-	if strings.TrimSpace(b.RealitySNI) != "" {
-		norm, err := vless.NormalizeSNI(b.RealitySNI)
-		if err != nil {
-			fail(w, 400, err.Error())
-			return
+	if b.RealitySNI != nil {
+		if trimmed := strings.TrimSpace(*b.RealitySNI); trimmed != "" {
+			norm, err := vless.NormalizeSNI(trimmed)
+			if err != nil {
+				fail(w, 400, err.Error())
+				return
+			}
+			realitySNI = norm
+		} else {
+			realitySNI = vless.DefaultRealitySNI
 		}
-		realitySNI = norm
-	} else if realityOn && realitySNI == "" {
+	} else if vlessOn && realitySNI == "" {
 		realitySNI = vless.DefaultRealitySNI
 	}
+
+	tlsSNI := old.EffectiveTLSSNI()
+	if b.TLSSNI != nil {
+		if trimmed := strings.TrimSpace(*b.TLSSNI); trimmed != "" {
+			norm, err := vless.NormalizeSNI(trimmed)
+			if err != nil {
+				fail(w, 400, "TLS 证书伪装域名无效："+err.Error())
+				return
+			}
+			tlsSNI = norm
+		} else {
+			tlsSNI = DefaultTLSSNI
+		}
+	}
+
 	limit := int64(math.Round(b.BandwidthMbps * 125000))
-	portsChanged := old.Port != b.Port
+	portsChanged := old.Port != warpPort || old.VLESSPort != vlessPort || old.Hy2Port != hy2Port || old.TUICPort != tuicPort || old.AnyTLSPort != anyPort ||
+		old.IsWarpEnabled() != warpOn || old.IsVLESSEnabled() != vlessOn || old.IsHy2Enabled() != hy2On || old.IsTUICEnabled() != tuicOn || old.IsAnyTLSEnabled() != anyOn
 	msg := "设置已保存"
 	if portsChanged {
-		msg = "设置已保存（本机防火墙将在重启时自动放行新端口；若使用云服务器安全组，请同步放行）"
+		msg = "设置已保存（本机防火墙将在重启时自动放行新端口；若使用云服务器安全组，请同步放行相应 TCP / UDP 端口）"
 	}
-	r.update(w, func(c *Config) bool {
-		wasReality := c.IsRealityEnabled()
-		restart := c.Port != b.Port || c.Inbound != b.Inbound || c.OutboundIP != b.OutboundIP || c.BandwidthLimit != limit || wasReality != realityOn || c.RealitySNI != realitySNI
-		c.Name, c.Hosts, c.Port, c.Inbound, c.OutboundIP, c.BandwidthLimit = b.Name, hosts, b.Port, b.Inbound, "ipv4", limit
-		c.RealityEnabled = boolPtr(realityOn)
-		c.RealitySNI = realitySNI
+
+	needReissue := tlsSNI != old.EffectiveTLSSNI()
+	r.updateWithPrepare(w, func(c *Config) bool {
+		restart := portsChanged || c.Inbound != b.Inbound || c.OutboundIP != b.OutboundIP || c.BandwidthLimit != limit ||
+			c.RealitySNI != realitySNI || c.Hy2Obfs != hy2Obfs || needReissue
+		c.Name, c.Hosts, c.Inbound, c.OutboundIP, c.BandwidthLimit = b.Name, hosts, b.Inbound, "ipv4", limit
+		c.WarpEnabled, c.Port = boolPtr(warpOn), warpPort
+		c.RealityEnabled, c.VLESSPort, c.RealitySNI = boolPtr(vlessOn), vlessPort, realitySNI
+		c.Hy2Enabled, c.Hy2Port, c.Hy2Obfs = boolPtr(hy2On), hy2Port, hy2Obfs
+		if hy2Obfs == "salamander" && strings.TrimSpace(c.Hy2ObfsPassword) == "" {
+			c.Hy2ObfsPassword = randomToken(18)
+		}
+		c.TUICEnabled, c.TUICPort = boolPtr(tuicOn), tuicPort
+		c.AnyTLSEnabled, c.AnyTLSPort = boolPtr(anyOn), anyPort
+		c.TLSSNI = tlsSNI
 		return restart
+	}, func() error {
+		if !needReissue {
+			return nil
+		}
+		if err := IssueSelfSignedCert(r.Dir, tlsSNI); err != nil {
+			return errors.New("重新签发自签名证书失败：" + err.Error())
+		}
+		newID, err := LoadIdentity(r.Dir)
+		if err != nil {
+			return err
+		}
+		r.id = newID
+		return nil
 	}, msg)
 }
 
-// update validates and saves a change; changes the proxy must reload restart the service.
-func (r *Runtime) update(w http.ResponseWriter, change func(*Config) bool, message string) {
+func (r *Runtime) update(w http.ResponseWriter, change func(*Config) bool, message string) bool {
+	return r.updateWithPrepare(w, change, nil, message)
+}
+
+// updateWithPrepare 先校验配置合法性，再执行证书重签等落盘前准备，最后写入配置，防止校验失败造成证书撕裂。
+func (r *Runtime) updateWithPrepare(w http.ResponseWriter, change func(*Config) bool, beforeSave func() error, message string) bool {
 	r.mu.Lock()
 	next := r.cfg
 	next.Hosts = append([]string(nil), r.cfg.Hosts...)
 	restart := change(&next)
-	e := Save(r.Dir, next)
+	e := next.Validate()
+	if e == nil && beforeSave != nil {
+		e = beforeSave()
+	}
+	if e == nil {
+		e = Save(r.Dir, next)
+	}
 	if e == nil {
 		r.cfg = next
 	}
 	r.mu.Unlock()
 	if e != nil {
 		fail(w, 400, e.Error())
-		return
+		return false
 	}
 	log.Print(message)
 	if restart {
@@ -451,11 +665,14 @@ func (r *Runtime) update(w http.ResponseWriter, change func(*Config) bool, messa
 	if restart {
 		r.scheduleRestart()
 	}
+	return true
 }
 
 func (r *Runtime) scheduleRestart() {
 	go func() {
 		time.Sleep(800 * time.Millisecond)
+		r.mu.Lock()
+		defer r.mu.Unlock()
 		r.Restart()
 	}()
 }

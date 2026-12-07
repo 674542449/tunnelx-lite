@@ -9,10 +9,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
-	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
-	"encoding/pem"
 	"io"
 	"math/big"
 	"net"
@@ -35,31 +32,19 @@ import (
 
 func makeTestLink(t *testing.T, name string) string {
 	t.Helper()
-	certPEM, _, err := pki.SelfSigned([]string{"edge.txlite.invalid", "gw.txlite.invalid"}, 1)
+	_, pub, err := warp.GenerateKeyPair()
 	if err != nil {
 		t.Fatal(err)
 	}
-	block, _ := pem.Decode(certPEM)
-	cert, err := x509.ParseCertificate(block.Bytes)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ech, _, err := pki.ECH("gw.txlite.invalid")
-	if err != nil {
-		t.Fatal(err)
-	}
-	list := binary.BigEndian.AppendUint16(nil, uint16(len(ech.Config)))
-	list = append(list, ech.Config...)
 	tok := make([]byte, 32)
-	rand.Read(tok)
+	_, _ = rand.Read(tok)
 	l := share.Link{
-		Name:       name,
-		Host:       "203.0.113.10",
-		Port:       443,
-		Token:      hex.EncodeToString(tok),
-		ServerName: "edge.txlite.invalid",
-		ECHConfig:  base64.StdEncoding.EncodeToString(list),
-		CertPin:    config.CertPin(cert),
+		Protocol:      share.WarpScheme,
+		Name:          name,
+		Host:          "203.0.113.10",
+		Port:          443,
+		Token:         base64.RawURLEncoding.EncodeToString(tok),
+		WarpPublicKey: pub,
 	}
 	return l.String()
 }
@@ -147,7 +132,7 @@ func TestMobileCoreRPCFlow(t *testing.T) {
 		Protocol:      share.WarpScheme,
 		Name:          "🚀 新加坡 TXWarp",
 		Host:          "203.0.113.10",
-		Port:          443,
+		Port:          10001,
 		Token:         base64.RawURLEncoding.EncodeToString(tok),
 		WarpPublicKey: warpPub,
 	}
@@ -206,9 +191,7 @@ func TestMobileCoreTXWarpConnectAndDiagnosticsNoCrash(t *testing.T) {
 
 	listenAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(tcpPort))
 	srv, err := server.New(config.Server{
-		Listen:         listenAddr,
-		CertFile:       certFile,
-		KeyFile:        keyFile,
+		WarpListen:     listenAddr,
 		WarpPrivateKey: warpPriv,
 		Tokens:         []string{tok},
 		Network:        "tcp4",
@@ -357,24 +340,18 @@ func TestMobileCoreVLESSConnectAndProxy(t *testing.T) {
 	tcpPort := probeLn.Addr().(*net.TCPAddr).Port
 	_ = probeLn.Close()
 
-	tokRaw := make([]byte, 32)
-	_, _ = rand.Read(tokRaw)
-	tok := base64.RawURLEncoding.EncodeToString(tokRaw)
 	vlessUUID := vless.GenerateUUID()
 	rPriv, rPub, _ := vless.GenerateRealityKeyPair()
 	rSID := vless.GenerateShortID()
 
 	listenAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(tcpPort))
 	srv, err := server.New(config.Server{
-		Listen:                listenAddr,
-		CertFile:              certFile,
-		KeyFile:               keyFile,
+		VLESSListen:           listenAddr,
 		RealityUUID:           vlessUUID,
 		RealityPrivateKey:     rPriv,
 		RealityShortID:        rSID,
 		RealityDest:           destAddr,
 		RealityNames:          []string{realitySNI},
-		Tokens:                []string{tok},
 		AllowedPrivateTargets: []string{siteLn.Addr().String()},
 		Network:               "tcp4",
 		OutboundIP:            "ipv4",

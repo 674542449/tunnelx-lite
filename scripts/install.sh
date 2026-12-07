@@ -2,7 +2,7 @@
 # txlite one-click installer for Ubuntu / Debian.
 #   bash <(curl -fsSL https://raw.githubusercontent.com/674542449/tunnelx-lite/main/scripts/install.sh)
 #   ... install.sh [install|update|uninstall]
-#   Optional: PORT=443 PANEL_PORT=8443 INBOUND=ipv4|ipv6 (outbound egress is IPv4-only)
+#   Optional: PORT=10001 VLESS_PORT=443 HY2_PORT=10002 TUIC_PORT=10003 ANYTLS_PORT=10004 PANEL_PORT=8443 INBOUND=ipv4|ipv6
 set -Eeuo pipefail
 REPO=674542449/tunnelx-lite
 BIN=/usr/local/bin/txlite
@@ -69,28 +69,104 @@ enable_bbr(){
   if test "$(cat /proc/sys/net/ipv4/tcp_congestion_control 2>/dev/null)" = bbr; then echo "已开启 BBR + fq"; else echo "提示：当前环境不允许修改拥塞控制（例如容器），保持默认"; fi
 }
 
+rules_py='
+import json, sys
+c = json.load(open(sys.argv[1]))
+def is_on(k, default=True):
+    v = c.get(k, default)
+    return default if v is None else bool(v)
+def port_of(k):
+    v = c.get(k, 0)
+    return int(v) if isinstance(v, (int, float)) else 0
+out = []
+if is_on("warp_enabled", True) and port_of("port") > 0:
+    out.append(f"tcp:{port_of(\"port\")}")
+if is_on("reality_enabled", True) and port_of("vless_port") > 0:
+    out.append(f"tcp:{port_of(\"vless_port\")}")
+if is_on("hy2_enabled", True) and port_of("hy2_port") > 0:
+    out.append(f"udp:{port_of(\"hy2_port\")}")
+if is_on("tuic_enabled", True) and port_of("tuic_port") > 0:
+    out.append(f"udp:{port_of(\"tuic_port\")}")
+if is_on("anytls_enabled", True) and port_of("anytls_port") > 0:
+    out.append(f"tcp:{port_of(\"anytls_port\")}")
+if port_of("panel_port") > 0:
+    out.append(f"tcp:{port_of(\"panel_port\")}")
+print(" ".join(out))
+'
+
 write_fw_helper(){
   install -d -m 755 /usr/local/libexec
   cat >"$FW_HELPER" <<'FWEOF'
 #!/usr/bin/env bash
 set -euo pipefail
 CFG=/var/lib/txlite/config.json
+STATE=/var/lib/txlite/.fw-rules
 test -f "$CFG" || exit 0
-read -r port panel <<<"$(python3 -c "import json;c=json.load(open('$CFG'));print(c.get('port',0),c.get('panel_port',0))" 2>/dev/null || true)"
-test "${port:-0}" -gt 0 || exit 0
-list="tcp:$port tcp:$panel"
-if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
-  for r in $list; do ufw allow "${r#*:}/${r%%:*}" >/dev/null 2>&1 || true; done
+list="$(python3 -c '
+import json, sys
+c = json.load(open(sys.argv[1]))
+def is_on(k, default=True):
+    v = c.get(k, default)
+    return default if v is None else bool(v)
+def port_of(k):
+    v = c.get(k, 0)
+    return int(v) if isinstance(v, (int, float)) else 0
+out = []
+if is_on("warp_enabled", True) and port_of("port") > 0:
+    out.append(f"tcp:{port_of(\"port\")}")
+if is_on("reality_enabled", True) and port_of("vless_port") > 0:
+    out.append(f"tcp:{port_of(\"vless_port\")}")
+if is_on("hy2_enabled", True) and port_of("hy2_port") > 0:
+    out.append(f"udp:{port_of(\"hy2_port\")}")
+if is_on("tuic_enabled", True) and port_of("tuic_port") > 0:
+    out.append(f"udp:{port_of(\"tuic_port\")}")
+if is_on("anytls_enabled", True) and port_of("anytls_port") > 0:
+    out.append(f"tcp:{port_of(\"anytls_port\")}")
+if port_of("panel_port") > 0:
+    out.append(f"tcp:{port_of(\"panel_port\")}")
+print(" ".join(out))
+' "$CFG" 2>/dev/null || true)"
+test -n "$list" || exit 0
+if command -v ufw >/dev/null; then
+  ufw_st="$(ufw status 2>/dev/null || true)"
+  case "$ufw_st" in
+    *"Status: active"*)
+      if test -f "$STATE"; then
+        while IFS= read -r old_r; do
+          test -n "$old_r" || continue
+          case " $list " in
+            *" $old_r "*) ;;
+            *) ufw delete allow "${old_r#*:}/${old_r%%:*}" >/dev/null 2>&1 || true ;;
+          esac
+        done < "$STATE"
+      fi
+      for r in $list; do ufw allow "${r#*:}/${r%%:*}" >/dev/null 2>&1 || true; done
+      ;;
+  esac
 fi
+printf '%s\n' $list >"$STATE" 2>/dev/null || true
 changed=""
 for fw in iptables ip6tables; do
   command -v "$fw" >/dev/null || continue
-  "$fw" -S INPUT 2>/dev/null | grep -q -- '-j REJECT' || continue
-  for r in $list; do
-    proto=${r%%:*}; p=${r#*:}
-    "$fw" -C INPUT -p "$proto" --dport "$p" -m comment --comment txlite -j ACCEPT 2>/dev/null && continue
-    "$fw" -I INPUT -p "$proto" --dport "$p" -m comment --comment txlite -j ACCEPT 2>/dev/null && changed=1 || true
-  done
+  # 清理已停用或更改端口的旧 txlite 规则，再按当前配置放行
+  rules_dump="$("$fw" -S INPUT 2>/dev/null || true)"
+  while IFS= read -r line; do
+    case "$line" in
+      *"--comment txlite"*"-j ACCEPT"*)
+        del_args="${line#-A }"
+        "$fw" -D $del_args >/dev/null 2>&1 && changed=1 || true
+        ;;
+    esac
+  done <<< "$rules_dump"
+  case "$rules_dump" in
+    *"-j REJECT"*|*"-P INPUT DROP"*|*"-j DROP"*)
+      for r in $list; do
+        proto=${r%%:*}; p=${r#*:}
+        "$fw" -C INPUT -p "$proto" --dport "$p" -m comment --comment txlite -j ACCEPT 2>/dev/null && continue
+        "$fw" -I INPUT -p "$proto" --dport "$p" -m comment --comment txlite -j ACCEPT 2>/dev/null && changed=1 || true
+      done
+      ;;
+  esac
 done
 if test -n "$changed" && command -v netfilter-persistent >/dev/null; then netfilter-persistent save >/dev/null 2>&1 || true; fi
 FWEOF
@@ -126,44 +202,77 @@ UNIT
   chmod 644 "$UNIT"
 }
 
-ports(){ python3 -c "import json;c=json.load(open('$DIR/config.json'));print(c.get('port',0),c.get('panel_port',0))" 2>/dev/null || true; }
-# rules lists proto:portSpec pairs: unified TCP proxy (TXWarp + Vision + REALITY) and HTTPS panel.
 rules(){
-  local port panel
-  read -r port panel <<<"$(ports)"
-  test -n "$port" || return 0
-  echo "tcp:$port tcp:$panel"
+  python3 -c "$rules_py" "$DIR/config.json" 2>/dev/null || true
 }
 
-# iptables_ports insert|delete: images such as Oracle Cloud's end INPUT with a
-# REJECT rule, so a new port stays closed until it is accepted before that rule.
+ufw_is_active(){
+  command -v ufw >/dev/null || return 1
+  local st
+  st="$(ufw status 2>/dev/null || true)"
+  case "$st" in
+    *"Status: active"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# iptables_ports insert|delete: 识别尾部 REJECT、默认 DROP 与尾部 DROP，并在写入前先清理历史 txlite 规则。
 iptables_ports(){
-  local action=$1 fw r proto p changed=""
+  local action=$1 fw r proto p changed="" chains line
+  local all_rules
+  all_rules="$(rules)"
   for fw in iptables ip6tables; do
     command -v "$fw" >/dev/null || continue
-    for r in $(rules); do
-      proto=${r%%:*}; p=${r#*:}
-      if test "$action" = insert; then
-        "$fw" -S INPUT 2>/dev/null | grep -q -- '-j REJECT' || continue
+    chains="$("$fw" -S INPUT 2>/dev/null || true)"
+    while IFS= read -r line; do
+      case "$line" in
+        *"--comment txlite"*"-j ACCEPT"*)
+          "$fw" -D ${line#-A } >/dev/null 2>&1 && changed=1 || true
+          ;;
+      esac
+    done <<< "$chains"
+    if test "$action" = insert; then
+      case "$chains" in
+        *"-j REJECT"*|*"-P INPUT DROP"*|*"-j DROP"*) ;;
+        *) continue ;;
+      esac
+      for r in $all_rules; do
+        proto=${r%%:*}; p=${r#*:}
         "$fw" -C INPUT -p "$proto" --dport "$p" -m comment --comment txlite -j ACCEPT 2>/dev/null && continue
-        "$fw" -I INPUT -p "$proto" --dport "$p" -m comment --comment txlite -j ACCEPT 2>/dev/null && { echo "$fw 已放行 $p/$proto"; changed=1; }
-      else
+        "$fw" -I INPUT -p "$proto" --dport "$p" -m comment --comment txlite -j ACCEPT 2>/dev/null && { echo "$fw 已放行 $p/$proto"; changed=1; } || true
+      done
+    else
+      for r in $all_rules; do
+        proto=${r%%:*}; p=${r#*:}
         while "$fw" -D INPUT -p "$proto" --dport "$p" -m comment --comment txlite -j ACCEPT 2>/dev/null; do changed=1; done
-      fi
-    done
+      done
+    fi
   done
   if test -n "$changed" && command -v netfilter-persistent >/dev/null; then netfilter-persistent save >/dev/null 2>&1 || true; fi
 }
 
 open_firewall(){
-  local port panel
-  read -r port panel <<<"$(ports)"
-  if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
-    for r in $(rules); do ufw allow "${r#*:}/${r%%:*}" >/dev/null && echo "ufw 已放行 ${r#*:}/${r%%:*}"; done
+  local all_rules r proto p hint_list="" old_r
+  all_rules="$(rules)"
+  if ufw_is_active; then
+    if test -f "$DIR/.fw-rules"; then
+      while IFS= read -r old_r; do
+        test -n "$old_r" || continue
+        case " $all_rules " in
+          *" $old_r "*) ;;
+          *) ufw delete allow "${old_r#*:}/${old_r%%:*}" >/dev/null 2>&1 || true ;;
+        esac
+      done < "$DIR/.fw-rules"
+    fi
+    for r in $all_rules; do ufw allow "${r#*:}/${r%%:*}" >/dev/null 2>&1 && echo "ufw 已放行 ${r#*:}/${r%%:*}" || true; done
   fi
+  if test -n "$all_rules"; then printf '%s\n' $all_rules >"$DIR/.fw-rules" 2>/dev/null || true; fi
   iptables_ports insert
-  local hint="TCP $port（TXWarp + Vision + REALITY 单端口复用）、TCP $panel（管理面板）"
-  echo "若使用云服务器，请在安全组中放行以下端口：$hint。"
+  for r in $all_rules; do
+    proto=${r%%:*}; p=${r#*:}
+    hint_list="${hint_list:+$hint_list、}${p}/${proto^^}"
+  done
+  echo "若使用云服务器，请在安全组中放行以下端口：${hint_list:-无}。"
 }
 
 install_all(){
@@ -175,9 +284,15 @@ install_all(){
   id txlite >/dev/null 2>&1 || useradd --system --home "$DIR" --shell /usr/sbin/nologin txlite
   install -d -m 700 -o txlite -g txlite "$DIR"
   enable_bbr
+  local first_log=""
   if test ! -f "$DIR/config.json"; then
-    runuser -u txlite -- "$BIN" -dir "$DIR" -port "${PORT:-0}" -panel-port "${PANEL_PORT:-0}" -inbound "${INBOUND:-}" -outbound "ipv4" init | tee "$DIR/.first-run"
-    chmod 600 "$DIR/.first-run"
+    first_log="$(mktemp)"
+    trap 'rm -f "${first_log:-}"' RETURN
+    # 以 root 身份执行 init，确保 VLESS 默认优先绑定 443 端口不被权限拦截，随后收紧归属权
+    "$BIN" -dir "$DIR" -port "${PORT:-0}" -vless-port "${VLESS_PORT:-0}" -hy2-port "${HY2_PORT:-0}" -tuic-port "${TUIC_PORT:-0}" -anytls-port "${ANYTLS_PORT:-0}" -panel-port "${PANEL_PORT:-0}" -inbound "${INBOUND:-}" -outbound "ipv4" init | tee "$first_log"
+    chown -R txlite:txlite "$DIR"
+    chmod 700 "$DIR"
+    chmod 600 "$DIR/config.json" "$DIR/cert.pem" "$DIR/key.pem" 2>/dev/null || true
   fi
   write_unit
   systemctl daemon-reload
@@ -189,7 +304,7 @@ install_all(){
   open_firewall
   green "安装完成。"
   "$BIN" -dir "$DIR" info || true
-  if test -f "$DIR/.first-run"; then grep "面板密码" "$DIR/.first-run" || true; rm -f "$DIR/.first-run"; fi
+  if test -n "$first_log" && test -f "$first_log"; then grep "面板密码" "$first_log" || true; fi
   echo; echo "后续可执行 txlite 命令打开管理菜单。"
 }
 
@@ -197,12 +312,30 @@ case "${1:-install}" in
   install) install_all ;;
   update)
     test -x "$BIN" || die "尚未安装"
-    download; enable_bbr; write_unit; systemctl daemon-reload; systemctl restart txlite; sleep 2; open_firewall; green "已更新至 $("$BIN" version)" ;;
+    download; enable_bbr; write_unit
+    # 重启前先通过二进制完成旧版配置的多协议迁移，确保 ExecStartPre 能一次性放行所有新增端口
+    if test -f "$DIR/config.json"; then
+      "$BIN" -dir "$DIR" info >/dev/null 2>&1 || true
+      chown -R txlite:txlite "$DIR"
+    fi
+    systemctl daemon-reload; systemctl restart txlite; sleep 2
+    systemctl is-active --quiet txlite || { journalctl -u txlite -n 20 --no-pager; die "服务启动失败"; }
+    open_firewall; green "已更新至 $("$BIN" version)" ;;
   uninstall)
-    read -rp "是否确认卸载 txlite？配置文件与密钥将一并删除，原有分享链接将永久失效 [y/N]: " ok </dev/tty
+    if test -r /dev/tty; then
+      read -rp "是否确认卸载 txlite？配置文件与密钥将一并删除，原有分享链接将永久失效 [y/N]: " ok </dev/tty
+    else
+      read -rp "是否确认卸载 txlite？配置文件与密钥将一并删除，原有分享链接将永久失效 [y/N]: " ok
+    fi
     case "$ok" in y|Y) ;; *) echo "已取消操作"; exit 0;; esac
     systemctl disable --now txlite >/dev/null 2>&1 || true
-    if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "Status: active"; then
+    if ufw_is_active; then
+      if test -f "$DIR/.fw-rules"; then
+        while IFS= read -r r; do
+          test -n "$r" || continue
+          ufw delete allow "${r#*:}/${r%%:*}" >/dev/null 2>&1 || true
+        done < "$DIR/.fw-rules"
+      fi
       for r in $(rules); do ufw delete allow "${r#*:}/${r%%:*}" >/dev/null 2>&1 || true; done
     fi
     iptables_ports delete

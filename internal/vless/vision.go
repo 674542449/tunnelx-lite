@@ -149,6 +149,7 @@ type VisionConn struct {
 
 	// 读侧解填充状态（仅由 Read 协程访问）
 	withinPaddingBuffers bool
+	paddingExited        bool
 	readDirect           atomic.Bool
 	remainingCommand     int32
 	remainingContent     int32
@@ -275,10 +276,16 @@ func (c *VisionConn) Read(p []byte) (int, error) {
 		needFilter := c.numberOfPacketToFilter > 0
 		c.stateMu.Unlock()
 
-		if c.withinPaddingBuffers || needFilter {
+		if c.withinPaddingBuffers || (!c.paddingExited && needFilter) {
 			unpadded, switchDirect, needMore := c.unpadChunk(chunk)
-			if needMore && err == nil {
-				continue
+			if needMore {
+				if err == nil {
+					continue
+				}
+				if len(c.initPrefixBuf) > 0 {
+					unpadded = c.initPrefixBuf
+					c.initPrefixBuf = nil
+				}
 			}
 			if len(unpadded) > 0 {
 				c.filterTLS(unpadded)
@@ -302,6 +309,9 @@ func (c *VisionConn) Read(p []byte) (int, error) {
 				return 0, err
 			}
 			continue
+		}
+		if needFilter {
+			c.filterTLS(chunk)
 		}
 
 		// 不再解填充且过滤结束，直接透传外层 TLS 明文
@@ -336,6 +346,7 @@ func (c *VisionConn) unpadChunk(raw []byte) (out []byte, switchDirect bool, need
 			}
 			// 非 Vision 填充流（如未带 UUID），直接原样透传并停止解填充
 			c.withinPaddingBuffers = false
+			c.paddingExited = true
 			return append([]byte(nil), b...), false, false
 		}
 		if bytes.Equal(c.userUUID[:], b[:16]) {
@@ -345,6 +356,7 @@ func (c *VisionConn) unpadChunk(raw []byte) (out []byte, switchDirect bool, need
 			c.remainingPadding = 0
 		} else {
 			c.withinPaddingBuffers = false
+			c.paddingExited = true
 			return append([]byte(nil), b...), false, false
 		}
 	}
@@ -394,6 +406,7 @@ func (c *VisionConn) unpadChunk(raw []byte) (out []byte, switchDirect bool, need
 				c.remainingContent = -1
 				c.remainingPadding = -1
 				c.withinPaddingBuffers = false
+				c.paddingExited = true
 				if pos < len(b) {
 					out = append(out, b[pos:]...)
 				}
@@ -403,6 +416,7 @@ func (c *VisionConn) unpadChunk(raw []byte) (out []byte, switchDirect bool, need
 				c.remainingContent = -1
 				c.remainingPadding = -1
 				c.withinPaddingBuffers = false
+				c.paddingExited = true
 				if pos < len(b) {
 					out = append(out, b[pos:]...)
 				}
@@ -456,8 +470,10 @@ func (c *VisionConn) Write(p []byte) (int, error) {
 
 	// 针对 64KiB 大缓冲粘包读取：找到本批数据内最后一条完整内层 0x17 TLS 记录的精确结束边界，
 	// 使前半段在外层 TLS 发完 visionCmdDirect (0x02) 后，尾部剩余字节无缝走裸 TCP 发出，确保必入 spliceTCP。
+	completedAppRecord := false
 	if isTLS {
 		if splitAt, nextRem := findTLSAppDataSplit(p, c.remAppBytes); splitAt > 0 {
+			completedAppRecord = true
 			if enableXTLS {
 				directTail = p[splitAt:]
 				p = p[:splitAt]
@@ -470,7 +486,7 @@ func (c *VisionConn) Write(p []byte) (int, error) {
 		}
 	}
 
-	isComplete := isCompleteTLSAppData(p) || len(directTail) > 0
+	isComplete := completedAppRecord || isCompleteTLSAppData(p) || len(directTail) > 0
 	chunks := reshapeVisionChunks(p)
 
 	longPadding := isTLS
@@ -481,7 +497,7 @@ func (c *VisionConn) Write(p []byte) (int, error) {
 
 	for i, chunk := range chunks {
 		last := i == len(chunks)-1
-		if isTLS && (isComplete && ((len(chunk) >= 6 && bytes.Equal(tlsApplicationDataStart, chunk[:3])) || len(directTail) > 0)) {
+		if isTLS && (isComplete && ((len(chunk) >= 6 && bytes.Equal(tlsApplicationDataStart, chunk[:3])) || len(directTail) > 0 || (completedAppRecord && last))) {
 			if enableXTLS {
 				switchDirectAfterWrite = true
 			}

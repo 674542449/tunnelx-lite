@@ -711,3 +711,92 @@ func TestWarpDialExponentialBackoffAndReset(t *testing.T) {
 		t.Fatalf("expected ResetCarriers+EnsureSession to bypass backoff immediately (attempts=2), got %d", got)
 	}
 }
+
+func TestClientPingOrProbeSkipsStalledStripe(t *testing.T) {
+	prevTimeout := pingWaitTimeout
+	pingWaitTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { pingWaitTimeout = prevTimeout })
+
+	privB64, pubB64, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok := randToken(t)
+	wsrv, err := NewServer(ServerConfig{
+		PrivateKey: privB64,
+		Tokens:     []string{tok},
+		Dialer:     localTestDialer{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var accepted atomic.Int64
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted.Add(1)
+			go func(raw net.Conn) {
+				pc := newTestPeekConn(raw)
+				if !wsrv.TryHandleConn(ctx, pc) {
+					_ = raw.Close()
+				}
+			}(c)
+		}
+	}()
+
+	cli, err := NewClient(ClientConfig{
+		ServerIP:       "127.0.0.1",
+		Port:           ln.Addr().(*net.TCPAddr).Port,
+		Token:          tok,
+		PublicKey:      pubB64,
+		Stripes:        2,
+		ConnectTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	healthySess, err := cli.EnsureSession(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 构造一条只吞包不回 Pong 的半开黑洞条带并置于候选列表首位，验证单条带超时后能平滑切到健康条带
+	cliConn, srvConn := net.Pipe()
+	defer srvConn.Close()
+	go func() {
+		_, _ = io.Copy(io.Discard, srvConn)
+	}()
+	stalledSess := newSession(cliConn, nil, true, nil, nil)
+	defer stalledSess.Close()
+
+	cli.mu.Lock()
+	cli.stripes = []*Session{stalledSess, healthySess}
+	cli.mu.Unlock()
+
+	pctx, pcancel := context.WithTimeout(ctx, 3*time.Second)
+	defer pcancel()
+	rtt, err := cli.PingOrProbe(pctx)
+	if err != nil || rtt <= 0 {
+		t.Fatalf("expected PingOrProbe to skip stalled stripe and succeed via healthy stripe, got rtt=%v err=%v", rtt, err)
+	}
+	if !stalledSess.IsClosed() {
+		t.Fatal("expected stalled stripe to be closed after pingWaitTimeout")
+	}
+	if accepted.Load() != 1 || cli.DialCount() != 1 {
+		t.Fatalf("expected zero extra dials during PingOrProbe recovery, accepted=%d dials=%d", accepted.Load(), cli.DialCount())
+	}
+}

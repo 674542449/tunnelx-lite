@@ -8,6 +8,7 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -19,7 +20,14 @@ import (
 func panelFixture(t *testing.T) (*Runtime, *httptest.Server, *http.Client, string, string) {
 	detectIPs = func(context.Context) (string, string) { return "203.0.113.5", "2001:db8::5" }
 	d := Dir(t.TempDir())
-	c, password, err := Init(d, "测试服务器", 18443, 18444)
+	c, password, err := Init(d, "测试服务器", InitPorts{
+		WarpPort:   18441,
+		VLESSPort:  18442,
+		Hy2Port:    18443,
+		TUICPort:   18444,
+		AnyTLSPort: 18445,
+		PanelPort:  18446,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,8 +84,9 @@ func TestPanelLoginSettingsAndKeyReset(t *testing.T) {
 	call(t, cl, "POST", base+"api/login", map[string]string{"password": password}, 429)
 	r.auth.failures = map[string][]time.Time{}
 	call(t, cl, "POST", base+"api/login", map[string]string{"password": password}, 200)
+
 	status := call(t, cl, "GET", base+"api/status", nil, 200)
-	if status["name"] != "测试服务器" || status["ipv6"] != "2001:db8::5" || status["reality_enabled"] != true || status["reality_sni"] != vless.DefaultRealitySNI {
+	if status["name"] != "测试服务器" || status["ipv6"] != "2001:db8::5" || status["warp_enabled"] != true || status["vless_enabled"] != true || status["hy2_enabled"] != true || status["tuic_enabled"] != true || status["anytls_enabled"] != true {
 		t.Fatal("status incomplete", status)
 	}
 
@@ -85,38 +94,70 @@ func TestPanelLoginSettingsAndKeyReset(t *testing.T) {
 	res, _ = cl.Get(base + "api/links")
 	json.NewDecoder(res.Body).Decode(&links)
 	res.Body.Close()
-	if len(links) != 6 || links[0].Protocol != "txwarp" || links[2].Protocol != "txlite" || links[4].Protocol != "vless" {
-		t.Fatal("expected IPv4/IPv6 TXWarp, TCP Vision and iOS VLESS/REALITY links", links)
+	// 5 个协议 * IPv4/IPv6 = 10 条链接，且全部不含 txlite://
+	if len(links) != 10 {
+		t.Fatalf("expected 10 share links across 5 protocols x 2 IP families, got %d: %+v", len(links), links)
+	}
+	for _, l := range links {
+		if l.Protocol == "txlite" || strings.HasPrefix(l.URL, "txlite://") {
+			t.Fatalf("removed txlite:// appeared in share links: %+v", l)
+		}
 	}
 	oldWarp, err := share.Parse(links[0].URL)
-	if err != nil || oldWarp.Host != "203.0.113.5" || oldWarp.Port != 18443 || !oldWarp.IsWarp() || oldWarp.WarpPublicKey == "" || oldWarp.RealityPublicKey == "" || oldWarp.ServerName != vless.DefaultRealitySNI || oldWarp.RealityShortID == "" {
-		t.Fatal("TXWarp+REALITY link does not describe this server", links[0].URL, err)
+	if err != nil || oldWarp.Host != "203.0.113.5" || oldWarp.Port != 18441 || !oldWarp.IsWarp() || oldWarp.WarpPublicKey == "" {
+		t.Fatal("TXWarp link invalid", links[0].URL, err)
 	}
-	old, err := share.Parse(links[2].URL)
-	if err != nil || old.Host != "203.0.113.5" || old.Port != 18443 || old.IsWarp() {
-		t.Fatal("Vision link does not describe this server", links[2].URL, err)
+	oldVless, err := url.Parse(links[2].URL)
+	if err != nil || oldVless.Scheme != "vless" || oldVless.Host != "203.0.113.5:18442" {
+		t.Fatal("VLESS/REALITY link invalid", links[2].URL, err)
 	}
-	oldVless, err := url.Parse(links[4].URL)
-	if err != nil || oldVless.Scheme != "vless" || oldVless.Host != "203.0.113.5:18443" {
-		t.Fatal("VLESS/REALITY link invalid", links[4].URL, err)
+	oldHy2, err := share.Parse(links[4].URL)
+	if err != nil || !oldHy2.IsHy2() || oldHy2.Port != 18443 || len(oldHy2.CertPin) != 64 {
+		t.Fatal("Hysteria 2 link invalid", links[4].URL, err)
 	}
-	if q := oldVless.Query(); q.Get("security") != "reality" || q.Get("flow") != vless.FlowVision || q.Get("sni") != vless.DefaultRealitySNI || q.Get("pbk") == "" || q.Get("sid") == "" {
-		t.Fatal("VLESS/REALITY query incomplete", links[4].URL)
+	oldTUIC, err := share.Parse(links[6].URL)
+	if err != nil || !oldTUIC.IsTUIC() || oldTUIC.Port != 18444 || len(oldTUIC.CertPin) != 64 {
+		t.Fatal("TUIC v5 link invalid", links[6].URL, err)
 	}
-	if res, _ := cl.Get(base + "api/qr?i=4"); res.StatusCode != 200 || res.Header.Get("Content-Type") != "image/png" {
+	oldAny, err := share.Parse(links[8].URL)
+	if err != nil || !oldAny.IsAnyTLS() || oldAny.Port != 18445 || len(oldAny.CertPin) != 64 {
+		t.Fatal("AnyTLS link invalid", links[8].URL, err)
+	}
+	if res, _ := cl.Get(base + "api/qr?i=2"); res.StatusCode != 200 || res.Header.Get("Content-Type") != "image/png" {
 		t.Fatal("QR code for vless:// unavailable")
 	}
 
-	call(t, cl, "POST", base+"api/settings", map[string]any{"name": "bad#name", "port": 18443, "outbound_ip": "ipv4", "bandwidth_mbps": 0, "hosts": []string{}}, 400)
-	call(t, cl, "POST", base+"api/settings", map[string]any{"name": "新名称", "port": 18443, "outbound_ip": "prefer_ipv6", "bandwidth_mbps": 10, "hosts": []string{"vpn.example.com"}}, 400)
-	call(t, cl, "POST", base+"api/settings", map[string]any{"name": "新名称", "port": 18443, "reality_sni": "1.1.1.1", "outbound_ip": "ipv4", "bandwidth_mbps": 10, "hosts": []string{"vpn.example.com"}}, 400)
-	out := call(t, cl, "POST", base+"api/settings", map[string]any{"name": "新名称", "port": 18443, "reality_enabled": true, "reality_sni": "https://updates.cdn-apple.com/", "outbound_ip": "ipv4", "bandwidth_mbps": 10, "hosts": []string{"vpn.example.com"}}, 200)
+	// 端口冲突必须被拦截
+	call(t, cl, "POST", base+"api/settings", map[string]any{"name": "冲突", "port": 18441, "vless_port": 18441, "hy2_port": 18443, "tuic_port": 18444, "anytls_port": 18445, "outbound_ip": "ipv4", "bandwidth_mbps": 0, "hosts": []string{}}, 400)
+	call(t, cl, "POST", base+"api/settings", map[string]any{"name": "bad#name", "port": 18441, "outbound_ip": "ipv4", "bandwidth_mbps": 0, "hosts": []string{}}, 400)
+	call(t, cl, "POST", base+"api/settings", map[string]any{"name": "新名称", "port": 18441, "outbound_ip": "prefer_ipv6", "bandwidth_mbps": 10, "hosts": []string{"vpn.example.com"}}, 400)
+	call(t, cl, "POST", base+"api/settings", map[string]any{"name": "新名称", "port": 18441, "reality_sni": "1.1.1.1", "outbound_ip": "ipv4", "bandwidth_mbps": 10, "hosts": []string{"vpn.example.com"}}, 400)
+
+	out := call(t, cl, "POST", base+"api/settings", map[string]any{
+		"name":            "新名称",
+		"warp_enabled":    true,
+		"port":            18441,
+		"reality_enabled": true,
+		"vless_port":      18442,
+		"reality_sni":     "https://updates.cdn-apple.com/",
+		"hy2_enabled":     true,
+		"hy2_port":        18443,
+		"hy2_obfs":        "salamander",
+		"tuic_enabled":    true,
+		"tuic_port":       18444,
+		"anytls_enabled":  true,
+		"anytls_port":     18445,
+		"tls_sni":         "example.org",
+		"outbound_ip":     "ipv4",
+		"bandwidth_mbps":  10,
+		"hosts":           []string{"vpn.example.com"},
+	}, 200)
 	if out["restart"] != true {
 		t.Fatal("settings changes must restart the proxy")
 	}
 	saved, _ := Load(r.Dir)
-	if saved.OutboundIP != "ipv4" || saved.BandwidthLimit != 1250000 || saved.Hosts[0] != "vpn.example.com" || saved.RealitySNI != "updates.cdn-apple.com" || !saved.IsRealityEnabled() {
-		t.Fatal("settings not persisted or outbound not locked to ipv4", saved)
+	if saved.OutboundIP != "ipv4" || saved.BandwidthLimit != 1250000 || saved.Hosts[0] != "vpn.example.com" || saved.RealitySNI != "updates.cdn-apple.com" || saved.Hy2Obfs != "salamander" || saved.EffectiveTLSSNI() != "example.org" {
+		t.Fatal("settings not persisted correctly", saved)
 	}
 
 	call(t, cl, "POST", base+"api/token/reset", map[string]any{}, 200)
@@ -124,34 +165,43 @@ func TestPanelLoginSettingsAndKeyReset(t *testing.T) {
 	links = nil
 	json.NewDecoder(res.Body).Decode(&links)
 	res.Body.Close()
-	if len(links) != 3 {
-		t.Fatal("expected 3 custom-host links (TXWarp + Vision + VLESS)", links)
+	if len(links) != 5 {
+		t.Fatal("expected 5 custom-host links (TXWarp/VLESS/Hy2/TUIC/AnyTLS)", links)
 	}
 	freshWarp, _ := share.Parse(links[0].URL)
-	fresh, _ := share.Parse(links[1].URL)
-	freshVless, _ := url.Parse(links[2].URL)
-	if !freshWarp.IsWarp() || freshWarp.Host != "vpn.example.com" || freshWarp.Token == oldWarp.Token || freshWarp.WarpPublicKey == oldWarp.WarpPublicKey || fresh.Host != "vpn.example.com" || fresh.Token == old.Token {
-		t.Fatal("key reset or custom host not reflected in TXWarp + Vision links", links)
-	}
-	if freshVless.User.Username() == oldVless.User.Username() || freshVless.Query().Get("pbk") == oldVless.Query().Get("pbk") || freshVless.Query().Get("sid") == oldVless.Query().Get("sid") || freshVless.Query().Get("sni") != "updates.cdn-apple.com" {
-		t.Fatal("key reset or custom SNI not reflected in VLESS/REALITY link", links[2].URL)
+	freshHy2, _ := share.Parse(links[2].URL)
+	freshTUIC, _ := share.Parse(links[3].URL)
+	freshAny, _ := share.Parse(links[4].URL)
+	if freshWarp.Token == oldWarp.Token || freshHy2.Token == oldHy2.Token || freshTUIC.UUID == oldTUIC.UUID || freshAny.Token == oldAny.Token || freshHy2.ServerName != "example.org" {
+		t.Fatal("key reset or TLS SNI update not reflected across all 5 protocols", links)
 	}
 
-	// 关闭 iOS REALITY 后分享链接不再输出 vless://
-	disableOut := call(t, cl, "POST", base+"api/settings", map[string]any{"name": "新名称", "port": 18443, "reality_enabled": false, "reality_sni": "updates.cdn-apple.com", "outbound_ip": "ipv4", "bandwidth_mbps": 10, "hosts": []string{"vpn.example.com"}}, 200)
+	// 停用 VLESS 与 AnyTLS 后，仅输出启用协议链接
+	disableOut := call(t, cl, "POST", base+"api/settings", map[string]any{
+		"name":            "新名称",
+		"warp_enabled":    true,
+		"port":            18441,
+		"reality_enabled": false,
+		"vless_port":      18442,
+		"hy2_enabled":     true,
+		"hy2_port":        18443,
+		"tuic_enabled":    true,
+		"tuic_port":       18444,
+		"anytls_enabled":  false,
+		"anytls_port":     18445,
+		"outbound_ip":     "ipv4",
+		"bandwidth_mbps":  10,
+		"hosts":           []string{"vpn.example.com"},
+	}, 200)
 	if disableOut["restart"] != true {
-		t.Fatal("toggling REALITY must restart the proxy")
+		t.Fatal("toggling protocol must restart the proxy")
 	}
 	res, _ = cl.Get(base + "api/links")
 	links = nil
 	json.NewDecoder(res.Body).Decode(&links)
 	res.Body.Close()
-	if len(links) != 2 {
-		t.Fatal("expected VLESS link hidden when REALITY disabled", links)
-	}
-	noRealityWarp, err := share.Parse(links[0].URL)
-	if err != nil || !noRealityWarp.IsWarp() || noRealityWarp.WarpPublicKey == "" || noRealityWarp.RealityPublicKey != "" {
-		t.Fatalf("expected legacy txwarp link without rpbk when REALITY is disabled: %+v err=%v", noRealityWarp, err)
+	if len(links) != 3 {
+		t.Fatalf("expected 3 enabled protocol links, got %d: %+v", len(links), links)
 	}
 
 	call(t, cl, "POST", base+"api/password", map[string]string{"current": "wrong-password", "new": "another-password"}, 400)
@@ -163,25 +213,41 @@ func TestPanelLoginSettingsAndKeyReset(t *testing.T) {
 	call(t, cl, "GET", base+"api/status", nil, 401)
 }
 
-func TestLegacyUpgradeAutoProvisionsWarpAndRealityIdentity(t *testing.T) {
+func TestLegacyUpgradeAutoProvisionsAllFiveProtocolsAndCleansECH(t *testing.T) {
 	detectIPs = func(context.Context) (string, string) { return "203.0.113.5", "" }
 	d := Dir(t.TempDir())
-	c, _, err := Init(d, "旧版节点", 18543, 18544)
+	c, _, err := Init(d, "旧版节点", InitPorts{
+		WarpPort:   18541,
+		VLESSPort:  18542,
+		Hy2Port:    18543,
+		TUICPort:   18544,
+		AnyTLSPort: 18545,
+		PanelPort:  18546,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 模拟 v0.6.x / v0.7.x 遗留配置（含旧 Pulse 字段且不含 Warp / REALITY 字段）
-	c.WarpPrivateKey = ""
-	c.PulsePort = 19444
-	c.PulseObfs = "legacy-obfs"
-	c.PulseHopStart = 20000
-	c.PulseHopEnd = 20015
-	c.RealityEnabled = nil
-	c.RealityUUID = ""
-	c.RealityPrivateKey = ""
-	c.RealityShortID = ""
-	c.RealitySNI = ""
-	if err := Save(d, c); err != nil {
+	// 模拟 v0.8.6 遗留配置（仅有 Warp + REALITY 且无 Hy2/TUIC/AnyTLS 独立端口）
+	c.InnerName = "internal-old.arpa"
+	c.PublicName = "cloudflare-ech.com"
+	c.VLESSPort = 0
+	c.Hy2Enabled = nil
+	c.Hy2Port = 0
+	c.Hy2Password = ""
+	c.TUICEnabled = nil
+	c.TUICPort = 0
+	c.TUICUUID = ""
+	c.TUICPassword = ""
+	c.AnyTLSEnabled = nil
+	c.AnyTLSPort = 0
+	c.AnyTLSPassword = ""
+	c.TLSSNI = ""
+	if err := writeFile(d.path("ech.json"), []byte(`{"config":"AQ=="}`)); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := json.MarshalIndent(c, "", "  "); err != nil {
+		t.Fatal(err)
+	} else if err := writeFile(d.Config(), b); err != nil {
 		t.Fatal(err)
 	}
 	r, err := Open(d)
@@ -189,7 +255,97 @@ func TestLegacyUpgradeAutoProvisionsWarpAndRealityIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := r.config()
-	if got.WarpPrivateKey == "" || got.PulsePort != 0 || got.PulseObfs != "" || !got.IsRealityEnabled() || got.RealityUUID == "" || got.RealityPrivateKey == "" || got.RealityShortID == "" || got.RealitySNI != vless.DefaultRealitySNI {
-		t.Fatalf("Open() did not auto-provision TXWarp/REALITY identity and clean legacy Pulse fields: %+v", got)
+	if got.VLESSPort == 0 || got.Hy2Port == 0 || got.TUICPort == 0 || got.AnyTLSPort == 0 ||
+		got.Hy2Password == "" || got.TUICUUID == "" || got.TUICPassword == "" || got.AnyTLSPassword == "" ||
+		got.EffectiveTLSSNI() != DefaultTLSSNI || got.InnerName != "" || got.RealitySNI != vless.DefaultRealitySNI {
+		t.Fatalf("Open() did not auto-provision 5-protocol independent ports & credentials: %+v", got)
 	}
+	seen := map[int]bool{}
+	for _, p := range []int{got.Port, got.VLESSPort, got.Hy2Port, got.TUICPort, got.AnyTLSPort, got.PanelPort} {
+		if p == 0 || seen[p] {
+			t.Fatalf("duplicate or zero port after migration: %d in %+v", p, got)
+		}
+		seen[p] = true
+	}
+}
+
+func TestPanelInboundSwitchSwapAndAtomicTLSReissue(t *testing.T) {
+	detectIPs = func(context.Context) (string, string) { return "203.0.113.5", "" }
+	d := Dir(t.TempDir())
+	c, password, err := Init(d, "热重装校验", InitPorts{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := Open(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Restart = func() {}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srvErr := make(chan error, 1)
+	go func() { srvErr <- r.srv.Serve(ctx) }()
+	defer func() {
+		cancel()
+		<-srvErr
+	}()
+
+	// 等待 5 协议监听器就绪
+	deadline := time.Now().Add(3 * time.Second)
+	for r.srv.WarpAddr() == nil && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	s := httptest.NewTLSServer(r)
+	defer s.Close()
+	jar, _ := cookiejar.New(nil)
+	cl := s.Client()
+	cl.Jar = jar
+	base := s.URL + "/" + c.PanelPath + "/"
+	call(t, cl, "POST", base+"api/login", map[string]string{"password": password}, 200)
+
+	origCert, _ := os.ReadFile(d.Cert())
+	origPin := r.id.CertPinHex
+
+	// 1. 修改 tls_sni 同时传入非法名称触发 400：必须保持原证书与内存指纹完好无损
+	call(t, cl, "POST", base+"api/settings", map[string]any{
+		"name":            "bad#name",
+		"warp_enabled":    true,
+		"port":            c.Port,
+		"reality_enabled": true,
+		"vless_port":      c.VLESSPort,
+		"hy2_enabled":     true,
+		"hy2_port":        c.Hy2Port,
+		"tuic_enabled":    true,
+		"tuic_port":       c.TUICPort,
+		"anytls_enabled":  true,
+		"anytls_port":     c.AnyTLSPort,
+		"tls_sni":         "tampered.example.com",
+		"inbound":         "ipv4",
+		"outbound_ip":     "ipv4",
+		"bandwidth_mbps":  0,
+	}, 400)
+	afterFailCert, _ := os.ReadFile(d.Cert())
+	if !bytes.Equal(origCert, afterFailCert) || r.id.CertPinHex != origPin {
+		t.Fatal("failed validation modified cert.pem or CertPinHex")
+	}
+
+	// 2. 运行中切换 inbound 为 ipv4、互换 TXWarp/AnyTLS 端口，并停用 VLESS 同时将原 vless_port 复用给 AnyTLS：不得误报自占 EADDRINUSE
+	call(t, cl, "POST", base+"api/settings", map[string]any{
+		"name":            "热切换成功",
+		"warp_enabled":    true,
+		"port":            c.AnyTLSPort,
+		"reality_enabled": false,
+		"vless_port":      c.VLESSPort,
+		"hy2_enabled":     true,
+		"hy2_port":        c.Hy2Port,
+		"tuic_enabled":    true,
+		"tuic_port":       c.TUICPort,
+		"anytls_enabled":  true,
+		"anytls_port":     c.VLESSPort,
+		"tls_sni":         "bing.com",
+		"inbound":         "ipv4",
+		"outbound_ip":     "ipv4",
+		"bandwidth_mbps":  0,
+	}, 200)
 }

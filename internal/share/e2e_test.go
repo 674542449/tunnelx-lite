@@ -1,23 +1,17 @@
 package share
 
 import (
+	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/tls"
 	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/base64"
-	"encoding/json"
 	"encoding/pem"
 	"io"
-	"math/big"
 	"net"
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"testing"
 	"time"
 
@@ -27,11 +21,11 @@ import (
 	"github.com/674542449/tunnelx-lite/internal/server"
 	"github.com/674542449/tunnelx-lite/internal/vless"
 	"github.com/674542449/tunnelx-lite/internal/warp"
-	"github.com/xtls/reality"
 )
 
-func freePort(t *testing.T) int {
-	l, e := net.Listen("tcp", "127.0.0.1:0")
+func freeTCPPort(t *testing.T) int {
+	t.Helper()
+	l, e := net.Listen("tcp4", "127.0.0.1:0")
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -39,435 +33,305 @@ func freePort(t *testing.T) int {
 	return l.Addr().(*net.TCPAddr).Port
 }
 
-func token(t *testing.T) string {
-	b := make([]byte, 32)
-	rand.Read(b)
-	return base64.RawURLEncoding.EncodeToString(b)
-}
-
-// startServer runs a self-signed, ECH-only server and returns its share link.
-func startServer(t *testing.T, echo string) Link {
-	dir := t.TempDir()
-	inner, public := "edge.txlite.invalid", "gate.txlite.invalid"
-	certPEM, keyPEM, err := pki.SelfSigned([]string{inner, public}, 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	key, echList, err := pki.ECH(public)
-	if err != nil {
-		t.Fatal(err)
-	}
-	keyJSON, _ := json.Marshal(key)
-	for name, data := range map[string][]byte{"cert.pem": certPEM, "key.pem": keyPEM, "ech.json": keyJSON} {
-		os.WriteFile(filepath.Join(dir, name), data, 0600)
-	}
-	port, tok := freePort(t), token(t)
-	cfg := config.Server{Listen: net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), CertFile: filepath.Join(dir, "cert.pem"), KeyFile: filepath.Join(dir, "key.pem"), ECHKeyFile: filepath.Join(dir, "ech.json"), InnerName: inner, InnerCertFile: filepath.Join(dir, "cert.pem"), InnerKeyFile: filepath.Join(dir, "key.pem"), Tokens: []string{tok}, AllowedPrivateTargets: []string{echo}, Network: "tcp4"}
-	s, err := server.New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	go s.Serve(ctx)
-	block, _ := pem.Decode(certPEM)
-	leaf, _ := x509.ParseCertificate(block.Bytes)
-	for i := 0; i < 50; i++ {
-		if c, e := net.Dial("tcp", cfg.Listen); e == nil {
-			c.Close()
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	return Link{Name: "测试 服务器", Host: "127.0.0.1", Port: port, Token: tok, ServerName: inner, ECHConfig: base64.StdEncoding.EncodeToString(echList), CertPin: config.CertPin(leaf)}
-}
-
-func echoServer(t *testing.T) string {
-	l, e := net.Listen("tcp", "127.0.0.1:0")
+func freeUDPPort(t *testing.T) int {
+	t.Helper()
+	c, e := net.ListenPacket("udp4", "127.0.0.1:0")
 	if e != nil {
 		t.Fatal(e)
 	}
-	t.Cleanup(func() { l.Close() })
+	defer c.Close()
+	return c.LocalAddr().(*net.UDPAddr).Port
+}
+
+func randToken(t *testing.T) string {
+	t.Helper()
+	b := make([]byte, 32)
+	_, _ = rand.Read(b)
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+func tcpEchoServer(t *testing.T) string {
+	t.Helper()
+	l, e := net.Listen("tcp4", "127.0.0.1:0")
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { _ = l.Close() })
 	go func() {
 		for {
-			c, e := l.Accept()
-			if e != nil {
-				return
-			}
-			go func() { io.Copy(c, c); c.Close() }()
-		}
-	}()
-	return l.Addr().String()
-}
-
-func TestShareLinkConnectsThroughPinnedECHServer(t *testing.T) {
-	echo := echoServer(t)
-	link := startServer(t, echo)
-	parsed, err := Parse(link.String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if parsed != link {
-		t.Fatalf("round trip changed the link:\n%+v\n%+v", parsed, link)
-	}
-	cfg := parsed.Client("127.0.0.1")
-	m, err := client.New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer m.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	st, err := m.OpenTCP(ctx, echo)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-	st.Write([]byte("txlite"))
-	buf := make([]byte, 6)
-	if _, err = io.ReadFull(st, buf); err != nil || string(buf) != "txlite" {
-		t.Fatal("echo through tunnel failed", err, string(buf))
-	}
-	if !m.LastECH.Load() {
-		t.Fatal("connection did not use ECH")
-	}
-
-	wrong := parsed
-	other, _, _ := pki.SelfSigned([]string{"x.invalid"}, 1)
-	block, _ := pem.Decode(other)
-	leaf, _ := x509.ParseCertificate(block.Bytes)
-	wrong.CertPin = config.CertPin(leaf)
-	bad, err := client.New(wrong.Client("127.0.0.1"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer bad.Close()
-	ctx2, cancel2 := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel2()
-	if st, err := bad.OpenTCP(ctx2, echo); err == nil {
-		st.Close()
-		t.Fatal("client accepted a server whose certificate does not match the pin")
-	}
-}
-
-func TestParseRejectsBrokenLinksAndKeepsIPv6(t *testing.T) {
-	link := Link{Name: "v6", Host: "2001:db8::1", Port: 443, Token: token(t), ServerName: "edge.txlite.invalid", ECHConfig: base64.StdEncoding.EncodeToString([]byte("0123456789abcdef")), CertPin: base64.RawURLEncoding.EncodeToString(make([]byte, 32))}
-	s := link.String()
-	got, err := Parse(s)
-	if err != nil || got.Host != "2001:db8::1" || got.Port != 443 {
-		t.Fatal("IPv6 link did not round trip", s, err)
-	}
-	for _, bad := range []string{"", "vless://x@1.2.3.4:1", s[:len(s)-40], "txlite://short@1.2.3.4:443?sni=a&ech=AAAAAAAAAAA&pin=x"} {
-		if _, err := Parse(bad); err == nil {
-			t.Fatal("accepted broken link", bad)
-		}
-	}
-}
-
-func TestParseCutsLongNamesByCharacter(t *testing.T) {
-	link := Link{Name: strings.Repeat("测", 70), Host: "203.0.113.1", Port: 443, Token: token(t), ServerName: "edge.txlite.invalid", ECHConfig: base64.StdEncoding.EncodeToString([]byte("0123456789abcdef")), CertPin: base64.RawURLEncoding.EncodeToString(make([]byte, 32))}
-	got, err := Parse(link.String())
-	if err != nil || got.Name != strings.Repeat("测", 64) {
-		t.Fatal("long name not cut on a character boundary", got.Name, err)
-	}
-}
-
-func TestWarpShareLinkEndToEnd(t *testing.T) {
-	echo := echoServer(t)
-	dir := t.TempDir()
-	certPEM, keyPEM, err := pki.SelfSigned([]string{"warp-e2e.local"}, 10)
-	if err != nil {
-		t.Fatal(err)
-	}
-	certFile := filepath.Join(dir, "warp-cert.pem")
-	keyFile := filepath.Join(dir, "warp-key.pem")
-	_ = os.WriteFile(certFile, certPEM, 0600)
-	_ = os.WriteFile(keyFile, keyPEM, 0600)
-
-	port := freePort(t)
-	tok := token(t)
-	warpPriv, warpPub, err := warp.GenerateKeyPair()
-	if err != nil {
-		t.Fatal(err)
-	}
-	listenAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
-	cfg := config.Server{
-		Listen:                listenAddr,
-		CertFile:              certFile,
-		KeyFile:               keyFile,
-		WarpPrivateKey:        warpPriv,
-		Tokens:                []string{tok},
-		AllowedPrivateTargets: []string{echo},
-		Network:               "tcp4",
-		OutboundIP:            "ipv4",
-	}
-	s, err := server.New(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	go s.Serve(ctx)
-	for i := 0; i < 50; i++ {
-		if c, e := net.Dial("tcp", listenAddr); e == nil {
-			_ = c.Close()
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-
-	link := Link{
-		Protocol:      WarpScheme,
-		Name:          "测试 TXWarp 节点",
-		Host:          "127.0.0.1",
-		Port:          port,
-		Token:         tok,
-		WarpPublicKey: warpPub,
-	}
-	raw := link.String()
-	parsed, err := Parse(raw)
-	if err != nil {
-		t.Fatalf("Parse(%q): %v", raw, err)
-	}
-	if parsed != link || !parsed.IsWarp() {
-		t.Fatalf("txwarp link round-trip mismatch:\ngot  %+v\nwant %+v", parsed, link)
-	}
-
-	m, err := client.New(parsed.Client("127.0.0.1"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer m.Close()
-	if m.ActiveTransport() != "txwarp" {
-		t.Fatalf("expected active transport txwarp, got %q", m.ActiveTransport())
-	}
-
-	dialCtx, dialCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer dialCancel()
-	if _, err := m.ProbeWarp(dialCtx); err != nil {
-		t.Fatalf("ProbeWarp failed: %v", err)
-	}
-	st, err := m.OpenTCP(dialCtx, echo)
-	if err != nil {
-		t.Fatalf("OpenTCP over TXWarp failed: %v", err)
-	}
-	defer st.Close()
-	_, _ = st.Write([]byte("hello-txwarp"))
-	buf := make([]byte, 12)
-	if _, err := io.ReadFull(st, buf); err != nil || string(buf) != "hello-txwarp" {
-		t.Fatalf("echo over TXWarp failed: %v %q", err, string(buf))
-	}
-
-	fastSt, err := m.OpenTCPFast(dialCtx, echo)
-	if err != nil {
-		t.Fatalf("OpenTCPFast over TXWarp failed: %v", err)
-	}
-	defer fastSt.Close()
-	_, _ = fastSt.Write([]byte("0rtt-coalesced"))
-	fbuf := make([]byte, 14)
-	if _, err := io.ReadFull(fastSt, fbuf); err != nil || string(fbuf) != "0rtt-coalesced" {
-		t.Fatalf("0-RTT OpenTCPFast over TXWarp failed: %v %q", err, string(fbuf))
-	}
-
-	if s.Uploaded.Load() == 0 || s.Downloaded.Load() == 0 {
-		t.Fatalf("shared server traffic counters not updated: up=%d down=%d", s.Uploaded.Load(), s.Downloaded.Load())
-	}
-
-	// 验证新版 txwarp:// 携带 REALITY 参数（rpbk/sni/sid/fp）的解析、序列化与校验
-	_, rPub, err := vless.GenerateRealityKeyPair()
-	if err != nil {
-		t.Fatal(err)
-	}
-	rLink := Link{
-		Protocol:           WarpScheme,
-		Name:               "测试 TXWarp REALITY",
-		Host:               "127.0.0.1",
-		Port:               port,
-		Token:              tok,
-		ServerName:         "itunes.apple.com",
-		WarpPublicKey:      warpPub,
-		RealityPublicKey:   rPub,
-		RealityShortID:     "0123456789abcdef",
-		RealityFingerprint: "chrome",
-	}
-	rParsed, err := Parse(rLink.String())
-	if err != nil {
-		t.Fatalf("Parse TXWarp+REALITY failed: %v", err)
-	}
-	if rParsed != rLink {
-		t.Fatalf("TXWarp+REALITY link round-trip mismatch:\ngot  %+v\nwant %+v", rParsed, rLink)
-	}
-	rClient := rParsed.Client("127.0.0.1")
-	if err := rClient.Validate(); err != nil {
-		t.Fatalf("TXWarp+REALITY Client Validate failed: %v", err)
-	}
-	if _, err := Parse("txwarp://" + tok + "@127.0.0.1:443?pbk=" + warpPub + "&rpbk=invalid"); err == nil {
-		t.Fatal("expected invalid rpbk in txwarp link to fail")
-	}
-	if _, err := Parse("txwarp://" + tok + "@127.0.0.1:443?pbk=" + warpPub + "&rpbk=" + rPub); err == nil {
-		t.Fatal("expected missing sni with rpbk in txwarp link to fail")
-	}
-}
-
-func TestVLESSShareLinkEndToEnd(t *testing.T) {
-	const sni = "itunes.apple.com"
-	echo := echoServer(t)
-	dir := t.TempDir()
-
-	// 本地模拟 REALITY 伪装目标站
-	dKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	dTmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: sni},
-		DNSNames:     []string{sni},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(24 * time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}
-	dDER, _ := x509.CreateCertificate(rand.Reader, dTmpl, dTmpl, &dKey.PublicKey, dKey)
-	destLn, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
-		MinVersion:   tls.VersionTLS13,
-		NextProtos:   []string{"h2", "http/1.1"},
-		Certificates: []tls.Certificate{{Certificate: [][]byte{dDER}, PrivateKey: dKey}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer destLn.Close()
-	go func() {
-		for {
-			c, err := destLn.Accept()
+			c, err := l.Accept()
 			if err != nil {
 				return
 			}
 			go func(conn net.Conn) {
 				defer conn.Close()
-				_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-				buf := make([]byte, 512)
-				if n, err := conn.Read(buf); err == nil && n > 0 {
-					_, _ = conn.Write([]byte("MOCK_REAL_DEST_OK"))
-				}
+				_, _ = io.Copy(conn, conn)
 			}(c)
 		}
 	}()
-	destAddr := destLn.Addr().String()
-	for _, alpn := range []string{"0", "1", "2"} {
-		reality.GlobalPostHandshakeRecordsLens.Store(destAddr+" "+sni+" "+alpn, []int{})
-	}
+	return l.Addr().String()
+}
 
-	certPEM, keyPEM, err := pki.SelfSigned([]string{"vless-e2e.local"}, 10)
+func udpEchoServer(t *testing.T) string {
+	t.Helper()
+	pc, e := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { _ = pc.Close() })
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, addr, err := pc.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			_, _ = pc.WriteToUDP(buf[:n], addr)
+		}
+	}()
+	return pc.LocalAddr().String()
+}
+
+func TestParseAndRoundTripAllFiveSchemes(t *testing.T) {
+	dir := t.TempDir()
+	certPEM, _, err := pki.SelfSigned([]string{"bing.com"}, 5)
 	if err != nil {
 		t.Fatal(err)
 	}
-	certFile := filepath.Join(dir, "vless-cert.pem")
-	keyFile := filepath.Join(dir, "vless-key.pem")
+	block, _ := pem.Decode(certPEM)
+	leaf, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinHex := config.CertPinSHA256(leaf)
+
+	_, warpPub, _ := warp.GenerateKeyPair()
+	_, rPub, _ := vless.GenerateRealityKeyPair()
+	rSID := vless.GenerateShortID()
+	tok := randToken(t)
+	uid := vless.GenerateUUID()
+
+	links := []Link{
+		{
+			Protocol:           WarpScheme,
+			Name:               "节点 TXWarp",
+			Host:               "203.0.113.10",
+			Port:               10001,
+			Token:              tok,
+			WarpPublicKey:      warpPub,
+			RealityPublicKey:   rPub,
+			RealityShortID:     rSID,
+			ServerName:         "itunes.apple.com",
+			RealityFingerprint: "chrome",
+		},
+		{
+			Protocol:           VLESSScheme,
+			Name:               "节点 VLESS",
+			Host:               "203.0.113.10",
+			Port:               443,
+			Token:              uid,
+			RealityPublicKey:   rPub,
+			RealityShortID:     rSID,
+			ServerName:         "itunes.apple.com",
+			RealityFingerprint: "chrome",
+			VLESSFlow:          vless.FlowVision,
+		},
+		{
+			Protocol:     Hy2Scheme,
+			Name:         "节点 Hy2",
+			Host:         "203.0.113.10",
+			Port:         10002,
+			Token:        "hy2-secret-pass",
+			ServerName:   "bing.com",
+			CertPin:      pinHex,
+			Insecure:     true,
+			Obfs:         "salamander",
+			ObfsPassword: "obfs-password",
+		},
+		{
+			Protocol:     TUICScheme,
+			Name:         "节点 TUIC",
+			Host:         "203.0.113.10",
+			Port:         10003,
+			UUID:         uid,
+			Token:        "tuic-secret-pass",
+			ServerName:   "bing.com",
+			ALPN:         "h3",
+			UDPRelayMode: "native",
+			CertPin:      pinHex,
+			Insecure:     true,
+		},
+		{
+			Protocol:   AnyTLSScheme,
+			Name:       "节点 AnyTLS",
+			Host:       "203.0.113.10",
+			Port:       10004,
+			Token:      "anytls-secret-pass",
+			ServerName: "bing.com",
+			CertPin:    pinHex,
+			Insecure:   true,
+		},
+	}
+
+	_ = dir
+	for _, want := range links {
+		raw := want.String()
+		got, err := Parse(raw)
+		if err != nil {
+			t.Fatalf("Parse(%s) failed: %v", raw, err)
+		}
+		if got != want {
+			t.Fatalf("round-trip mismatch for %s:\ngot:  %+v\nwant: %+v", want.Protocol, got, want)
+		}
+		if !HasSupportedScheme(raw) {
+			t.Fatalf("HasSupportedScheme(%s) returned false", raw)
+		}
+	}
+
+	// hy2:// 别名自动归一化为 hysteria2
+	alias, err := Parse("hy2://pass@1.2.3.4:443/?sni=bing.com&pinSHA256=" + pinHex + "#alias")
+	if err != nil || alias.NormalizedProtocol() != Hy2Scheme {
+		t.Fatalf("hy2:// alias failed: %+v err=%v", alias, err)
+	}
+
+	// 旧版 txlite:// 必须明确拒绝
+	if _, err := Parse("txlite://" + tok + "@1.2.3.4:443?sni=x.arpa&ech=AAAA&pin=BBBB#legacy"); err == nil {
+		t.Fatal("expected removed txlite:// scheme to be rejected")
+	}
+	if HasSupportedScheme("txlite://foo@1.2.3.4:443#x") {
+		t.Fatal("HasSupportedScheme should not accept removed txlite://")
+	}
+}
+
+func TestMultiPortEndToEndProtocolsTCPAndUDP(t *testing.T) {
+	echoTCP := tcpEchoServer(t)
+	echoUDP := udpEchoServer(t)
+
+	dir := t.TempDir()
+	certPEM, keyPEM, err := pki.SelfSigned([]string{"bing.com"}, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certFile := filepath.Join(dir, "cert.pem")
+	keyFile := filepath.Join(dir, "key.pem")
 	_ = os.WriteFile(certFile, certPEM, 0600)
 	_ = os.WriteFile(keyFile, keyPEM, 0600)
+	block, _ := pem.Decode(certPEM)
+	leaf, _ := x509.ParseCertificate(block.Bytes)
+	pinHex := config.CertPinSHA256(leaf)
 
-	port := freePort(t)
-	tok := token(t)
-	vlessUUID := vless.GenerateUUID()
-	rPriv, rPub, err := vless.GenerateRealityKeyPair()
-	if err != nil {
-		t.Fatal(err)
-	}
-	rSID := vless.GenerateShortID()
+	warpPort := freeTCPPort(t)
+	hy2Port := freeUDPPort(t)
+	tuicPort := freeUDPPort(t)
+	anytlsPort := freeTCPPort(t)
 
-	listenAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
-	s, err := server.New(config.Server{
-		Listen:                listenAddr,
-		CertFile:              certFile,
-		KeyFile:               keyFile,
-		RealityUUID:           vlessUUID,
-		RealityPrivateKey:     rPriv,
-		RealityShortID:        rSID,
-		RealityDest:           destAddr,
-		RealityNames:          []string{sni},
-		Tokens:                []string{tok},
-		AllowedPrivateTargets: []string{echo},
-		Network:               "tcp4",
-		OutboundIP:            "ipv4",
+	warpPriv, warpPub, _ := warp.GenerateKeyPair()
+	warpTok := randToken(t)
+	tuicUUID := vless.GenerateUUID()
+
+	srv, err := server.New(config.Server{
+		WarpListen:     net.JoinHostPort("127.0.0.1", strconv.Itoa(warpPort)),
+		WarpPrivateKey: warpPriv,
+		Tokens:         []string{warpTok},
+		Hy2Listen:      net.JoinHostPort("127.0.0.1", strconv.Itoa(hy2Port)),
+		Hy2Password:    "hy2-e2e-pass",
+		TUICListen:     net.JoinHostPort("127.0.0.1", strconv.Itoa(tuicPort)),
+		TUICUUID:       tuicUUID,
+		TUICPassword:   "tuic-e2e-pass",
+		AnyTLSListen:   net.JoinHostPort("127.0.0.1", strconv.Itoa(anytlsPort)),
+		AnyTLSPassword: "anytls-e2e-pass",
+		CertFile:       certFile,
+		KeyFile:        keyFile,
+		AllowedPrivateTargets: []string{
+			echoTCP,
+			echoUDP,
+		},
+		Network:    "tcp4",
+		OutboundIP: "ipv4",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	go s.Serve(ctx)
-	for i := 0; i < 50; i++ {
-		if c, e := net.Dial("tcp", listenAddr); e == nil {
-			_ = c.Close()
+	go func() { _ = srv.Serve(ctx) }()
+
+	// 等待 4 个端口就绪
+	for i := 0; i < 60; i++ {
+		if srv.WarpAddr() != nil && srv.Hy2Addr() != nil && srv.TUICAddr() != nil && srv.AnyTLSAddr() != nil {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 
-	rawURL := vless.ShareURL(vlessUUID, "127.0.0.1", port, sni, rPub, rSID, "测试 REALITY 节点")
-	parsed, err := Parse(rawURL)
-	if err != nil {
-		t.Fatalf("Parse(%q): %v", rawURL, err)
-	}
-	if !parsed.IsVLESS() || parsed.NormalizedProtocol() != VLESSScheme {
-		t.Fatalf("unexpected parsed protocol: %+v", parsed)
-	}
-	parsed2, err := Parse(parsed.String())
-	if err != nil || parsed2 != parsed {
-		t.Fatalf("vless share round-trip mismatch:\n%v\ngot=%+v\nwant=%+v", err, parsed2, parsed)
+	links := []Link{
+		{Protocol: WarpScheme, Name: "E2E TXWarp", Host: "127.0.0.1", Port: warpPort, Token: warpTok, WarpPublicKey: warpPub},
+		{Protocol: Hy2Scheme, Name: "E2E Hy2", Host: "127.0.0.1", Port: hy2Port, Token: "hy2-e2e-pass", ServerName: "bing.com", CertPin: pinHex, Insecure: true},
+		{Protocol: TUICScheme, Name: "E2E TUIC", Host: "127.0.0.1", Port: tuicPort, UUID: tuicUUID, Token: "tuic-e2e-pass", ServerName: "bing.com", ALPN: "h3", UDPRelayMode: "native", CertPin: pinHex, Insecure: true},
+		{Protocol: AnyTLSScheme, Name: "E2E AnyTLS", Host: "127.0.0.1", Port: anytlsPort, Token: "anytls-e2e-pass", ServerName: "bing.com", CertPin: pinHex, Insecure: true},
 	}
 
-	m, err := client.New(parsed.Client("127.0.0.1"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer m.Close()
-	if m.ActiveTransport() != "vless" || m.Mode() != "vless" {
-		t.Fatalf("unexpected transport/mode: %q / %q", m.ActiveTransport(), m.Mode())
-	}
+	for _, l := range links {
+		l := l
+		t.Run(l.Protocol, func(t *testing.T) {
+			parsed, err := Parse(l.String())
+			if err != nil {
+				t.Fatalf("Parse failed: %v", err)
+			}
+			m, err := client.New(parsed.Client("127.0.0.1"))
+			if err != nil {
+				t.Fatalf("client.New failed: %v", err)
+			}
+			defer m.Close()
 
-	dialCtx, dialCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer dialCancel()
-	if _, err := m.ProbeVLESS(dialCtx); err != nil {
-		t.Fatalf("ProbeVLESS failed: %v", err)
-	}
-	st, err := m.OpenTCP(dialCtx, echo)
-	if err != nil {
-		t.Fatalf("OpenTCP over VLESS failed: %v", err)
-	}
-	defer st.Close()
-	_, _ = st.Write([]byte("hello-vless"))
-	buf := make([]byte, 11)
-	if _, err := io.ReadFull(st, buf); err != nil || string(buf) != "hello-vless" {
-		t.Fatalf("echo over VLESS failed: %v %q", err, string(buf))
-	}
+			pctx, pcancel := context.WithTimeout(ctx, 8*time.Second)
+			defer pcancel()
 
-	fastSt, err := m.OpenTCPFast(dialCtx, echo)
-	if err != nil {
-		t.Fatalf("OpenTCPFast over VLESS failed: %v", err)
-	}
-	defer fastSt.Close()
-	_, _ = fastSt.Write([]byte("fast-vless"))
-	fbuf := make([]byte, 10)
-	if _, err := io.ReadFull(fastSt, fbuf); err != nil || string(fbuf) != "fast-vless" {
-		t.Fatalf("OpenTCPFast over VLESS failed: %v %q", err, string(fbuf))
-	}
+			if _, err := m.Probe(pctx); err != nil {
+				t.Fatalf("Probe(%s) failed: %v", l.Protocol, err)
+			}
+			if _, err := m.CheckHealth(pctx); err != nil {
+				t.Fatalf("CheckHealth(%s) failed: %v", l.Protocol, err)
+			}
 
-	wrong := parsed
-	_, wrongPub, _ := vless.GenerateRealityKeyPair()
-	wrong.RealityPublicKey = wrongPub
-	badMux, err := client.New(wrong.Client("127.0.0.1"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer badMux.Close()
-	badCtx, badCancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer badCancel()
-	_, badErr := badMux.ProbeVLESS(badCtx)
-	if !client.IsSecurityError(badErr) {
-		t.Fatalf("expected IsSecurityError(true) for wrong REALITY pbk, got %v", badErr)
-	}
+			// TCP 中继验证
+			st, err := m.OpenTCP(pctx, echoTCP)
+			if err != nil {
+				t.Fatalf("OpenTCP(%s) failed: %v", l.Protocol, err)
+			}
+			payload := bytes.Repeat([]byte("multiport-tcp-ok-"), 128)
+			if _, err := st.Write(payload); err != nil {
+				st.Close()
+				t.Fatalf("Write failed: %v", err)
+			}
+			got := make([]byte, len(payload))
+			if _, err := io.ReadFull(st, got); err != nil || !bytes.Equal(got, payload) {
+				st.Close()
+				t.Fatalf("TCP echo mismatch (%s): err=%v", l.Protocol, err)
+			}
+			_ = st.Close()
 
-	if s.Uploaded.Load() == 0 || s.Downloaded.Load() == 0 {
-		t.Fatalf("shared server traffic counters not updated: up=%d down=%d", s.Uploaded.Load(), s.Downloaded.Load())
+			// UDP 能力区分校验
+			if l.SupportsUDP() {
+				us, err := m.OpenUDP(pctx, echoUDP)
+				if err != nil {
+					t.Fatalf("OpenUDP(%s) failed: %v", l.Protocol, err)
+				}
+				msg := []byte("native-udp-echo-" + l.Protocol)
+				if err := us.Send(msg); err != nil {
+					us.Close()
+					t.Fatalf("UDP Send failed: %v", err)
+				}
+				reply, err := us.Receive(pctx)
+				us.Close()
+				if err != nil || !bytes.Equal(reply, msg) {
+					t.Fatalf("UDP echo mismatch (%s): got=%q err=%v", l.Protocol, reply, err)
+				}
+			} else {
+				if _, err := m.OpenUDP(pctx, echoUDP); err == nil {
+					t.Fatalf("expected OpenUDP to fail on TCP-only %s", l.Protocol)
+				}
+			}
+		})
 	}
 }

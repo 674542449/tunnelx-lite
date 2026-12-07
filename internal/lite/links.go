@@ -16,13 +16,12 @@ import (
 
 type ShareLink struct {
 	Label    string `json:"label"`
-	Protocol string `json:"protocol"` // "txlite"、"txwarp" 或 "vless"
+	Protocol string `json:"protocol"` // "txwarp"、"vless"、"hysteria2"、"tuic" 或 "anytls"
 	Host     string `json:"host"`
 	URL      string `json:"url"`
 }
 
-// Links lists TXWarp (txwarp://), TCP Vision (txlite://) and iOS REALITY (vless://)
-// share links per custom host, or per detected public IPv4/IPv6.
+// Links 为每个已启用协议与公网出口（或自定义域名）生成标准兼容分享链接。
 func Links(c Config, id Identity, v4, v6 string) []ShareLink {
 	type entry struct{ label, host string }
 	var hosts []entry
@@ -39,67 +38,119 @@ func Links(c Config, id Identity, v4, v6 string) []ShareLink {
 		}
 	}
 	out := []ShareLink{}
-	// 1. TXWarp 多路传输协议（txwarp://；启用 REALITY 时附加伪装参数以消除高熵首包黑洞）
-	if c.WarpPrivateKey != "" {
+	nodeName := func(base, hLabel, protoSuffix string) string {
+		if len(hosts) > 1 && len(c.Hosts) == 0 {
+			return base + " " + hLabel + " " + protoSuffix
+		}
+		return base + " " + protoSuffix
+	}
+
+	// 1. TXWarp（独立 TCP 端口）
+	if c.IsWarpEnabled() {
 		if warpPub, err := warp.PublicKeyFromPrivate(c.WarpPrivateKey); err == nil && warpPub != "" {
 			var realityPub string
-			if c.IsRealityEnabled() {
+			if c.RealityPrivateKey != "" && c.RealitySNI != "" {
 				realityPub, _ = vless.RealityPublicKey(c.RealityPrivateKey)
 			}
 			for _, h := range hosts {
-				name := c.Name + " TXWarp"
-				if len(hosts) > 1 && len(c.Hosts) == 0 {
-					name = c.Name + " " + h.label + " TXWarp"
-				}
 				l := share.Link{
 					Protocol:      share.WarpScheme,
-					Name:          name,
+					Name:          nodeName(c.Name, h.label, "TXWarp"),
 					Host:          h.host,
 					Port:          c.Port,
 					Token:         c.Token,
 					WarpPublicKey: warpPub,
 				}
-				label := h.label + " · TXWarp 协议"
+				label := h.label + " · TXWarp（TCP）"
 				if realityPub != "" && c.RealitySNI != "" {
 					l.ServerName = c.RealitySNI
 					l.RealityPublicKey = realityPub
 					l.RealityShortID = c.RealityShortID
 					l.RealityFingerprint = "chrome"
-					label = h.label + " · TXWarp + REALITY"
+					label = h.label + " · TXWarp + REALITY（TCP）"
 				}
 				out = append(out, ShareLink{Label: label, Protocol: share.WarpScheme, Host: h.host, URL: l.String()})
 			}
 		}
 	}
-	// 2. TCP Vision / ECH 协议（txlite://）
-	for _, h := range hosts {
-		name := c.Name
-		if len(hosts) > 1 && len(c.Hosts) == 0 {
-			name += " " + h.label
-		}
-		l := share.Link{
-			Protocol:   share.Scheme,
-			Name:       name,
-			Host:       h.host,
-			Port:       c.Port,
-			Token:      c.Token,
-			ServerName: c.InnerName,
-			ECHConfig:  id.ECHConfig,
-			CertPin:    id.CertPin,
-		}
-		out = append(out, ShareLink{Label: h.label + " · TCP Vision", Protocol: share.Scheme, Host: h.host, URL: l.String()})
-	}
-	// 3. VLESS + REALITY 兼容协议（vless://，复用同一 TCP 端口）
-	if c.IsRealityEnabled() {
+
+	// 2. VLESS + REALITY + Vision（独立 TCP 端口）
+	if c.IsVLESSEnabled() {
 		if pbk, err := vless.RealityPublicKey(c.RealityPrivateKey); err == nil && pbk != "" {
 			for _, h := range hosts {
-				name := c.Name + " REALITY"
-				if len(hosts) > 1 && len(c.Hosts) == 0 {
-					name = c.Name + " " + h.label + " REALITY"
+				l := share.Link{
+					Protocol:           share.VLESSScheme,
+					Name:               nodeName(c.Name, h.label, "VLESS"),
+					Host:               h.host,
+					Port:               c.VLESSPort,
+					Token:              c.RealityUUID,
+					RealityPublicKey:   pbk,
+					RealityShortID:     c.RealityShortID,
+					ServerName:         c.RealitySNI,
+					RealityFingerprint: "chrome",
+					VLESSFlow:          vless.FlowVision,
 				}
-				u := vless.ShareURL(c.RealityUUID, h.host, c.Port, c.RealitySNI, pbk, c.RealityShortID, name)
-				out = append(out, ShareLink{Label: h.label + " · VLESS + REALITY", Protocol: "vless", Host: h.host, URL: u})
+				out = append(out, ShareLink{Label: h.label + " · VLESS + REALITY（TCP）", Protocol: share.VLESSScheme, Host: h.host, URL: l.String()})
 			}
+		}
+	}
+
+	// 3. Hysteria 2（独立 UDP 端口）
+	if c.IsHy2Enabled() {
+		sni := c.EffectiveTLSSNI()
+		for _, h := range hosts {
+			l := share.Link{
+				Protocol:     share.Hy2Scheme,
+				Name:         nodeName(c.Name, h.label, "Hy2"),
+				Host:         h.host,
+				Port:         c.Hy2Port,
+				Token:        c.Hy2Password,
+				ServerName:   sni,
+				CertPin:      id.CertPinHex,
+				Insecure:     true,
+				Obfs:         c.Hy2Obfs,
+				ObfsPassword: c.Hy2ObfsPassword,
+			}
+			out = append(out, ShareLink{Label: h.label + " · Hysteria 2（UDP）", Protocol: share.Hy2Scheme, Host: h.host, URL: l.String()})
+		}
+	}
+
+	// 4. TUIC v5（独立 UDP 端口）
+	if c.IsTUICEnabled() {
+		sni := c.EffectiveTLSSNI()
+		for _, h := range hosts {
+			l := share.Link{
+				Protocol:     share.TUICScheme,
+				Name:         nodeName(c.Name, h.label, "TUIC"),
+				Host:         h.host,
+				Port:         c.TUICPort,
+				UUID:         c.TUICUUID,
+				Token:        c.TUICPassword,
+				ServerName:   sni,
+				ALPN:         "h3",
+				UDPRelayMode: "native",
+				CertPin:      id.CertPinHex,
+				Insecure:     true,
+			}
+			out = append(out, ShareLink{Label: h.label + " · TUIC v5（UDP）", Protocol: share.TUICScheme, Host: h.host, URL: l.String()})
+		}
+	}
+
+	// 5. AnyTLS（独立 TCP 端口）
+	if c.IsAnyTLSEnabled() {
+		sni := c.EffectiveTLSSNI()
+		for _, h := range hosts {
+			l := share.Link{
+				Protocol:   share.AnyTLSScheme,
+				Name:       nodeName(c.Name, h.label, "AnyTLS"),
+				Host:       h.host,
+				Port:       c.AnyTLSPort,
+				Token:      c.AnyTLSPassword,
+				ServerName: sni,
+				CertPin:    id.CertPinHex,
+				Insecure:   true,
+			}
+			out = append(out, ShareLink{Label: h.label + " · AnyTLS（TCP）", Protocol: share.AnyTLSScheme, Host: h.host, URL: l.String()})
 		}
 	}
 	return out
@@ -111,39 +162,49 @@ var ipCache struct {
 	checked time.Time
 }
 
-// PublicIPs asks external echo services over each address family, because
-// cloud servers usually only see a private address on their interfaces.
-// Results are cached for 10 minutes, failed lookups for 2, so the panel
-// stays responsive on servers whose IPv6 route is broken.
 func PublicIPs(ctx context.Context) (v4, v6 string) {
 	ipCache.Lock()
-	defer ipCache.Unlock()
 	ttl := 10 * time.Minute
 	if ipCache.v4 == "" && ipCache.v6 == "" {
 		ttl = 2 * time.Minute
 	}
 	if !ipCache.checked.IsZero() && time.Since(ipCache.checked) < ttl {
-		return ipCache.v4, ipCache.v6
+		v4, v6 = ipCache.v4, ipCache.v6
+		ipCache.Unlock()
+		return v4, v6
 	}
+	ipCache.Unlock()
+
+	probeCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	if dl, ok := ctx.Deadline(); ok && time.Until(dl) > 2*time.Second && time.Until(dl) < 8*time.Second {
+		cancel()
+		probeCtx, cancel = context.WithTimeout(context.Background(), time.Until(dl))
+	}
+	defer cancel()
+
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		v4 = lookupIP(ctx, "tcp4", []string{"https://api.ipify.org", "https://ipv4.icanhazip.com"})
+		v4 = lookupIP(probeCtx, "tcp4", []string{"https://api.ipify.org", "https://ipv4.icanhazip.com"})
 	}()
 	go func() {
 		defer wg.Done()
-		v6 = lookupIP(ctx, "tcp6", []string{"https://api6.ipify.org", "https://ipv6.icanhazip.com"})
+		v6 = lookupIP(probeCtx, "tcp6", []string{"https://api6.ipify.org", "https://ipv6.icanhazip.com"})
 	}()
 	wg.Wait()
 	if v4 == "" && v6 == "" {
 		v4, v6 = interfaceIPs()
 	}
-	ipCache.v4, ipCache.v6, ipCache.checked = v4, v6, time.Now()
+
+	if v4 != "" || v6 != "" || ctx.Err() == nil {
+		ipCache.Lock()
+		ipCache.v4, ipCache.v6, ipCache.checked = v4, v6, time.Now()
+		ipCache.Unlock()
+	}
 	return v4, v6
 }
 
-// lookupIP asks all echo services at once and takes the first valid answer.
 func lookupIP(ctx context.Context, network string, urls []string) string {
 	dialer := &net.Dialer{Timeout: 4 * time.Second}
 	c := &http.Client{Timeout: 8 * time.Second, Transport: &http.Transport{Proxy: nil, DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {

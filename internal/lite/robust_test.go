@@ -13,7 +13,7 @@ func TestIPv6OnlyNeedsPublicIPv6(t *testing.T) {
 	r, _, cl, base, password := panelFixture(t)
 	call(t, cl, "POST", base+"api/login", map[string]string{"password": password}, 200)
 	detectIPs = func(context.Context) (string, string) { return "203.0.113.5", "" }
-	settings := map[string]any{"name": "n", "port": 18443, "inbound": "", "outbound_ip": "ipv6", "bandwidth_mbps": 0, "hosts": []string{}}
+	settings := map[string]any{"name": "n", "port": 18441, "vless_port": 18442, "hy2_port": 18443, "tuic_port": 18444, "anytls_port": 18445, "inbound": "", "outbound_ip": "ipv6", "bandwidth_mbps": 0, "hosts": []string{}}
 	call(t, cl, "POST", base+"api/settings", settings, 400)
 	settings["outbound_ip"], settings["inbound"] = "ipv4", "ipv6"
 	call(t, cl, "POST", base+"api/settings", settings, 400)
@@ -36,11 +36,17 @@ func TestPanelSurvivesProxyPortFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer busy.Close()
-	free, _ := net.Listen("tcp", ":0")
-	panelPort := free.Addr().(*net.TCPAddr).Port
-	free.Close()
+	used := map[int]bool{busy.Addr().(*net.TCPAddr).Port: true}
+	panelPort := PickFreePort("tcp", 0, used)
 	d := Dir(t.TempDir())
-	if _, _, err = Init(d, "n", busy.Addr().(*net.TCPAddr).Port, panelPort); err != nil {
+	if _, _, err = Init(d, "n", InitPorts{
+		WarpPort:   busy.Addr().(*net.TCPAddr).Port,
+		VLESSPort:  PickFreePort("tcp", 0, used),
+		Hy2Port:    PickFreePort("udp", 0, used),
+		TUICPort:   PickFreePort("udp", 0, used),
+		AnyTLSPort: PickFreePort("tcp", 0, used),
+		PanelPort:  panelPort,
+	}); err != nil {
 		t.Fatal(err)
 	}
 	r, err := Open(d)

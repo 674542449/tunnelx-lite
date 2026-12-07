@@ -1,10 +1,12 @@
-// Package share encodes a server as a single pasteable link:
+// Package share 负责五种协议分享链接的解析、序列化与客户端配置映射：
 //
-//	txlite://TOKEN@HOST:PORT?sni=INNER&ech=ECHCONFIG&pin=FINGERPRINT#NAME
 //	txwarp://TOKEN@HOST:PORT?pbk=PUBLICKEY[&rpbk=REALITY_PBK&sni=SNI&fp=chrome&sid=SHORTID]#NAME
-//	vless://UUID@HOST:PORT?encryption=none&flow=xtls-rprx-vision&security=reality&sni=SNI&fp=chrome&pbk=PUBLICKEY&sid=SHORTID&type=tcp&udp=0#NAME
+//	vless://UUID@HOST:PORT?encryption=none&flow=xtls-rprx-vision&security=reality&sni=SNI&fp=chrome&pbk=PUBLICKEY&sid=SHORTID&type=tcp#NAME
+//	hysteria2://PASSWORD@HOST:PORT/?sni=SNI&pinSHA256=HEX64&insecure=1[&obfs=salamander&obfs-password=OBFSPASS]#NAME
+//	tuic://UUID:PASSWORD@HOST:PORT?congestion_control=bbr&alpn=h3&sni=SNI&udp_relay_mode=native&allow_insecure=1&pin=HEX64#NAME
+//	anytls://PASSWORD@HOST:PORT/?sni=SNI&insecure=1&pin=HEX64#NAME
 //
-// HOST is an IPv4 address, a bracketed IPv6 address or a domain.
+// 其中 HOST 为 IPv4、方括号包裹的 IPv6 或域名。
 package share
 
 import (
@@ -21,57 +23,94 @@ import (
 )
 
 const (
-	Scheme      = "txlite"
-	WarpScheme  = "txwarp"
-	VLESSScheme = "vless"
+	WarpScheme   = "txwarp"
+	VLESSScheme  = "vless"
+	Hy2Scheme    = "hysteria2"
+	Hy2AltScheme = "hy2"
+	TUICScheme   = "tuic"
+	AnyTLSScheme = "anytls"
 )
 
 type Link struct {
-	Protocol           string `json:"protocol,omitempty"` // "" / "txlite"、"txwarp" 或 "vless"
+	Protocol           string `json:"protocol"` // "txwarp"、"vless"、"hysteria2"、"tuic" 或 "anytls"
 	Name               string `json:"name"`
 	Host               string `json:"host"`
 	Port               int    `json:"port"`
-	Token              string `json:"token"`
-	ServerName         string `json:"server_name,omitempty"`
-	ECHConfig          string `json:"ech_config,omitempty"` // standard base64, as in config.Client
-	CertPin            string `json:"cert_pin,omitempty"`
-	WarpPublicKey      string `json:"warp_public_key,omitempty"`      // TXWarp 静态 X25519 公钥（base64url）
-	RealityPublicKey   string `json:"reality_public_key,omitempty"`   // VLESS REALITY X25519 公钥
-	RealityShortID     string `json:"reality_short_id,omitempty"`     // VLESS REALITY ShortID
-	RealityFingerprint string `json:"reality_fingerprint,omitempty"`  // VLESS REALITY uTLS 指纹
-	VLESSFlow          string `json:"vless_flow,omitempty"`           // VLESS 流控（如 xtls-rprx-vision）
+	Token              string `json:"token"`                        // txwarp 密钥 / vless UUID / hy2, tuic, anytls 密码
+	UUID               string `json:"uuid,omitempty"`               // tuic UUID
+	ServerName         string `json:"server_name,omitempty"`        // REALITY SNI 或 TLS SNI
+	CertPin            string `json:"cert_pin,omitempty"`           // 64 位小写 hex 叶子证书 SHA-256 指纹
+	Insecure           bool   `json:"insecure,omitempty"`           // 跳过 CA 验证（自签名证书第三方兼容标识）
+	WarpPublicKey      string `json:"warp_public_key,omitempty"`    // TXWarp 静态 X25519 公钥（base64url）
+	RealityPublicKey   string `json:"reality_public_key,omitempty"` // REALITY X25519 公钥
+	RealityShortID     string `json:"reality_short_id,omitempty"`   // REALITY ShortID
+	RealityFingerprint string `json:"reality_fingerprint,omitempty"`
+	VLESSFlow          string `json:"vless_flow,omitempty"`
+	Obfs               string `json:"obfs,omitempty"` // hysteria2 混淆类型（如 salamander）
+	ObfsPassword       string `json:"obfs_password,omitempty"`
+	UpMbps             int    `json:"up_mbps,omitempty"`
+	DownMbps           int    `json:"down_mbps,omitempty"`
+	ALPN               string `json:"alpn,omitempty"`
+	UDPRelayMode       string `json:"udp_relay_mode,omitempty"` // tuic: native / quic
 }
 
-// IsWarp 报告该链接是否为全新自研二进制多路流 TCP 协议（TXWarp）。
-func (l Link) IsWarp() bool { return strings.EqualFold(l.Protocol, WarpScheme) }
+func (l Link) IsWarp() bool   { return strings.EqualFold(l.Protocol, WarpScheme) }
+func (l Link) IsVLESS() bool  { return strings.EqualFold(l.Protocol, VLESSScheme) }
+func (l Link) IsHy2() bool    { p := strings.ToLower(l.Protocol); return p == Hy2Scheme || p == Hy2AltScheme }
+func (l Link) IsTUIC() bool   { return strings.EqualFold(l.Protocol, TUICScheme) }
+func (l Link) IsAnyTLS() bool { return strings.EqualFold(l.Protocol, AnyTLSScheme) }
 
-// IsVLESS 报告该链接是否为 VLESS + REALITY 兼容协议（vless://）。
-func (l Link) IsVLESS() bool { return strings.EqualFold(l.Protocol, VLESSScheme) }
+// SupportsUDP 报告当前节点协议是否支持原生全锥形 UDP 转发（仅 Hysteria 2 与 TUIC v5）。
+func (l Link) SupportsUDP() bool { return l.IsHy2() || l.IsTUIC() }
 
-// NormalizedProtocol 返回规范化的协议标识（"txwarp"、"vless" 或 "txlite"）。
+// NormalizedProtocol 返回规范化协议标识（"txwarp"、"vless"、"hysteria2"、"tuic" 或 "anytls"）。
 func (l Link) NormalizedProtocol() string {
-	if l.IsWarp() {
+	switch {
+	case l.IsWarp():
 		return WarpScheme
-	}
-	if l.IsVLESS() {
+	case l.IsVLESS():
 		return VLESSScheme
+	case l.IsHy2():
+		return Hy2Scheme
+	case l.IsTUIC():
+		return TUICScheme
+	case l.IsAnyTLS():
+		return AnyTLSScheme
+	default:
+		return strings.ToLower(strings.TrimSpace(l.Protocol))
 	}
-	return Scheme
 }
 
-// HasSupportedScheme 检查字段是否以受支持的分享链接协议头开头。
+// HasSupportedScheme 检查字符串是否以受支持的分享链接协议头开头。
 func HasSupportedScheme(field string) bool {
 	low := strings.ToLower(strings.TrimSpace(field))
-	return strings.HasPrefix(low, Scheme+"://") ||
-		strings.HasPrefix(low, WarpScheme+"://") ||
-		strings.HasPrefix(low, VLESSScheme+"://")
+	return strings.HasPrefix(low, WarpScheme+"://") ||
+		strings.HasPrefix(low, VLESSScheme+"://") ||
+		strings.HasPrefix(low, Hy2Scheme+"://") ||
+		strings.HasPrefix(low, Hy2AltScheme+"://") ||
+		strings.HasPrefix(low, TUICScheme+"://") ||
+		strings.HasPrefix(low, AnyTLSScheme+"://")
+}
+
+func boolQuery(q url.Values, keys ...string) bool {
+	for _, k := range keys {
+		switch strings.ToLower(strings.TrimSpace(q.Get(k))) {
+		case "1", "true", "yes", "on":
+			return true
+		}
+	}
+	return false
 }
 
 func (l Link) String() string {
 	q := url.Values{}
-	scheme := Scheme
-	if l.IsWarp() {
-		scheme = WarpScheme
+	proto := l.NormalizedProtocol()
+	var user *url.Userinfo
+	path := ""
+
+	switch proto {
+	case WarpScheme:
+		user = url.User(l.Token)
 		q.Set("pbk", l.WarpPublicKey)
 		if l.RealityPublicKey != "" && l.ServerName != "" {
 			q.Set("rpbk", l.RealityPublicKey)
@@ -85,15 +124,17 @@ func (l Link) String() string {
 				q.Set("sid", l.RealityShortID)
 			}
 		}
-	} else if l.IsVLESS() {
-		scheme = VLESSScheme
+
+	case VLESSScheme:
+		user = url.User(l.Token)
 		fp := strings.TrimSpace(l.RealityFingerprint)
 		if fp == "" {
 			fp = "chrome"
 		}
 		q.Set("encryption", "none")
-		if l.VLESSFlow != "" {
-			q.Set("flow", l.VLESSFlow)
+		flow := strings.TrimSpace(l.VLESSFlow)
+		if flow != "" {
+			q.Set("flow", flow)
 		}
 		q.Set("security", "reality")
 		q.Set("sni", l.ServerName)
@@ -103,14 +144,75 @@ func (l Link) String() string {
 			q.Set("sid", l.RealityShortID)
 		}
 		q.Set("type", "tcp")
-		q.Set("udp", "0")
-	} else {
-		ech, _ := base64.StdEncoding.DecodeString(l.ECHConfig)
-		q.Set("sni", l.ServerName)
-		q.Set("ech", base64.RawURLEncoding.EncodeToString(ech))
-		q.Set("pin", l.CertPin)
+
+	case Hy2Scheme:
+		user = url.User(l.Token)
+		path = "/"
+		if l.ServerName != "" {
+			q.Set("sni", l.ServerName)
+		}
+		if l.CertPin != "" {
+			q.Set("pinSHA256", l.CertPin)
+		}
+		if l.Insecure || l.CertPin != "" {
+			q.Set("insecure", "1")
+		}
+		if l.Obfs == "salamander" && l.ObfsPassword != "" {
+			q.Set("obfs", "salamander")
+			q.Set("obfs-password", l.ObfsPassword)
+		}
+		if l.UpMbps > 0 {
+			q.Set("upmbps", strconv.Itoa(l.UpMbps))
+		}
+		if l.DownMbps > 0 {
+			q.Set("downmbps", strconv.Itoa(l.DownMbps))
+		}
+
+	case TUICScheme:
+		user = url.UserPassword(l.UUID, l.Token)
+		q.Set("congestion_control", "cubic")
+		alpn := strings.TrimSpace(l.ALPN)
+		if alpn == "" {
+			alpn = "h3"
+		}
+		q.Set("alpn", alpn)
+		if l.ServerName != "" {
+			q.Set("sni", l.ServerName)
+		}
+		mode := strings.TrimSpace(l.UDPRelayMode)
+		if mode == "" {
+			mode = "native"
+		}
+		q.Set("udp_relay_mode", mode)
+		if l.CertPin != "" {
+			q.Set("pin", l.CertPin)
+		}
+		if l.Insecure || l.CertPin != "" {
+			q.Set("allow_insecure", "1")
+		}
+
+	case AnyTLSScheme:
+		user = url.User(l.Token)
+		path = "/"
+		if l.ServerName != "" {
+			q.Set("sni", l.ServerName)
+		}
+		if l.CertPin != "" {
+			q.Set("pin", l.CertPin)
+		}
+		if l.Insecure || l.CertPin != "" {
+			q.Set("insecure", "1")
+		}
 	}
-	u := url.URL{Scheme: scheme, User: url.User(l.Token), Host: net.JoinHostPort(l.Host, strconv.Itoa(l.Port)), RawQuery: q.Encode(), Fragment: l.Name}
+
+	u := url.URL{
+		Scheme:   proto,
+		User:     user,
+		Host:     net.JoinHostPort(l.Host, strconv.Itoa(l.Port)),
+		Path:     path,
+		RawQuery: q.Encode(),
+		Fragment: l.Name,
+	}
 	return u.String()
 }
 
@@ -124,31 +226,56 @@ func valid32ByteKey(s string) bool {
 	return false
 }
 
+func formatUUID(b [16]byte) string {
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+func userAuthString(ui *url.Userinfo) string {
+	if ui == nil {
+		return ""
+	}
+	if pw, ok := ui.Password(); ok {
+		return ui.Username() + ":" + pw
+	}
+	return ui.Username()
+}
+
 func Parse(raw string) (Link, error) {
 	u, e := url.Parse(strings.TrimSpace(raw))
 	if e != nil || u.User == nil || u.Opaque != "" {
-		return Link{}, errors.New("不是有效的 txwarp://、txlite:// 或 vless:// 分享链接")
+		return Link{}, errors.New("仅支持 txwarp://、vless://、hysteria2://、tuic:// 或 anytls:// 分享链接")
 	}
 	scheme := strings.ToLower(u.Scheme)
-	if scheme != Scheme && scheme != WarpScheme && scheme != VLESSScheme {
-		return Link{}, errors.New("不是有效的 txwarp://、txlite:// 或 vless:// 分享链接")
+	switch scheme {
+	case WarpScheme, VLESSScheme, Hy2Scheme, Hy2AltScheme, TUICScheme, AnyTLSScheme:
+	default:
+		return Link{}, errors.New("仅支持 txwarp://、vless://、hysteria2://、tuic:// 或 anytls:// 分享链接")
 	}
-	port, e := strconv.Atoi(u.Port())
+	portStr := strings.TrimSpace(u.Port())
+	var port int
+	if portStr == "" {
+		if scheme == Hy2Scheme || scheme == Hy2AltScheme || scheme == AnyTLSScheme {
+			port = 443
+		}
+	} else {
+		port, e = strconv.Atoi(portStr)
+	}
 	if e != nil || port < 1 || port > 65535 {
 		return Link{}, errors.New("分享链接的端口无效")
 	}
 	q := u.Query()
 	l := Link{
-		Name:  u.Fragment,
-		Host:  u.Hostname(),
-		Port:  port,
-		Token: u.User.Username(),
+		Name: u.Fragment,
+		Host: u.Hostname(),
+		Port: port,
 	}
 	if l.Host == "" || strings.ContainsAny(l.Host, ` /\@`) {
 		return Link{}, errors.New("分享链接的服务器地址无效")
 	}
+
 	switch scheme {
 	case WarpScheme:
+		l.Token = u.User.Username()
 		if !config.TokenValid(l.Token) {
 			return Link{}, errors.New("分享链接的密钥无效")
 		}
@@ -179,18 +306,20 @@ func Parse(raw string) (Link, error) {
 			l.RealityShortID = sid
 			l.RealityFingerprint = fp
 		}
+
 	case VLESSScheme:
+		l.Token = u.User.Username()
 		uidBytes, err := vless.ParseUUID(l.Token)
 		if err != nil {
 			return Link{}, errors.New("VLESS 分享链接的用户 UUID 无效")
 		}
-		l.Token = fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", uidBytes[0:4], uidBytes[4:6], uidBytes[6:8], uidBytes[8:10], uidBytes[10:16])
+		l.Token = formatUUID(uidBytes)
 		sec := strings.ToLower(strings.TrimSpace(q.Get("security")))
 		if sec != "reality" {
 			return Link{}, errors.New("仅支持 security=reality 的 VLESS 分享链接")
 		}
 		netType := strings.ToLower(strings.TrimSpace(q.Get("type")))
-		if netType != "" && netType != "tcp" {
+		if netType != "" && netType != "tcp" && netType != "raw" {
 			return Link{}, errors.New("不支持的 VLESS 传输方式，仅支持纯 TCP 传输")
 		}
 		enc := strings.ToLower(strings.TrimSpace(q.Get("encryption")))
@@ -222,38 +351,139 @@ func Parse(raw string) (Link, error) {
 			return Link{}, errors.New("不支持的 VLESS 流控参数（flow）")
 		}
 		l.VLESSFlow = flow
-	default:
-		if !config.TokenValid(l.Token) {
-			return Link{}, errors.New("分享链接的密钥无效")
+
+	case Hy2Scheme, Hy2AltScheme:
+		l.Protocol = Hy2Scheme
+		l.Token = userAuthString(u.User)
+		if strings.TrimSpace(l.Token) == "" {
+			return Link{}, errors.New("Hysteria 2 分享链接缺少认证密码")
 		}
-		l.CertPin = q.Get("pin")
-		if pin, e := base64.RawURLEncoding.DecodeString(l.CertPin); e != nil || len(pin) != 32 {
-			return Link{}, errors.New("分享链接的自签证书指纹无效")
+		l.ServerName = strings.TrimSpace(q.Get("sni"))
+		if l.ServerName == "" && net.ParseIP(l.Host) == nil {
+			l.ServerName = l.Host
 		}
-		ech, e := base64.RawURLEncoding.DecodeString(strings.TrimRight(q.Get("ech"), "="))
-		if e != nil || len(ech) < 8 {
-			return Link{}, errors.New("分享链接缺少有效的 ECH 配置")
+		if strings.ContainsAny(l.ServerName, ` /\@`) {
+			return Link{}, errors.New("Hysteria 2 分享链接的 sni 无效")
 		}
-		l.ServerName = q.Get("sni")
-		l.ECHConfig = base64.StdEncoding.EncodeToString(ech)
-		if l.ServerName == "" || strings.ContainsAny(l.ServerName, ` /\:@`) {
-			return Link{}, errors.New("分享链接的 sni 无效")
+		rawPin := strings.TrimSpace(q.Get("pinSHA256"))
+		if rawPin == "" {
+			rawPin = strings.TrimSpace(q.Get("pin"))
 		}
+		if rawPin != "" {
+			norm, err := config.NormalizePinSHA256(rawPin)
+			if err != nil {
+				return Link{}, err
+			}
+			l.CertPin = norm
+		}
+		l.Insecure = boolQuery(q, "insecure", "allow_insecure")
+		if obfs := strings.ToLower(strings.TrimSpace(q.Get("obfs"))); obfs != "" && obfs != "none" {
+			if obfs != "salamander" {
+				return Link{}, errors.New("不支持的 Hysteria 2 混淆类型")
+			}
+			l.Obfs = obfs
+			l.ObfsPassword = q.Get("obfs-password")
+			if l.ObfsPassword == "" {
+				return Link{}, errors.New("Hysteria 2 Salamander 混淆缺少 obfs-password")
+			}
+		}
+		if up := strings.TrimSpace(q.Get("upmbps")); up != "" {
+			if v, err := strconv.Atoi(up); err == nil && v > 0 {
+				l.UpMbps = v
+			}
+		}
+		if down := strings.TrimSpace(q.Get("downmbps")); down != "" {
+			if v, err := strconv.Atoi(down); err == nil && v > 0 {
+				l.DownMbps = v
+			}
+		}
+
+	case TUICScheme:
+		l.Protocol = TUICScheme
+		uidStr := u.User.Username()
+		uidBytes, err := vless.ParseUUID(uidStr)
+		if err != nil {
+			return Link{}, errors.New("TUIC 分享链接的用户 UUID 无效")
+		}
+		l.UUID = formatUUID(uidBytes)
+		pw, hasPw := u.User.Password()
+		if !hasPw || strings.TrimSpace(pw) == "" {
+			return Link{}, errors.New("TUIC 分享链接缺少密码")
+		}
+		l.Token = pw
+		l.ServerName = strings.TrimSpace(q.Get("sni"))
+		if l.ServerName == "" && net.ParseIP(l.Host) == nil {
+			l.ServerName = l.Host
+		}
+		if strings.ContainsAny(l.ServerName, ` /\@`) {
+			return Link{}, errors.New("TUIC 分享链接的 sni 无效")
+		}
+		l.ALPN = strings.TrimSpace(q.Get("alpn"))
+		if l.ALPN == "" {
+			l.ALPN = "h3"
+		}
+		mode := strings.ToLower(strings.TrimSpace(q.Get("udp_relay_mode")))
+		if mode == "" {
+			mode = "native"
+		}
+		if mode != "native" && mode != "quic" {
+			return Link{}, errors.New("TUIC 分享链接的 udp_relay_mode 仅支持 native 或 quic")
+		}
+		l.UDPRelayMode = mode
+		rawPin := strings.TrimSpace(q.Get("pin"))
+		if rawPin == "" {
+			rawPin = strings.TrimSpace(q.Get("pinSHA256"))
+		}
+		if rawPin != "" {
+			norm, err := config.NormalizePinSHA256(rawPin)
+			if err != nil {
+				return Link{}, err
+			}
+			l.CertPin = norm
+		}
+		l.Insecure = boolQuery(q, "allow_insecure", "insecure")
+
+	case AnyTLSScheme:
+		l.Protocol = AnyTLSScheme
+		l.Token = userAuthString(u.User)
+		if strings.TrimSpace(l.Token) == "" {
+			return Link{}, errors.New("AnyTLS 分享链接缺少认证密码")
+		}
+		l.ServerName = strings.TrimSpace(q.Get("sni"))
+		if l.ServerName == "" && net.ParseIP(l.Host) == nil {
+			l.ServerName = l.Host
+		}
+		if strings.ContainsAny(l.ServerName, ` /\@`) {
+			return Link{}, errors.New("AnyTLS 分享链接的 sni 无效")
+		}
+		rawPin := strings.TrimSpace(q.Get("pin"))
+		if rawPin == "" {
+			rawPin = strings.TrimSpace(q.Get("pinSHA256"))
+		}
+		if rawPin != "" {
+			norm, err := config.NormalizePinSHA256(rawPin)
+			if err != nil {
+				return Link{}, err
+			}
+			l.CertPin = norm
+		}
+		l.Insecure = boolQuery(q, "insecure", "allow_insecure")
 	}
+
 	if l.Name == "" {
 		l.Name = l.Host
 	}
-	// Cut by characters: a byte cut can split a Chinese name mid-character.
 	if r := []rune(l.Name); len(r) > 64 {
 		l.Name = string(r[:64])
 	}
 	return l, nil
 }
 
-// Client builds the kernel client configuration; ip must be a literal address
-// (callers resolve domain hosts first).
+// Client 根据解析后的分享链接与本地防污染解析出的 ip 构造核心客户端配置。
 func (l Link) Client(ip string) config.Client {
-	if l.IsWarp() {
+	proto := l.NormalizedProtocol()
+	switch proto {
+	case WarpScheme:
 		return config.Client{
 			Protocol:           WarpScheme,
 			ServerName:         l.ServerName,
@@ -268,15 +498,14 @@ func (l Link) Client(ip string) config.Client {
 			ConnectTimeout:     12,
 			MaxConnections:     1024,
 		}
-	}
-	if l.IsVLESS() {
+	case VLESSScheme:
 		return config.Client{
 			Protocol:           VLESSScheme,
 			ServerName:         l.ServerName,
 			ServerIP:           ip,
 			Port:               l.Port,
 			Token:              l.Token,
-			Transport:          "vless",
+			Transport:          VLESSScheme,
 			RealityPublicKey:   l.RealityPublicKey,
 			RealityShortID:     l.RealityShortID,
 			RealityFingerprint: l.RealityFingerprint,
@@ -284,9 +513,63 @@ func (l Link) Client(ip string) config.Client {
 			ConnectTimeout:     12,
 			MaxConnections:     1024,
 		}
+	case Hy2Scheme:
+		sni := strings.TrimSpace(l.ServerName)
+		if sni == "" && net.ParseIP(strings.TrimSpace(l.Host)) == nil {
+			sni = strings.TrimSpace(l.Host)
+		}
+		return config.Client{
+			Protocol:       Hy2Scheme,
+			ServerName:     sni,
+			ServerIP:       ip,
+			Port:           l.Port,
+			Token:          l.Token,
+			Transport:      Hy2Scheme,
+			CertPin:        l.CertPin,
+			Insecure:       l.Insecure,
+			Obfs:           l.Obfs,
+			ObfsPassword:   l.ObfsPassword,
+			UpMbps:         l.UpMbps,
+			DownMbps:       l.DownMbps,
+			ConnectTimeout: 12,
+			MaxConnections: 1024,
+		}
+	case TUICScheme:
+		sni := strings.TrimSpace(l.ServerName)
+		if sni == "" && net.ParseIP(strings.TrimSpace(l.Host)) == nil {
+			sni = strings.TrimSpace(l.Host)
+		}
+		return config.Client{
+			Protocol:       TUICScheme,
+			ServerName:     sni,
+			ServerIP:       ip,
+			Port:           l.Port,
+			UUID:           l.UUID,
+			Token:          l.Token,
+			Transport:      TUICScheme,
+			CertPin:        l.CertPin,
+			Insecure:       l.Insecure,
+			ALPN:           l.ALPN,
+			UDPRelayMode:   l.UDPRelayMode,
+			ConnectTimeout: 12,
+			MaxConnections: 1024,
+		}
+	default:
+		sni := strings.TrimSpace(l.ServerName)
+		if sni == "" && net.ParseIP(strings.TrimSpace(l.Host)) == nil {
+			sni = strings.TrimSpace(l.Host)
+		}
+		return config.Client{
+			Protocol:       AnyTLSScheme,
+			ServerName:     sni,
+			ServerIP:       ip,
+			Port:           l.Port,
+			Token:          l.Token,
+			Transport:      AnyTLSScheme,
+			CertPin:        l.CertPin,
+			Insecure:       l.Insecure,
+			ConnectTimeout: 12,
+			MaxConnections: 1024,
+		}
 	}
-	// Default to dedicated TLS 1.3 TCP tunnels ("tcp") so every flow gets its
-	// own congestion window with zero H2 HoL blocking; keep 6 H2 carriers ready
-	// for UDP (connect-udp) and legacy-server fallback.
-	return config.Client{ServerName: l.ServerName, ServerIP: ip, Port: l.Port, Token: l.Token, Transport: "tcp", Privacy: "strict", ECHConfig: l.ECHConfig, CertPin: l.CertPin, ConnectTimeout: 15, MaxConnections: 1024, H2Connections: 6, H2RetryNew: true}
 }

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"os"
 	"os/signal"
 	"strings"
@@ -19,7 +18,7 @@ import (
 
 func runClient(args []string) error {
 	fs := flag.NewFlagSet("connect", flag.ContinueOnError)
-	linkFlag := fs.String("link", "", "分享链接（支持 txwarp://、txlite:// 或 vless://）")
+	linkFlag := fs.String("link", "", "分享链接（支持 txwarp://、vless://、hysteria2://、tuic:// 或 anytls://）")
 	socksAddr := fs.String("socks", "127.0.0.1:1080", "本地 SOCKS5 代理监听地址")
 	httpAddr := fs.String("http", "127.0.0.1:8088", "本地 HTTP 代理监听地址")
 	mode := fs.String("mode", routing.Bypass, "分流模式：bypass_cn（绕过大陆）或 global（全局代理）")
@@ -39,7 +38,7 @@ func runClient(args []string) error {
 		rawLink = strings.TrimSpace(os.Getenv("TXLITE_LINK"))
 	}
 	if rawLink == "" {
-		return errors.New("请通过 -link 参数、位置参数或环境变量 TXLITE_LINK 提供 txwarp://、txlite:// 或 vless:// 分享链接")
+		return errors.New("请通过 -link 参数、位置参数或环境变量 TXLITE_LINK 提供 txwarp://、vless://、hysteria2://、tuic:// 或 anytls:// 分享链接")
 	}
 
 	link, err := share.Parse(rawLink)
@@ -93,9 +92,6 @@ func runClient(args []string) error {
 	cfg.SOCKSListen = strings.TrimSpace(*socksAddr)
 	cfg.HTTPListen = strings.TrimSpace(*httpAddr)
 	cfg.WebListen = "127.0.0.1:0"
-	if !link.IsWarp() && !link.IsVLESS() {
-		cfg.Transport = "tcp"
-	}
 
 	m, err := client.New(cfg)
 	if err != nil {
@@ -123,8 +119,12 @@ func runClient(args []string) error {
 	defer p.Close()
 
 	m.Prewarm()
-	fmt.Printf("txlite 客户端已启动（%s）\n节点名称：%s\n传输协议：%s（纯 TCP，已禁用 UDP）\n分流模式：%s\n本地 SOCKS5：socks5://%s\n本地 HTTP：http://%s\n按 Ctrl+C 断开并退出。\n",
-		m.Mode(), link.Name, m.ActiveTransport(), mMode, cfg.SOCKSListen, cfg.HTTPListen)
+	udpCap := "纯 TCP（不支持 UDP）"
+	if m.SupportsUDP() {
+		udpCap = "支持 TCP + 原生 UDP 转发"
+	}
+	fmt.Printf("txlite 客户端已启动（%s）\n节点名称：%s\n传输能力：%s\n分流模式：%s\n本地 SOCKS5：socks5://%s\n本地 HTTP：http://%s\n按 Ctrl+C 断开并退出。\n",
+		m.Mode(), link.Name, udpCap, mMode, p.SOCKSAddr(), p.HTTPAddr())
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -134,40 +134,8 @@ func runClient(args []string) error {
 }
 
 func verifyCLIGateway(ctx context.Context, m *client.Mux) error {
-	if m.IsWarp() {
-		if err := m.EnsureWarpSession(ctx); err != nil {
-			return fmt.Errorf("TXWarp 安全会话验证失败：%w", err)
-		}
-		return nil
+	if _, err := m.CheckHealth(ctx); err != nil {
+		return fmt.Errorf("%s 安全连接校验失败：%w", m.Mode(), err)
 	}
-	if m.IsVLESS() {
-		if _, err := m.ProbeVLESS(ctx); err != nil {
-			return fmt.Errorf("VLESS + REALITY 安全校验失败：%w", err)
-		}
-		return nil
-	}
-	res, err := m.PublicGET(ctx)
-	if res != nil {
-		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 8192))
-		res.Body.Close()
-	}
-	if err != nil {
-		return fmt.Errorf("安全连接校验失败：%w", err)
-	}
-	if res == nil || res.StatusCode != 200 || !m.LastECH.Load() {
-		return errors.New("服务器未接受 ECH 加密握手，请确认分享链接与服务器配置一致")
-	}
-	t, err := m.OpenTCP(ctx, "127.0.0.1:9")
-	if err == nil {
-		_ = t.Close()
-		return nil
-	}
-	var rejected *client.RequestError
-	if errors.As(err, &rejected) {
-		if rejected.Known {
-			return nil
-		}
-		return errors.New("密钥认证失败：请从服务器管理面板复制最新分享链接")
-	}
-	return fmt.Errorf("安全通道验证失败：%w", err)
+	return nil
 }

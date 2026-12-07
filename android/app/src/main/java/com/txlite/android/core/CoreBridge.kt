@@ -78,7 +78,8 @@ object CoreBridge {
             directPresets = jsonStringList(d.optJSONArray("direct_presets") ?: pref.optJSONArray("direct_presets")),
             availableDirectPresets = availPresets,
             transportPreference = if (d.optString("transport_preference") == "h2") "h2" else "tcp",
-            activeTransport = d.optString("transport", d.optString("transport_preference", "tcp")),
+            activeTransport = d.optString("transport", "txwarp"),
+            udpSupported = d.optBoolean("udp_supported", false),
             dnsOverride = d.optBoolean("dns_override", true),
             domesticDns = jsonStringList(d.optJSONArray("domestic_dns")),
             remoteDns = jsonStringList(d.optJSONArray("remote_dns")),
@@ -108,7 +109,7 @@ object CoreBridge {
                     host = o.optString("host"),
                     port = o.optInt("port"),
                     family = o.optString("family"),
-                    protocol = o.optString("protocol", "txlite"),
+                    protocol = o.optString("protocol", "txwarp"),
                 )
             )
         }

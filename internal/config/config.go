@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -14,6 +13,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -21,51 +21,58 @@ import (
 
 const Version = "1"
 
+// Client 描述客户端连接单一节点所需的全部核心配置。
 type Client struct {
-	Protocol           string `json:"protocol,omitempty"` // "" / "txlite"、"txwarp" 或 "vless"
+	Protocol           string `json:"protocol,omitempty"` // "txwarp"、"vless"、"hysteria2"、"tuic" 或 "anytls"
 	ServerName         string `json:"server_name"`
 	ServerIP           string `json:"server_ip"`
 	Port               int    `json:"port"`
 	Token              string `json:"token"`
 	Transport          string `json:"transport"`
-	Privacy            string `json:"privacy"`
-	ECHConfig          string `json:"ech_config,omitempty"`
-	CAFile             string `json:"ca_file,omitempty"`
-	CertPin            string `json:"cert_pin,omitempty"`
+	CertPin            string `json:"cert_pin,omitempty"` // 64 位小写 hex 叶子证书 SHA-256 指纹
+	Insecure           bool   `json:"insecure,omitempty"`
 	WarpPublicKey      string `json:"warp_public_key,omitempty"`
 	RealityPublicKey   string `json:"reality_public_key,omitempty"`
 	RealityShortID     string `json:"reality_short_id,omitempty"`
 	RealityFingerprint string `json:"reality_fingerprint,omitempty"`
 	VLESSFlow          string `json:"vless_flow,omitempty"`
+	Obfs               string `json:"obfs,omitempty"`
+	ObfsPassword       string `json:"obfs_password,omitempty"`
+	UpMbps             int    `json:"up_mbps,omitempty"`
+	DownMbps           int    `json:"down_mbps,omitempty"`
+	UUID               string `json:"uuid,omitempty"`
+	ALPN               string `json:"alpn,omitempty"`
+	UDPRelayMode       string `json:"udp_relay_mode,omitempty"`
 	SOCKSListen        string `json:"socks_listen"`
-	HTTPListen     string `json:"http_listen"`
-	WebListen      string `json:"web_listen"`
-	MaxConnections int    `json:"max_connections"`
-	ConnectTimeout int    `json:"connect_timeout_seconds"`
-	H2Connections  int    `json:"h2_connections,omitempty"`
-	H2ReadIdle     int    `json:"h2_read_idle_seconds,omitempty"`
-	H2PingTimeout  int    `json:"h2_ping_timeout_seconds,omitempty"`
-	H2MaxAge       int    `json:"h2_max_age_seconds,omitempty"`
-	H2RetryNew     bool   `json:"h2_retry_new_connection,omitempty"`
-	DeviceID       string `json:"device_id,omitempty"`
+	HTTPListen         string `json:"http_listen"`
+	WebListen          string `json:"web_listen"`
+	MaxConnections     int    `json:"max_connections"`
+	ConnectTimeout     int    `json:"connect_timeout_seconds"`
+	DeviceID           string `json:"device_id,omitempty"`
 }
+
+// Server 描述五协议独立端口并行运行的服务端配置。
 type Server struct {
-	ManagedOnly           bool                `json:"managed_only,omitempty"`
-	Listen                string              `json:"listen"`
-	CertFile              string              `json:"cert_file"`
-	KeyFile               string              `json:"key_file"`
-	ECHKeyFile            string              `json:"ech_key_file,omitempty"`
-	InnerName             string              `json:"inner_name,omitempty"`
-	InnerCertFile         string              `json:"inner_cert_file,omitempty"`
-	InnerKeyFile          string              `json:"inner_key_file,omitempty"`
-	WarpPrivateKey        string              `json:"warp_private_key,omitempty"`
-	RealityUUID           string              `json:"reality_uuid,omitempty"`
-	RealityPrivateKey     string              `json:"reality_private_key,omitempty"`
-	RealityShortID        string              `json:"reality_short_id,omitempty"`
-	RealityDest           string              `json:"reality_dest,omitempty"`
-	RealityNames          []string            `json:"reality_names,omitempty"`
-	Tokens                []string            `json:"tokens"`
-	PublicDir             string              `json:"public_dir,omitempty"`
+	WarpListen        string `json:"warp_listen,omitempty"`
+	WarpPrivateKey    string `json:"warp_private_key,omitempty"`
+	Tokens            []string `json:"tokens,omitempty"`
+	VLESSListen       string `json:"vless_listen,omitempty"`
+	RealityUUID       string `json:"reality_uuid,omitempty"`
+	RealityPrivateKey string `json:"reality_private_key,omitempty"`
+	RealityShortID    string `json:"reality_short_id,omitempty"`
+	RealityDest       string `json:"reality_dest,omitempty"`
+	RealityNames      []string `json:"reality_names,omitempty"`
+	Hy2Listen         string `json:"hy2_listen,omitempty"`
+	Hy2Password       string `json:"hy2_password,omitempty"`
+	Hy2Obfs           string `json:"hy2_obfs,omitempty"`
+	Hy2ObfsPassword   string `json:"hy2_obfs_password,omitempty"`
+	TUICListen        string `json:"tuic_listen,omitempty"`
+	TUICUUID          string `json:"tuic_uuid,omitempty"`
+	TUICPassword      string `json:"tuic_password,omitempty"`
+	AnyTLSListen      string `json:"anytls_listen,omitempty"`
+	AnyTLSPassword    string `json:"anytls_password,omitempty"`
+	CertFile          string `json:"cert_file,omitempty"`
+	KeyFile           string `json:"key_file,omitempty"`
 	AllowedPrivateTargets []string            `json:"allowed_private_targets,omitempty"`
 	PreferredTargetIPs    map[string][]string `json:"preferred_target_ips,omitempty"`
 	MaxConnections        int                 `json:"max_connections"`
@@ -76,11 +83,7 @@ type Server struct {
 	DNSCacheTTL           int                 `json:"dns_cache_ttl_seconds,omitempty"`
 	AccessLog             string              `json:"access_log,omitempty"`
 	OutboundIP            string              `json:"outbound_ip,omitempty"`
-	Network               string              `json:"network,omitempty"` // "", "tcp4" or "tcp6": inbound address family
-}
-type ECHKey struct {
-	Config     []byte `json:"config"`
-	PrivateKey []byte `json:"private_key"`
+	Network               string              `json:"network,omitempty"` // "", "tcp4" 或 "tcp6"
 }
 
 func Read(path string, dst any) error {
@@ -99,12 +102,14 @@ func Read(path string, dst any) error {
 	}
 	return nil
 }
+
 func Resolve(base, name string) string {
 	if name == "" || filepath.IsAbs(name) {
 		return name
 	}
 	return filepath.Join(filepath.Dir(base), name)
 }
+
 func TokenValid(t string) bool {
 	b, e := base64.RawURLEncoding.DecodeString(t)
 	return e == nil && len(b) >= 32 && len(b) <= 64
@@ -130,6 +135,25 @@ func decode32ByteKey(s string) bool {
 	return false
 }
 
+// NormalizeProtocol 将客户端协议/传输名称规范化为五大标准值之一。
+func NormalizeProtocol(proto, transport string) string {
+	for _, v := range []string{proto, transport} {
+		switch strings.ToLower(strings.TrimSpace(v)) {
+		case "txwarp", "warp":
+			return "txwarp"
+		case "vless":
+			return "vless"
+		case "hysteria2", "hy2":
+			return "hysteria2"
+		case "tuic":
+			return "tuic"
+		case "anytls":
+			return "anytls"
+		}
+	}
+	return ""
+}
+
 func (c *Client) Validate() error {
 	if c.DeviceID != "" {
 		b, e := hex.DecodeString(c.DeviceID)
@@ -137,28 +161,26 @@ func (c *Client) Validate() error {
 			return errors.New("device_id must be 16-byte hex")
 		}
 	}
-	if c.Protocol == "txwarp" {
+	norm := NormalizeProtocol(c.Protocol, c.Transport)
+	if norm == "" {
+		return errors.New("protocol/transport must be txwarp, vless, hysteria2, tuic or anytls")
+	}
+	c.Protocol = norm
+	if norm == "txwarp" {
 		c.Transport = "warp"
-	} else if c.Protocol == "vless" {
-		c.Transport = "vless"
+	} else {
+		c.Transport = norm
 	}
-	if c.Transport == "" {
-		c.Transport = "h2"
-	}
-	// "warp" uses the custom TXWarp binary encrypted multi-stripe TCP protocol;
-	// "vless" uses standard VLESS + REALITY + xtls-rprx-vision over TCP;
-	// "tcp" opens a dedicated TLS 1.3 TCP tunnel per flow (Vision zero-copy);
-	// "h2" multiplexes streams over pooled HTTP/2 over TCP connections.
-	if c.Transport != "tcp" && c.Transport != "h2" && c.Transport != "warp" && c.Transport != "vless" {
-		return errors.New("transport must be tcp, h2, warp or vless")
-	}
+
 	if net.ParseIP(c.ServerIP) == nil {
 		return errors.New("server_ip must be a literal bootstrap IP; no local DNS lookup")
 	}
 	if c.Port < 1 || c.Port > 65535 {
 		return errors.New("invalid server port")
 	}
-	if c.Transport == "warp" {
+
+	switch norm {
+	case "txwarp":
 		if !TokenValid(c.Token) {
 			return errors.New("invalid server token")
 		}
@@ -182,7 +204,8 @@ func (c *Client) Validate() error {
 				}
 			}
 		}
-	} else if c.Transport == "vless" {
+
+	case "vless":
 		if !UUIDValid(c.Token) {
 			return errors.New("vless transport requires a valid UUID token")
 		}
@@ -203,29 +226,59 @@ func (c *Client) Validate() error {
 		if c.VLESSFlow != "" && c.VLESSFlow != "xtls-rprx-vision" && c.VLESSFlow != "xtls-rprx-vision-udp443" {
 			return errors.New("unsupported vless_flow")
 		}
-	} else {
-		if !TokenValid(c.Token) {
-			return errors.New("invalid server token")
+
+	case "hysteria2":
+		if strings.TrimSpace(c.Token) == "" {
+			return errors.New("hysteria2 requires a password")
 		}
-		if c.ServerName == "" || strings.ContainsAny(c.ServerName, " /\\:@") {
-			return errors.New("server_name must be a DNS name")
+		if c.Obfs != "" && c.Obfs != "salamander" {
+			return errors.New("unsupported hysteria2 obfs type")
 		}
-		if c.CertPin != "" {
-			pin, err := base64.RawURLEncoding.DecodeString(c.CertPin)
-			if err != nil || len(pin) != 32 {
-				return errors.New("invalid cert_pin fingerprint")
+		if c.Obfs == "salamander" && strings.TrimSpace(c.ObfsPassword) == "" {
+			return errors.New("hysteria2 salamander obfs requires obfs_password")
+		}
+		if strings.TrimSpace(c.CertPin) != "" {
+			normPin, err := NormalizePinSHA256(c.CertPin)
+			if err != nil {
+				return err
 			}
+			c.CertPin = normPin
 		}
-		if c.Privacy == "" {
-			c.Privacy = "normal"
+
+	case "tuic":
+		if !UUIDValid(c.UUID) {
+			return errors.New("tuic requires a valid UUID")
 		}
-		if c.Privacy != "normal" && c.Privacy != "strict" {
-			return errors.New("privacy must be normal or strict")
+		if strings.TrimSpace(c.Token) == "" {
+			return errors.New("tuic requires a password")
 		}
-		if c.Privacy == "strict" && c.ECHConfig == "" {
-			return errors.New("strict privacy requires an ECH configuration")
+		if c.UDPRelayMode == "" {
+			c.UDPRelayMode = "native"
+		}
+		if c.UDPRelayMode != "native" && c.UDPRelayMode != "quic" {
+			return errors.New("tuic udp_relay_mode must be native or quic")
+		}
+		if strings.TrimSpace(c.CertPin) != "" {
+			normPin, err := NormalizePinSHA256(c.CertPin)
+			if err != nil {
+				return err
+			}
+			c.CertPin = normPin
+		}
+
+	case "anytls":
+		if strings.TrimSpace(c.Token) == "" {
+			return errors.New("anytls requires a password")
+		}
+		if strings.TrimSpace(c.CertPin) != "" {
+			normPin, err := NormalizePinSHA256(c.CertPin)
+			if err != nil {
+				return err
+			}
+			c.CertPin = normPin
 		}
 	}
+
 	if c.SOCKSListen == "" {
 		c.SOCKSListen = "127.0.0.1:1080"
 	}
@@ -237,11 +290,11 @@ func (c *Client) Validate() error {
 	}
 	seen := map[string]bool{}
 	for _, a := range []string{c.SOCKSListen, c.HTTPListen, c.WebListen} {
-		h, _, e := net.SplitHostPort(a)
+		h, p, e := net.SplitHostPort(a)
 		if e != nil || net.ParseIP(h) == nil || !net.ParseIP(h).IsLoopback() {
 			return errors.New("local listeners must use literal loopback addresses")
 		}
-		if seen[a] {
+		if p != "0" && seen[a] {
 			return errors.New("local listeners must have different ports")
 		}
 		seen[a] = true
@@ -253,43 +306,133 @@ func (c *Client) Validate() error {
 		return errors.New("max_connections must be 1..1024")
 	}
 	if c.ConnectTimeout == 0 {
-		c.ConnectTimeout = 8
+		c.ConnectTimeout = 12
 	}
 	if c.ConnectTimeout < 1 || c.ConnectTimeout > 60 {
 		return errors.New("connect timeout must be 1..60 seconds")
 	}
-	if c.H2Connections == 0 {
-		c.H2Connections = 1
-	}
-	if c.H2ReadIdle == 0 {
-		c.H2ReadIdle = 25
-	}
-	if c.H2PingTimeout == 0 {
-		c.H2PingTimeout = 5
-	}
-	if c.H2Connections < 1 || c.H2Connections > 16 || c.H2ReadIdle < 1 || c.H2ReadIdle > 120 || c.H2PingTimeout < 1 || c.H2PingTimeout > 30 || (c.H2MaxAge != 0 && (c.H2MaxAge < 10 || c.H2MaxAge > 3600)) {
-		return errors.New("invalid H2 pool, health timeout or maximum age")
-	}
 	return nil
 }
-func (s *Server) Validate() error {
-	if s.Listen == "" {
-		s.Listen = ":8443"
-	}
-	if _, _, e := net.SplitHostPort(s.Listen); e != nil {
-		return e
-	}
-	if s.CertFile == "" || s.KeyFile == "" || !s.ManagedOnly && len(s.Tokens) == 0 || len(s.Tokens) > 32 || s.ManagedOnly && len(s.Tokens) > 0 {
-		return errors.New("server requires certificate, key and 1..32 tokens")
-	}
-	if s.InnerName != "" && (s.InnerCertFile == "" || s.InnerKeyFile == "") {
-		return errors.New("inner_name requires inner_cert_file and inner_key_file")
-	}
-	for _, t := range s.Tokens {
-		if !TokenValid(t) {
-			return errors.New("invalid server token")
+
+func valid32ByteKey(s string) bool {
+	s = strings.TrimSpace(s)
+	for _, enc := range []*base64.Encoding{base64.RawURLEncoding, base64.URLEncoding, base64.RawStdEncoding, base64.StdEncoding} {
+		if b, err := enc.DecodeString(s); err == nil {
+			return len(b) == 32
 		}
 	}
+	return false
+}
+
+func validShortID(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return true
+	}
+	if len(s) > 16 || len(s)%2 != 0 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
+
+func (s *Server) Validate() error {
+	configured := 0
+	usedPorts := map[int]string{}
+	registerPort := func(name, listen string) error {
+		if listen == "" {
+			return nil
+		}
+		_, portStr, err := net.SplitHostPort(listen)
+		if err != nil {
+			return fmt.Errorf("%s listen address invalid: %w", name, err)
+		}
+		p, perr := strconv.Atoi(portStr)
+		if perr != nil || p < 0 || p > 65535 || (portStr != "0" && strings.TrimLeft(portStr, "0") != portStr) {
+			return fmt.Errorf("%s listen port invalid: %q", name, portStr)
+		}
+		configured++
+		if p != 0 {
+			if prev, exists := usedPorts[p]; exists {
+				return fmt.Errorf("port %d conflict between %s and %s", p, prev, name)
+			}
+			usedPorts[p] = name
+		}
+		return nil
+	}
+
+	if err := registerPort("txwarp", s.WarpListen); err != nil {
+		return err
+	}
+	if s.WarpListen != "" {
+		if !valid32ByteKey(s.WarpPrivateKey) {
+			return errors.New("txwarp requires valid warp_private_key")
+		}
+		if len(s.Tokens) == 0 || len(s.Tokens) > 32 {
+			return errors.New("txwarp requires 1..32 tokens")
+		}
+		for _, t := range s.Tokens {
+			if !TokenValid(t) {
+				return errors.New("invalid server token")
+			}
+		}
+	}
+
+	if err := registerPort("vless", s.VLESSListen); err != nil {
+		return err
+	}
+	if s.VLESSListen != "" {
+		if !UUIDValid(s.RealityUUID) || s.RealityDest == "" {
+			return errors.New("vless requires reality_uuid and reality_dest")
+		}
+		if !valid32ByteKey(s.RealityPrivateKey) {
+			return errors.New("vless requires valid reality_private_key")
+		}
+		if !validShortID(s.RealityShortID) {
+			return errors.New("vless invalid reality_short_id")
+		}
+	}
+
+	if err := registerPort("hysteria2", s.Hy2Listen); err != nil {
+		return err
+	}
+	if s.Hy2Listen != "" {
+		if strings.TrimSpace(s.Hy2Password) == "" {
+			return errors.New("hysteria2 requires hy2_password")
+		}
+		if s.Hy2Obfs != "" && s.Hy2Obfs != "salamander" {
+			return errors.New("unsupported hy2_obfs type")
+		}
+		if s.Hy2Obfs == "salamander" && strings.TrimSpace(s.Hy2ObfsPassword) == "" {
+			return errors.New("hysteria2 salamander obfs requires hy2_obfs_password")
+		}
+	}
+
+	if err := registerPort("tuic", s.TUICListen); err != nil {
+		return err
+	}
+	if s.TUICListen != "" {
+		if !UUIDValid(s.TUICUUID) || strings.TrimSpace(s.TUICPassword) == "" {
+			return errors.New("tuic requires tuic_uuid and tuic_password")
+		}
+	}
+
+	if err := registerPort("anytls", s.AnyTLSListen); err != nil {
+		return err
+	}
+	if s.AnyTLSListen != "" {
+		if strings.TrimSpace(s.AnyTLSPassword) == "" {
+			return errors.New("anytls requires anytls_password")
+		}
+	}
+
+	if configured == 0 {
+		return errors.New("server requires at least one protocol listener")
+	}
+	if (s.Hy2Listen != "" || s.TUICListen != "" || s.AnyTLSListen != "") && (s.CertFile == "" || s.KeyFile == "") {
+		return errors.New("hysteria2/tuic/anytls require cert_file and key_file")
+	}
+
 	if s.MaxConnections == 0 {
 		s.MaxConnections = 256
 	}
@@ -338,65 +481,14 @@ func (s *Server) Validate() error {
 	}
 	return nil
 }
-// CertPinError 标识服务端公钥指纹校验或有效期校验失败，供客户端归类为安全阻断错误而非普通网络抖动。
+
+// CertPinError 标识服务端证书指纹校验或有效期校验失败，供客户端归类为安全阻断错误而非普通网络抖动。
 type CertPinError struct {
 	Msg string
 }
 
 func (e *CertPinError) Error() string { return e.Msg }
 
-func (c Client) TLS() (*tls.Config, error) {
-	if c.Transport == "warp" || c.Transport == "vless" {
-		return nil, nil
-	}
-	roots, e := x509.SystemCertPool()
-	if e != nil {
-		roots = x509.NewCertPool()
-	}
-	if c.CAFile != "" {
-		b, e := os.ReadFile(c.CAFile)
-		if e != nil {
-			return nil, e
-		}
-		if !roots.AppendCertsFromPEM(b) {
-			return nil, errors.New("invalid CA PEM")
-		}
-	}
-	t := &tls.Config{MinVersion: tls.VersionTLS13, ServerName: c.ServerName, RootCAs: roots, ClientSessionCache: tls.NewLRUClientSessionCache(64)}
-	if c.CertPin != "" {
-		// A pinned self-signed server: trust exactly this public key, nothing from the system store.
-		pin := c.CertPin
-		check := func(cs tls.ConnectionState) error {
-			if len(cs.PeerCertificates) == 0 || CertPin(cs.PeerCertificates[0]) != pin {
-				return &CertPinError{Msg: "server certificate does not match the pinned fingerprint"}
-			}
-			now := time.Now()
-			if leaf := cs.PeerCertificates[0]; now.Before(leaf.NotBefore) || now.After(leaf.NotAfter) {
-				return &CertPinError{Msg: "pinned server certificate is not currently valid"}
-			}
-			return nil
-		}
-		t.InsecureSkipVerify = true
-		t.VerifyConnection = check
-		// Go 1.27 在填充 cs.PeerCertificates 之前调用 EncryptedClientHelloRejectionVerify，
-		// 且无论回调返回 nil 与否都会发送 ech_required 告警终止握手而绝不发送业务数据；
-		// 仅当 PeerCertificates 非空时校验公钥，避免空证书切片掩盖真实的 ECHRejectionError。
-		t.EncryptedClientHelloRejectionVerify = func(cs tls.ConnectionState) error {
-			if len(cs.PeerCertificates) > 0 {
-				return check(cs)
-			}
-			return nil
-		}
-	}
-	if c.Privacy == "strict" {
-		b, e := base64.StdEncoding.DecodeString(c.ECHConfig)
-		if e != nil {
-			return nil, errors.New("invalid ECH base64")
-		}
-		t.EncryptedClientHelloConfigList = b
-	}
-	return t, nil
-}
 type cachedCert struct {
 	cert      *tls.Certificate
 	certMtime int64
@@ -406,13 +498,14 @@ type cachedCert struct {
 }
 
 func (s Server) TLS() (*tls.Config, error) {
+	if s.CertFile == "" || s.KeyFile == "" {
+		return nil, nil
+	}
 	cert, e := tls.LoadX509KeyPair(s.CertFile, s.KeyFile)
 	if e != nil {
 		return nil, e
 	}
 	t := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}}
-	// Cache parsed certificates in memory and only reload when file mtime/size
-	// changes, avoiding disk I/O + PEM/X.509 parsing on every TLS 1.3 handshake.
 	var cacheMu sync.RWMutex
 	cache := map[string]cachedCert{}
 	loadCached := func(certFile, keyFile string) (*tls.Certificate, error) {
@@ -443,49 +536,34 @@ func (s Server) TLS() (*tls.Config, error) {
 		cacheMu.Unlock()
 		return ptr, nil
 	}
-	t.GetCertificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
-		certFile, keyFile := s.CertFile, s.KeyFile
-		if s.InnerName != "" && hello.ServerName == s.InnerName {
-			certFile, keyFile = s.InnerCertFile, s.InnerKeyFile
-		}
-		return loadCached(certFile, keyFile)
-	}
-	if s.ECHKeyFile != "" {
-		var key ECHKey
-		if e := Read(s.ECHKeyFile, &key); e != nil {
-			return nil, e
-		}
-		// SendAsRetry 置为 false：主动探测者发送 ECH GREASE 时绝不回传真实的 ECHConfig 公钥结构，消除主动探测指纹泄露。
-		t.EncryptedClientHelloKeys = []tls.EncryptedClientHelloKey{{Config: key.Config, PrivateKey: key.PrivateKey, SendAsRetry: false}}
+	t.GetCertificate = func(_ *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		return loadCached(s.CertFile, s.KeyFile)
 	}
 	return t, nil
 }
 
-type Auth struct{ hashes [][32]byte }
-
-func NewAuth(tokens []string) *Auth {
-	a := &Auth{}
-	for _, t := range tokens {
-		a.hashes = append(a.hashes, sha256.Sum256([]byte("Bearer "+t)))
+// LoadTLSCertificates 加载证书并在可能时解析 Leaf 供 QUIC / AnyTLS 服务端复用。
+func (s Server) LoadTLSCertificates() ([]tls.Certificate, error) {
+	if s.CertFile == "" || s.KeyFile == "" {
+		return nil, nil
 	}
-	return a
+	cert, err := tls.LoadX509KeyPair(s.CertFile, s.KeyFile)
+	if err != nil {
+		return nil, err
+	}
+	return []tls.Certificate{cert}, nil
 }
-func (a *Auth) Valid(headers []string) bool {
-	v := ""
-	if len(headers) == 1 && len(headers[0]) <= 128 {
-		v = headers[0]
+
+func AuthHashMatch(hashes [][32]byte, candidate string) bool {
+	if len(candidate) > 128 {
+		return false
 	}
-	h := sha256.Sum256([]byte(v))
+	h := sha256.Sum256([]byte(candidate))
 	ok := 0
-	for _, s := range a.hashes {
+	for _, s := range hashes {
 		ok |= subtle.ConstantTimeCompare(h[:], s[:])
 	}
 	return ok == 1
 }
 
-// CertPin is the share-link fingerprint: unpadded base64url SHA-256 of the public key.
-func CertPin(cert *x509.Certificate) string {
-	sum := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
-	return base64.RawURLEncoding.EncodeToString(sum[:])
-}
 func (c Client) Timeout() time.Duration { return time.Duration(c.ConnectTimeout) * time.Second }

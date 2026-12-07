@@ -13,25 +13,47 @@ func TestInboundFamilyShapesListenerAndLinks(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := false
-	c := Config{Name: "n", Port: 443, WarpPrivateKey: warpPriv, RealityEnabled: &f, PanelPort: 8443, PanelPath: "abcdefghij", Token: NewToken(), InnerName: "a.invalid"}
-	id := Identity{ECHConfig: "AAAA", CertPin: "pin"}
+	on := true
+	c := Config{
+		Name:           "n",
+		WarpEnabled:    &on,
+		Port:           10001,
+		WarpPrivateKey: warpPriv,
+		RealityEnabled: &f,
+		Hy2Enabled:     &on,
+		Hy2Port:        10002,
+		Hy2Password:    "hy2-pass",
+		TUICEnabled:    &on,
+		TUICPort:       10003,
+		TUICUUID:       "11111111-1111-4111-8111-111111111111",
+		TUICPassword:   "tuic-pass",
+		AnyTLSEnabled:  &on,
+		AnyTLSPort:     10004,
+		AnyTLSPassword: "anytls-pass",
+		TLSSNI:         "bing.com",
+		PanelPort:      8443,
+		PanelPath:      "abcdefghij",
+		Token:          NewToken(),
+	}
+	id := Identity{CertPinHex: strings.Repeat("a", 64)}
 	for inbound, want := range map[string]struct {
 		network string
 		labels  string
 	}{
-		"":     {"", "IPv4 · TXWarp 协议,IPv6 · TXWarp 协议,IPv4 · TCP Vision,IPv6 · TCP Vision,"},
-		"ipv4": {"tcp4", "IPv4 · TXWarp 协议,IPv4 · TCP Vision,"},
-		"ipv6": {"tcp6", "IPv6 · TXWarp 协议,IPv6 · TCP Vision,"},
+		"":     {"", "IPv4 · TXWarp（TCP）,IPv6 · TXWarp（TCP）,IPv4 · Hysteria 2（UDP）,IPv6 · Hysteria 2（UDP）,IPv4 · TUIC v5（UDP）,IPv6 · TUIC v5（UDP）,IPv4 · AnyTLS（TCP）,IPv6 · AnyTLS（TCP）,"},
+		"ipv4": {"tcp4", "IPv4 · TXWarp（TCP）,IPv4 · Hysteria 2（UDP）,IPv4 · TUIC v5（UDP）,IPv4 · AnyTLS（TCP）,"},
+		"ipv6": {"tcp6", "IPv6 · TXWarp（TCP）,IPv6 · Hysteria 2（UDP）,IPv6 · TUIC v5（UDP）,IPv6 · AnyTLS（TCP）,"},
 	} {
 		c.Inbound = inbound
 		if e := c.Validate(); e != nil {
 			t.Fatal(inbound, e)
 		}
-		if got := c.Server(Dir(t.TempDir())).Network; got != want.network {
-			t.Errorf("%q: listener network %q, want %q", inbound, got, want.network)
+		srv := c.Server(Dir(t.TempDir()))
+		if srv.Network != want.network {
+			t.Errorf("%q: listener network %q, want %q", inbound, srv.Network, want.network)
 		}
-		if gotOut := c.Server(Dir(t.TempDir())).OutboundIP; gotOut != "ipv4" {
-			t.Errorf("%q: outbound policy %q, want ipv4", inbound, gotOut)
+		if srv.OutboundIP != "ipv4" {
+			t.Errorf("%q: outbound policy %q, want ipv4", inbound, srv.OutboundIP)
 		}
 		labels := ""
 		for _, l := range Links(c, id, "203.0.113.5", "2001:db8::5") {
@@ -47,9 +69,8 @@ func TestInboundFamilyShapesListenerAndLinks(t *testing.T) {
 	}
 }
 
-// The panel allows 48 characters; Chinese names must not be measured in bytes.
 func TestNameLimitCountsCharacters(t *testing.T) {
-	c := Config{Name: strings.Repeat("香", 48), Port: 443, PanelPort: 8443, PanelPath: "abcdefghij", Token: NewToken()}
+	c := Config{Name: strings.Repeat("香", 48), Port: 10001, PanelPort: 8443, PanelPath: "abcdefghij", Token: NewToken()}
 	if e := c.Validate(); e != nil {
 		t.Fatal(e)
 	}

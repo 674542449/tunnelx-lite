@@ -261,13 +261,11 @@ func (e *Engine) probeExitIPs(ctx context.Context, connected bool, mux *client.M
 			defer wg.Done()
 			cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 			defer cancel()
-			t, err := mux.OpenTCP(cctx, "[2606:4700:4700::1111]:443")
-			if err != nil {
+			if !mux.ProbeIPv6Egress(cctx, "[2606:4700:4700::1111]:443") {
 				// Expected with IPv4-only server landing: IPv6 egress is blocked.
 				info.ProxyIPv6Blocked = true
 				return
 			}
-			_ = t.Close()
 			// Older server still has IPv6 egress; best-effort inspect what IPv6 it exposes.
 			info.ProxyIPv6Blocked = false
 			dialFn := func(dctx context.Context, _, addr string) (net.Conn, error) {

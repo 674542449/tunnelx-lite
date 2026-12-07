@@ -963,4 +963,68 @@ func TestVLESSClientEndToEndWithVisionDirectSpliceAndServerFirst(t *testing.T) {
 	if _, err := io.ReadFull(pConn, pbuf); err != nil || string(pbuf) != "hello-vless-plain" {
 		t.Fatalf("plain VLESS echo failed: %q err=%v", string(pbuf), err)
 	}
+
+	// 6f. 错误 UUID 的 Probe 必须拒绝而不是返回假延迟
+	badUUIDCli, err := NewClient(ClientConfig{
+		ServerIP:       host,
+		Port:           port,
+		UUID:           GenerateUUID(),
+		PublicKey:      pub,
+		ShortID:        sid,
+		ServerName:     sni,
+		Fingerprint:    "android",
+		Flow:           FlowVision,
+		ConnectTimeout: 3 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	badUctx, badUcancel := context.WithTimeout(ctx, 3*time.Second)
+	if _, berr := badUUIDCli.Probe(badUctx); berr == nil {
+		badUcancel()
+		t.Fatal("expected Probe with wrong UUID to fail")
+	}
+	badUcancel()
+}
+
+func TestVisionPlaintextAfterEndDoesNotDeadlockOnUUIDByte(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+
+	uid := [16]byte{0xAA, 0xBB, 0xCC, 0xDD, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
+	vc := &VisionConn{
+		conn:                   a,
+		rawConn:                a,
+		userUUID:               uid,
+		numberOfPacketToFilter: 8,
+		remainingServerHello:   -1,
+		withinPaddingBuffers:   true,
+		remainingCommand:       -1,
+		remainingContent:       -1,
+		remainingPadding:       -1,
+		readScratch:            make([]byte, visionMaxBlock),
+		isPadding:              true,
+	}
+
+	go func() {
+		// 第一块：携带 16B UUID + 5B Vision 头（visionCmdEnd, len=5, pad=0）+ 5B 明文
+		pkt1 := append([]byte{}, uid[:]...)
+		pkt1 = append(pkt1, visionCmdEnd, 0, 5, 0, 0)
+		pkt1 = append(pkt1, []byte("hello")...)
+		_, _ = b.Write(pkt1)
+		// 第二块：退出填充后发送首字节恰好等于 uid[0] (0xAA) 的 4 字节明文；若未修复会吞入 initPrefixBuf 永久阻塞
+		_, _ = b.Write([]byte{0xAA, 0x01, 0x02, 0x03})
+	}()
+
+	buf := make([]byte, 32)
+	_ = a.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n1, err := vc.Read(buf)
+	if err != nil || string(buf[:n1]) != "hello" {
+		t.Fatalf("first read mismatch: %q err=%v", buf[:n1], err)
+	}
+	n2, err := vc.Read(buf)
+	if err != nil || !bytes.Equal(buf[:n2], []byte{0xAA, 0x01, 0x02, 0x03}) {
+		t.Fatalf("second read after visionCmdEnd stalled or corrupted: %x err=%v", buf[:n2], err)
+	}
 }
