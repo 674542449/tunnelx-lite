@@ -1,7 +1,7 @@
 // Package share encodes a server as a single pasteable link:
 //
 //	txlite://TOKEN@HOST:PORT?sni=INNER&ech=ECHCONFIG&pin=FINGERPRINT#NAME
-//	txwarp://TOKEN@HOST:PORT?pbk=PUBLICKEY#NAME
+//	txwarp://TOKEN@HOST:PORT?pbk=PUBLICKEY[&rpbk=REALITY_PBK&sni=SNI&fp=chrome&sid=SHORTID]#NAME
 //	vless://UUID@HOST:PORT?encryption=none&flow=xtls-rprx-vision&security=reality&sni=SNI&fp=chrome&pbk=PUBLICKEY&sid=SHORTID&type=tcp&udp=0#NAME
 //
 // HOST is an IPv4 address, a bracketed IPv6 address or a domain.
@@ -73,6 +73,18 @@ func (l Link) String() string {
 	if l.IsWarp() {
 		scheme = WarpScheme
 		q.Set("pbk", l.WarpPublicKey)
+		if l.RealityPublicKey != "" && l.ServerName != "" {
+			q.Set("rpbk", l.RealityPublicKey)
+			q.Set("sni", l.ServerName)
+			fp := strings.TrimSpace(l.RealityFingerprint)
+			if fp == "" {
+				fp = "chrome"
+			}
+			q.Set("fp", fp)
+			if l.RealityShortID != "" {
+				q.Set("sid", l.RealityShortID)
+			}
+		}
 	} else if l.IsVLESS() {
 		scheme = VLESSScheme
 		fp := strings.TrimSpace(l.RealityFingerprint)
@@ -145,6 +157,27 @@ func Parse(raw string) (Link, error) {
 		pk, err := base64.RawURLEncoding.DecodeString(l.WarpPublicKey)
 		if err != nil || len(pk) != 32 {
 			return Link{}, errors.New("TXWarp 分享链接缺少有效的公钥（pbk）")
+		}
+		if rpbk := strings.TrimRight(strings.TrimSpace(q.Get("rpbk")), "="); rpbk != "" {
+			if !valid32ByteKey(rpbk) {
+				return Link{}, errors.New("TXWarp 分享链接的 REALITY 公钥（rpbk）无效")
+			}
+			sni, err := vless.NormalizeSNI(q.Get("sni"))
+			if err != nil {
+				return Link{}, errors.New("TXWarp 分享链接的伪装域名（sni）无效")
+			}
+			sid := strings.ToLower(strings.TrimSpace(q.Get("sid")))
+			if _, err := vless.ParseShortID(sid); err != nil {
+				return Link{}, err
+			}
+			fp := strings.ToLower(strings.TrimSpace(q.Get("fp")))
+			if fp == "" {
+				fp = "chrome"
+			}
+			l.RealityPublicKey = rpbk
+			l.ServerName = sni
+			l.RealityShortID = sid
+			l.RealityFingerprint = fp
 		}
 	case VLESSScheme:
 		uidBytes, err := vless.ParseUUID(l.Token)
@@ -222,14 +255,18 @@ func Parse(raw string) (Link, error) {
 func (l Link) Client(ip string) config.Client {
 	if l.IsWarp() {
 		return config.Client{
-			Protocol:       WarpScheme,
-			ServerIP:       ip,
-			Port:           l.Port,
-			Token:          l.Token,
-			Transport:      "warp",
-			WarpPublicKey:  l.WarpPublicKey,
-			ConnectTimeout: 12,
-			MaxConnections: 1024,
+			Protocol:           WarpScheme,
+			ServerName:         l.ServerName,
+			ServerIP:           ip,
+			Port:               l.Port,
+			Token:              l.Token,
+			Transport:          "warp",
+			WarpPublicKey:      l.WarpPublicKey,
+			RealityPublicKey:   l.RealityPublicKey,
+			RealityShortID:     l.RealityShortID,
+			RealityFingerprint: l.RealityFingerprint,
+			ConnectTimeout:     12,
+			MaxConnections:     1024,
 		}
 	}
 	if l.IsVLESS() {

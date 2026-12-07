@@ -89,8 +89,8 @@ func TestPanelLoginSettingsAndKeyReset(t *testing.T) {
 		t.Fatal("expected IPv4/IPv6 TXWarp, TCP Vision and iOS VLESS/REALITY links", links)
 	}
 	oldWarp, err := share.Parse(links[0].URL)
-	if err != nil || oldWarp.Host != "203.0.113.5" || oldWarp.Port != 18443 || !oldWarp.IsWarp() || oldWarp.WarpPublicKey == "" {
-		t.Fatal("TXWarp link does not describe this server", links[0].URL, err)
+	if err != nil || oldWarp.Host != "203.0.113.5" || oldWarp.Port != 18443 || !oldWarp.IsWarp() || oldWarp.WarpPublicKey == "" || oldWarp.RealityPublicKey == "" || oldWarp.ServerName != vless.DefaultRealitySNI || oldWarp.RealityShortID == "" {
+		t.Fatal("TXWarp+REALITY link does not describe this server", links[0].URL, err)
 	}
 	old, err := share.Parse(links[2].URL)
 	if err != nil || old.Host != "203.0.113.5" || old.Port != 18443 || old.IsWarp() {
@@ -148,6 +148,10 @@ func TestPanelLoginSettingsAndKeyReset(t *testing.T) {
 	res.Body.Close()
 	if len(links) != 2 {
 		t.Fatal("expected VLESS link hidden when REALITY disabled", links)
+	}
+	noRealityWarp, err := share.Parse(links[0].URL)
+	if err != nil || !noRealityWarp.IsWarp() || noRealityWarp.WarpPublicKey == "" || noRealityWarp.RealityPublicKey != "" {
+		t.Fatalf("expected legacy txwarp link without rpbk when REALITY is disabled: %+v err=%v", noRealityWarp, err)
 	}
 
 	call(t, cl, "POST", base+"api/password", map[string]string{"current": "wrong-password", "new": "another-password"}, 400)

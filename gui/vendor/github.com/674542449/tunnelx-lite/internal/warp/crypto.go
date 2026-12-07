@@ -17,6 +17,7 @@ import (
 	"crypto/hkdf"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
@@ -52,6 +53,10 @@ const (
 
 	maxClockSkewSeconds = 120
 	maxReplayEntries    = 65536
+
+	realityPrefaceMagic   byte = 0x57
+	realityPrefaceVersion byte = 0x01
+	realityAckOK          byte = 0x00
 )
 
 var (
@@ -625,4 +630,47 @@ func serverTryHandshake(pc PeekConn, srvStaticPriv *ecdh.PrivateKey, tokHashes [
 		return nil, true, err
 	}
 	return &sessionCiphers{read: readCip, write: writeCip}, true, nil
+}
+
+// clientRealityPreface 在已完成外层 REALITY TLS 1.3 握手的连接上发送 [0x57, 0x01, tokHash(32B)]
+// 声明切入 TXWarp over REALITY 会话，并校验服务端返回的 2 字节确认 [0x57, 0x00]。
+func clientRealityPreface(rw io.ReadWriter, tokHash [32]byte) error {
+	var pkt [34]byte
+	pkt[0] = realityPrefaceMagic
+	pkt[1] = realityPrefaceVersion
+	copy(pkt[2:34], tokHash[:])
+	if _, err := rw.Write(pkt[:]); err != nil {
+		return err
+	}
+	var ack [2]byte
+	if _, err := io.ReadFull(rw, ack[:]); err != nil {
+		return err
+	}
+	if ack[0] != realityPrefaceMagic || ack[1] != realityAckOK {
+		return errors.New("TXWarp REALITY token authentication failed")
+	}
+	return nil
+}
+
+// serverVerifyRealityPreface 校验已由 REALITY 分流器消费首字节 0x57 后的 33 字节客户端鉴权头，
+// 通过后回写 2 字节应答 [0x57, 0x00]。
+func serverVerifyRealityPreface(r io.Reader, w io.Writer, tokHashes [][32]byte) error {
+	var buf [33]byte // version(1B) + tokHash(32B)
+	if _, err := io.ReadFull(r, buf[:]); err != nil {
+		return err
+	}
+	if buf[0] != realityPrefaceVersion {
+		return errNotWarp
+	}
+	matched := false
+	for _, th := range tokHashes {
+		if subtle.ConstantTimeCompare(buf[1:33], th[:]) == 1 {
+			matched = true
+		}
+	}
+	if !matched {
+		return errNotWarp
+	}
+	_, err := w.Write([]byte{realityPrefaceMagic, realityAckOK})
+	return err
 }

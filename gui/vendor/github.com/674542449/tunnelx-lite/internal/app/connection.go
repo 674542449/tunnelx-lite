@@ -203,6 +203,9 @@ func verifyGateway(ctx context.Context, m *client.Mux, externalTUN string) error
 			}
 			if err != nil {
 				lastErr = err
+				if client.IsSecurityError(err) {
+					return errors.New(describeGatewayError(err, externalTUN, "txwarp"))
+				}
 				continue
 			}
 			admit, stopAdmit := context.WithTimeout(ctx, 8*time.Second)

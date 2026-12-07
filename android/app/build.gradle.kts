@@ -12,8 +12,8 @@ android {
         applicationId = "com.txlite.android"
         minSdk = 29
         targetSdk = 35
-        versionCode = 805
-        versionName = "0.8.5"
+        versionCode = 806
+        versionName = "0.8.6"
 
         ndk {
             abiFilters += "arm64-v8a"

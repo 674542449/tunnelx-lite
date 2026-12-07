@@ -125,6 +125,35 @@ func (s *Server) TryHandleConn(ctx context.Context, pc PeekConn) bool {
 	return true
 }
 
+// HandleRealityConn 接管已完成外层 REALITY TLS 1.3 握手的 TXWarp 会话（首字节 0x57 已由分流器消费）。
+// 因外层已提供标准 TLS 1.3 加密与认证，内层直接运行免双重加密的轻量化多路流会话。
+func (s *Server) HandleRealityConn(ctx context.Context, rc net.Conn) {
+	select {
+	case s.hsSem <- struct{}{}:
+	default:
+		_ = rc.Close()
+		return
+	}
+	_ = rc.SetDeadline(time.Now().Add(8 * time.Second))
+	err := serverVerifyRealityPreface(rc, rc, s.tokHashes)
+	<-s.hsSem
+	_ = rc.SetDeadline(time.Time{})
+	if err != nil {
+		_ = rc.Close()
+		return
+	}
+
+	sessDone := make(chan struct{})
+	sess := newSession(rc, nil, false,
+		func(st *Stream, waitAck bool) { s.serveTCP(ctx, st, waitAck) },
+		func() { close(sessDone) },
+	)
+	stopCtx := context.AfterFunc(ctx, func() { _ = sess.Close() })
+	defer stopCtx()
+
+	<-sessDone
+}
+
 func (s *Server) serveTCP(ctx context.Context, st *Stream, waitAck bool) {
 	select {
 	case s.streamSem <- struct{}{}:

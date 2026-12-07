@@ -166,6 +166,22 @@ func (c *Client) Validate() error {
 		if err != nil || len(pk) != 32 {
 			return errors.New("warp transport requires a valid 32-byte warp_public_key")
 		}
+		if c.RealityPublicKey != "" {
+			if !decode32ByteKey(c.RealityPublicKey) {
+				return errors.New("warp transport requires a valid 32-byte reality_public_key")
+			}
+			if c.ServerName == "" || strings.ContainsAny(c.ServerName, " /\\:@") {
+				return errors.New("warp reality mode requires a valid server_name")
+			}
+			if sid := strings.TrimSpace(c.RealityShortID); sid != "" {
+				if len(sid) > 16 || len(sid)%2 != 0 {
+					return errors.New("invalid reality_short_id length")
+				}
+				if _, err := hex.DecodeString(sid); err != nil {
+					return errors.New("invalid reality_short_id hex")
+				}
+			}
+		}
 	} else if c.Transport == "vless" {
 		if !UUIDValid(c.Token) {
 			return errors.New("vless transport requires a valid UUID token")

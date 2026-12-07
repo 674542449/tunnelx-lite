@@ -32,6 +32,20 @@ type RealityAuthError struct {
 
 func (e *RealityAuthError) Error() string { return e.Msg }
 
+// RealityDialConfig 配置可复用的标准 REALITY TLS 1.3 握手参数（供 VLESS 与 TXWarp over REALITY 共用）。
+type RealityDialConfig struct {
+	ServerIP       string
+	Port           int
+	PublicKey      string
+	ShortID        string
+	ServerName     string
+	Fingerprint    string
+	ConnectTimeout time.Duration
+	LocalAddr      net.Addr
+	Control        func(network, address string, c syscall.RawConn) error
+	TuneConn       func(net.Conn)
+}
+
 // ClientConfig 配置标准 VLESS + REALITY + xtls-rprx-vision 纯 TCP 客户端。
 type ClientConfig struct {
 	ServerIP       string
@@ -128,31 +142,83 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 // DialCount 返回当前客户端成功完成 REALITY 握手的累计次数。
 func (c *Client) DialCount() int64 { return c.dials.Load() }
 
+// DialRealityConn 校验配置并建立一条完成标准 REALITY 认证握手的 *utls.UConn。
+func DialRealityConn(ctx context.Context, cfg RealityDialConfig) (*utls.UConn, error) {
+	if strings.TrimSpace(cfg.ServerIP) == "" {
+		return nil, errors.New("vless: server IP is required")
+	}
+	if cfg.Port < 1 || cfg.Port > 65535 {
+		return nil, errors.New("vless: invalid server port")
+	}
+	pubRaw, err := decodeB64Flexible(cfg.PublicKey)
+	if err != nil || len(pubRaw) != 32 {
+		return nil, errors.New("vless: invalid REALITY public key")
+	}
+	serverPub, err := ecdh.X25519().NewPublicKey(pubRaw)
+	if err != nil {
+		return nil, fmt.Errorf("vless: invalid REALITY X25519 public key: %w", err)
+	}
+	sid, err := ParseShortID(cfg.ShortID)
+	if err != nil {
+		return nil, err
+	}
+	sni, err := NormalizeSNI(cfg.ServerName)
+	if err != nil {
+		return nil, err
+	}
+	cfg.ServerName = sni
+	if cfg.ConnectTimeout <= 0 {
+		cfg.ConnectTimeout = 12 * time.Second
+	}
+	return dialRealityParsed(ctx, cfg, serverPub, sid, selectClientHelloID(cfg.Fingerprint))
+}
+
 // DialReality 建立一条完成标准 REALITY 认证与握手后返回的 *utls.UConn 连接。
 func (c *Client) DialReality(ctx context.Context) (*utls.UConn, error) {
+	uConn, err := dialRealityParsed(ctx, RealityDialConfig{
+		ServerIP:       c.cfg.ServerIP,
+		Port:           c.cfg.Port,
+		ServerName:     c.cfg.ServerName,
+		ConnectTimeout: c.cfg.ConnectTimeout,
+		LocalAddr:      c.cfg.LocalAddr,
+		Control:        c.cfg.Control,
+		TuneConn:       c.cfg.TuneConn,
+	}, c.serverPub, c.shortID, c.helloID)
+	if err != nil {
+		return nil, err
+	}
+	c.dials.Add(1)
+	return uConn, nil
+}
+
+func dialRealityParsed(ctx context.Context, cfg RealityDialConfig, serverPub *ecdh.PublicKey, shortID [8]byte, helloID utls.ClientHelloID) (*utls.UConn, error) {
 	dialCtx := ctx
 	if _, hasDeadline := dialCtx.Deadline(); !hasDeadline {
+		timeout := cfg.ConnectTimeout
+		if timeout <= 0 {
+			timeout = 12 * time.Second
+		}
 		var cancel context.CancelFunc
-		dialCtx, cancel = context.WithTimeout(dialCtx, c.cfg.ConnectTimeout)
+		dialCtx, cancel = context.WithTimeout(dialCtx, timeout)
 		defer cancel()
 	}
 
 	nd := &net.Dialer{
-		LocalAddr: c.cfg.LocalAddr,
+		LocalAddr: cfg.LocalAddr,
 		KeepAlive: 30 * time.Second,
-		Control:   c.cfg.Control,
+		Control:   cfg.Control,
 	}
-	raw, err := nd.DialContext(dialCtx, "tcp", net.JoinHostPort(c.cfg.ServerIP, strconv.Itoa(c.cfg.Port)))
+	raw, err := nd.DialContext(dialCtx, "tcp", net.JoinHostPort(cfg.ServerIP, strconv.Itoa(cfg.Port)))
 	if err != nil {
 		return nil, err
 	}
-	if c.cfg.TuneConn != nil {
-		c.cfg.TuneConn(raw)
+	if cfg.TuneConn != nil {
+		cfg.TuneConn(raw)
 	}
 
 	var authKey []byte
 	uConn := utls.UClient(raw, &utls.Config{
-		ServerName:         c.cfg.ServerName,
+		ServerName:         cfg.ServerName,
 		InsecureSkipVerify: true,
 		VerifyPeerCertificate: func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 			if len(rawCerts) == 0 {
@@ -176,7 +242,7 @@ func (c *Client) DialReality(ctx context.Context) (*utls.UConn, error) {
 			}
 			return nil
 		},
-	}, c.helloID)
+	}, helloID)
 
 	if err := uConn.BuildHandshakeState(); err != nil {
 		_ = raw.Close()
@@ -201,7 +267,7 @@ func (c *Client) DialReality(ctx context.Context) (*utls.UConn, error) {
 		_ = raw.Close()
 		return nil, errors.New("vless reality: ClientHello missing X25519 KeyShare")
 	}
-	shared, err := privKey.ECDH(c.serverPub)
+	shared, err := privKey.ECDH(serverPub)
 	if err != nil {
 		_ = raw.Close()
 		return nil, fmt.Errorf("vless reality: ECDH failed: %w", err)
@@ -215,7 +281,7 @@ func (c *Client) DialReality(ctx context.Context) (*utls.UConn, error) {
 	plain := make([]byte, 16)
 	plain[0], plain[1], plain[2] = 1, 8, 24
 	binary.BigEndian.PutUint32(plain[4:8], uint32(time.Now().Unix()))
-	copy(plain[8:16], c.shortID[:])
+	copy(plain[8:16], shortID[:])
 
 	block, err := aes.NewCipher(authKey)
 	if err != nil {
@@ -234,7 +300,6 @@ func (c *Client) DialReality(ctx context.Context) (*utls.UConn, error) {
 		_ = raw.Close()
 		return nil, err
 	}
-	c.dials.Add(1)
 	return uConn, nil
 }
 

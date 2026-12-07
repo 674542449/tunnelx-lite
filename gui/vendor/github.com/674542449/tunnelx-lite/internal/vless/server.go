@@ -28,6 +28,9 @@ type TargetDialer interface {
 	DialTargetTCP(ctx context.Context, ips []net.IP, port string) (net.Conn, error)
 }
 
+// WarpRealityMagic 标识经由 REALITY TLS 1.3 握手后切入 TXWarp over REALITY 多路复用会话的魔数字节。
+const WarpRealityMagic byte = 0x57
+
 // ServerConfig 配置内置 VLESS + REALITY + Vision 纯 TCP 服务端。
 type ServerConfig struct {
 	UUID        string
@@ -44,6 +47,7 @@ type ServerConfig struct {
 	Active      *atomic.Int64
 	Uploaded    *atomic.Int64
 	Downloaded  *atomic.Int64
+	OnWarpConn  func(ctx context.Context, rc net.Conn)
 	// DialDest 可选自定义回落目标拨号器（默认 TCP4/TCP 拨号，单测可注入本地回环服务器）。
 	DialDest func(ctx context.Context, network, address string) (net.Conn, error)
 }
@@ -55,6 +59,9 @@ type Server struct {
 	rcfg    *reality.Config
 	slots   chan struct{}
 	hsSlots chan struct{}
+
+	warpMu     sync.RWMutex
+	onWarpConn func(context.Context, net.Conn)
 
 	localActive     atomic.Int64
 	localUploaded   atomic.Int64
@@ -133,11 +140,12 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	}
 
 	s := &Server{
-		cfg:     cfg,
-		uuid:    uuidBytes,
-		rcfg:    rcfg,
-		slots:   make(chan struct{}, cfg.MaxStreams),
-		hsSlots: make(chan struct{}, 128),
+		cfg:        cfg,
+		uuid:       uuidBytes,
+		rcfg:       rcfg,
+		slots:      make(chan struct{}, cfg.MaxStreams),
+		hsSlots:    make(chan struct{}, 128),
+		onWarpConn: cfg.OnWarpConn,
 	}
 	if s.cfg.Active == nil {
 		s.cfg.Active = &s.localActive
@@ -183,7 +191,14 @@ func (s *Server) MatchSNI(sni string) bool {
 	return s.rcfg.ServerNames[sni]
 }
 
-// HandleConn 完成 REALITY 握手（非法探测自动透传至真实目标站），并处理 VLESS TCP / UDP / XUDP。
+// SetWarpHandler 注册完成 REALITY 握手后首字节为 WarpRealityMagic 时转交 TXWarp 的处理器。
+func (s *Server) SetWarpHandler(fn func(ctx context.Context, rc net.Conn)) {
+	s.warpMu.Lock()
+	s.onWarpConn = fn
+	s.warpMu.Unlock()
+}
+
+// HandleConn 完成 REALITY 握手（非法探测自动透传至真实目标站），并处理 VLESS TCP / UDP / XUDP 及 TXWarp over REALITY。
 func (s *Server) HandleConn(ctx context.Context, conn net.Conn) {
 	// 限制并发 REALITY 握手/回落连接数，防止伪造 SNI 连接洪泛放大对伪装目标网站的出站拨号
 	select {
@@ -201,9 +216,31 @@ func (s *Server) HandleConn(ctx context.Context, conn net.Conn) {
 		return
 	}
 
-	// 读取并校验 VLESS v0 请求头
+	// 读取并区分协议版本首字节（0x57 = TXWarp over REALITY；0x00 = VLESS v0）
 	_ = rc.SetReadDeadline(time.Now().Add(15 * time.Second))
-	req, err := ReadRequest(rc)
+	var first [1]byte
+	if _, err := io.ReadFull(rc, first[:]); err != nil {
+		_ = rc.Close()
+		return
+	}
+	if first[0] == WarpRealityMagic {
+		_ = rc.SetReadDeadline(time.Time{})
+		s.warpMu.RLock()
+		onWarp := s.onWarpConn
+		s.warpMu.RUnlock()
+		if onWarp == nil {
+			_ = rc.Close()
+			return
+		}
+		onWarp(ctx, rc)
+		return
+	}
+	if first[0] != Version {
+		_ = rc.Close()
+		return
+	}
+
+	req, err := ReadRequest(io.MultiReader(bytes.NewReader(first[:]), rc))
 	if err != nil {
 		_ = rc.Close()
 		return

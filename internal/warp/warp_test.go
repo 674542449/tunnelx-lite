@@ -531,3 +531,183 @@ func TestStaggeredHappyEyeballsAndColdBurstCoalescing(t *testing.T) {
 		t.Fatalf("expected exactly 1 completed session dial, got %d", cli.DialCount())
 	}
 }
+
+func TestWarpOverRealityFramingAndProbeReuse(t *testing.T) {
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, err := echoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	privB64, _, err := GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok := randToken(t)
+	wsrv, err := NewServer(ServerConfig{
+		PrivateKey: privB64,
+		Tokens:     []string{tok},
+		Dialer:     localTestDialer{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// 模拟经由 REALITY 握手分流器消费首字节 0x57 后的服务端转交路径
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(raw net.Conn) {
+				var first [1]byte
+				if _, err := io.ReadFull(raw, first[:]); err != nil || first[0] != realityPrefaceMagic {
+					_ = raw.Close()
+					return
+				}
+				wsrv.HandleRealityConn(ctx, raw)
+			}(c)
+		}
+	}()
+
+	srvAddr := ln.Addr().String()
+	var dialCalls atomic.Int64
+	cli, err := NewClient(ClientConfig{
+		ServerIP: "127.0.0.1",
+		Port:     ln.Addr().(*net.TCPAddr).Port,
+		Token:    tok,
+		Stripes:  2,
+		RealityDialer: func(dctx context.Context) (net.Conn, error) {
+			dialCalls.Add(1)
+			var d net.Dialer
+			return d.DialContext(dctx, "tcp", srvAddr)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	// 并发打开多条流（含 0-RTT fast open）验证无双重加密长帧承载
+	const numStreams = 6
+	var wg sync.WaitGroup
+	errCh := make(chan error, numStreams)
+	for i := 0; i < numStreams; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			st, err := cli.OpenStream(ctx, echoLn.Addr().String(), id%2 == 0)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			defer st.Close()
+			msg := bytes.Repeat([]byte{byte('a' + id)}, 4096)
+			if _, err := st.Write(msg); err != nil {
+				errCh <- err
+				return
+			}
+			got := make([]byte, len(msg))
+			if _, err := io.ReadFull(st, got); err != nil || !bytes.Equal(got, msg) {
+				errCh <- fmt.Errorf("stream %d echo mismatch: err=%v len=%d", id, err, len(got))
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	// PingOrProbe 必须复用已有活跃条带，绝不新增底层拨号
+	dialsBeforeProbe := cli.DialCount()
+	rawCallsBeforeProbe := dialCalls.Load()
+	for i := 0; i < 5; i++ {
+		rtt, err := cli.PingOrProbe(ctx)
+		if err != nil || rtt <= 0 {
+			t.Fatalf("PingOrProbe(%d) failed: rtt=%v err=%v", i, rtt, err)
+		}
+	}
+	if cli.DialCount() != dialsBeforeProbe || dialCalls.Load() != rawCallsBeforeProbe {
+		t.Fatalf("PingOrProbe created extra dials: dials %d->%d raw %d->%d", dialsBeforeProbe, cli.DialCount(), rawCallsBeforeProbe, dialCalls.Load())
+	}
+
+	// 验证错误 Token 在 RealityPreface 阶段被明确拒绝
+	badCli, err := NewClient(ClientConfig{
+		ServerIP: "127.0.0.1",
+		Port:     ln.Addr().(*net.TCPAddr).Port,
+		Token:    randToken(t),
+		RealityDialer: func(dctx context.Context) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(dctx, "tcp", srvAddr)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer badCli.Close()
+	if _, err := badCli.EnsureSession(ctx); err == nil {
+		t.Fatal("expected mismatched token to be rejected in HandleRealityConn")
+	}
+}
+
+func TestWarpDialExponentialBackoffAndReset(t *testing.T) {
+	var attempts atomic.Int64
+	cli, err := NewClient(ClientConfig{
+		ServerIP:       "127.0.0.1",
+		Port:           1,
+		Token:          randToken(t),
+		ConnectTimeout: time.Second,
+		RealityDialer: func(ctx context.Context) (net.Conn, error) {
+			attempts.Add(1)
+			return nil, fmt.Errorf("simulated dial failure")
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+
+	// 首次失败后将触发 500ms 退避窗口，400ms 内多次 pickSession 调用只能实际拨号 1 次
+	for i := 0; i < 4; i++ {
+		if _, err := cli.pickSession(ctx); err == nil {
+			t.Fatal("expected dial failure")
+		}
+	}
+	if got := attempts.Load(); got != 1 {
+		t.Fatalf("expected exponential backoff to suppress immediate retries during 500ms window, got %d dial attempts", got)
+	}
+
+	// EnsureSession / ResetCarriers 会清零退避窗口，允许用户主动重连立即发起拨号
+	cli.ResetCarriers()
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel2()
+	_, _ = cli.EnsureSession(ctx2)
+	if got := attempts.Load(); got != 2 {
+		t.Fatalf("expected ResetCarriers+EnsureSession to bypass backoff immediately (attempts=2), got %d", got)
+	}
+}

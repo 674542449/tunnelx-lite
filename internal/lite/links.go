@@ -39,9 +39,13 @@ func Links(c Config, id Identity, v4, v6 string) []ShareLink {
 		}
 	}
 	out := []ShareLink{}
-	// 1. TXWarp 多路传输协议（txwarp://）
+	// 1. TXWarp 多路传输协议（txwarp://；启用 REALITY 时附加伪装参数以消除高熵首包黑洞）
 	if c.WarpPrivateKey != "" {
 		if warpPub, err := warp.PublicKeyFromPrivate(c.WarpPrivateKey); err == nil && warpPub != "" {
+			var realityPub string
+			if c.IsRealityEnabled() {
+				realityPub, _ = vless.RealityPublicKey(c.RealityPrivateKey)
+			}
 			for _, h := range hosts {
 				name := c.Name + " TXWarp"
 				if len(hosts) > 1 && len(c.Hosts) == 0 {
@@ -55,7 +59,15 @@ func Links(c Config, id Identity, v4, v6 string) []ShareLink {
 					Token:         c.Token,
 					WarpPublicKey: warpPub,
 				}
-				out = append(out, ShareLink{Label: h.label + " · TXWarp 协议", Protocol: share.WarpScheme, Host: h.host, URL: l.String()})
+				label := h.label + " · TXWarp 协议"
+				if realityPub != "" && c.RealitySNI != "" {
+					l.ServerName = c.RealitySNI
+					l.RealityPublicKey = realityPub
+					l.RealityShortID = c.RealityShortID
+					l.RealityFingerprint = "chrome"
+					label = h.label + " · TXWarp + REALITY"
+				}
+				out = append(out, ShareLink{Label: label, Protocol: share.WarpScheme, Host: h.host, URL: l.String()})
 			}
 		}
 	}

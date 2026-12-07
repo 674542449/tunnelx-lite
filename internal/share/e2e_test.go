@@ -272,6 +272,41 @@ func TestWarpShareLinkEndToEnd(t *testing.T) {
 	if s.Uploaded.Load() == 0 || s.Downloaded.Load() == 0 {
 		t.Fatalf("shared server traffic counters not updated: up=%d down=%d", s.Uploaded.Load(), s.Downloaded.Load())
 	}
+
+	// 验证新版 txwarp:// 携带 REALITY 参数（rpbk/sni/sid/fp）的解析、序列化与校验
+	_, rPub, err := vless.GenerateRealityKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rLink := Link{
+		Protocol:           WarpScheme,
+		Name:               "测试 TXWarp REALITY",
+		Host:               "127.0.0.1",
+		Port:               port,
+		Token:              tok,
+		ServerName:         "itunes.apple.com",
+		WarpPublicKey:      warpPub,
+		RealityPublicKey:   rPub,
+		RealityShortID:     "0123456789abcdef",
+		RealityFingerprint: "chrome",
+	}
+	rParsed, err := Parse(rLink.String())
+	if err != nil {
+		t.Fatalf("Parse TXWarp+REALITY failed: %v", err)
+	}
+	if rParsed != rLink {
+		t.Fatalf("TXWarp+REALITY link round-trip mismatch:\ngot  %+v\nwant %+v", rParsed, rLink)
+	}
+	rClient := rParsed.Client("127.0.0.1")
+	if err := rClient.Validate(); err != nil {
+		t.Fatalf("TXWarp+REALITY Client Validate failed: %v", err)
+	}
+	if _, err := Parse("txwarp://" + tok + "@127.0.0.1:443?pbk=" + warpPub + "&rpbk=invalid"); err == nil {
+		t.Fatal("expected invalid rpbk in txwarp link to fail")
+	}
+	if _, err := Parse("txwarp://" + tok + "@127.0.0.1:443?pbk=" + warpPub + "&rpbk=" + rPub); err == nil {
+		t.Fatal("expected missing sni with rpbk in txwarp link to fail")
+	}
 }
 
 func TestVLESSShareLinkEndToEnd(t *testing.T) {

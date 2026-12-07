@@ -12,7 +12,7 @@ import (
 
 func probeHealth(ctx context.Context, m *client.Mux) string {
 	if m.IsWarp() {
-		if _, err := m.ProbeWarp(ctx); err != nil {
+		if _, err := m.CheckWarpHealth(ctx); err != nil {
 			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				return "timeout"
 			}

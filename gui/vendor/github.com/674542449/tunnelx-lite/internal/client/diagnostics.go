@@ -293,101 +293,13 @@ func (m *Mux) RunDiagnostics(ctx context.Context, interval time.Duration) func()
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				ticker := time.NewTicker(interval)
-				defer ticker.Stop()
-				failed := false
-				var failureStarted time.Time
-				for {
-					if ctx.Err() != nil {
-						return
-					}
-					started := time.Now()
-					probeCtx, cancel := context.WithTimeout(context.WithValue(ctx, scopeKey{}, "health_probe"), 5*time.Second)
-					rtt, err := m.ProbeWarp(probeCtx)
-					cancel()
-					if ctx.Err() != nil {
-						return
-					}
-					fields := errorFields(err)
-					fields["scope"] = "health_probe"
-					fields["transport"] = "txwarp"
-					fields["latency_ms"] = time.Since(started).Milliseconds()
-					if err == nil {
-						fields["rtt_ms"] = rtt.Milliseconds()
-					}
-					fields["probe_started_at"] = started.UTC().Format(time.RFC3339Nano)
-					if err != nil {
-						fields["failure_stage"] = "txwarp_handshake"
-						if !failed {
-							failureStarted = started
-						}
-						failed = true
-						l.Record("path_probe_failed", fields)
-					} else {
-						if failed {
-							fields["observed_failure_window_ms"] = time.Since(failureStarted).Milliseconds()
-							l.Record("path_probe_recovered", fields)
-						} else {
-							l.Record("path_probe_ok", fields)
-						}
-						failed = false
-					}
-					select {
-					case <-ctx.Done():
-						return
-					case <-ticker.C:
-					}
-				}
+				runHealthProbeLoop(ctx, l, interval, "txwarp", "txwarp_handshake", m.CheckWarpHealth)
 			}()
 		} else if m.IsVLESS() {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				ticker := time.NewTicker(interval)
-				defer ticker.Stop()
-				failed := false
-				var failureStarted time.Time
-				for {
-					if ctx.Err() != nil {
-						return
-					}
-					started := time.Now()
-					probeCtx, cancel := context.WithTimeout(WithHealthProbeScope(ctx), 5*time.Second)
-					rtt, err := m.ProbeVLESS(probeCtx)
-					cancel()
-					if ctx.Err() != nil {
-						return
-					}
-					fields := errorFields(err)
-					fields["scope"] = "health_probe"
-					fields["transport"] = "vless"
-					fields["latency_ms"] = time.Since(started).Milliseconds()
-					if err == nil {
-						fields["rtt_ms"] = rtt.Milliseconds()
-					}
-					fields["probe_started_at"] = started.UTC().Format(time.RFC3339Nano)
-					if err != nil {
-						fields["failure_stage"] = "vless_reality_handshake"
-						if !failed {
-							failureStarted = started
-						}
-						failed = true
-						l.Record("path_probe_failed", fields)
-					} else {
-						if failed {
-							fields["observed_failure_window_ms"] = time.Since(failureStarted).Milliseconds()
-							l.Record("path_probe_recovered", fields)
-						} else {
-							l.Record("path_probe_ok", fields)
-						}
-						failed = false
-					}
-					select {
-					case <-ctx.Done():
-						return
-					case <-ticker.C:
-					}
-				}
+				runHealthProbeLoop(ctx, l, interval, "vless", "vless_reality_handshake", m.ProbeVLESS)
 			}()
 		} else {
 			for _, mode := range []string{"h2"} {
@@ -509,4 +421,83 @@ func (m *Mux) h2CarrierID(cc interface{}) string {
 		}
 	}
 	return ""
+}
+
+func nextProbeDelay(base time.Duration, consecutiveFails int) time.Duration {
+	if base <= 0 {
+		base = 30 * time.Second
+	}
+	switch {
+	case consecutiveFails <= 0:
+		return base
+	case consecutiveFails == 1:
+		return base * 2
+	case consecutiveFails == 2:
+		return base * 4
+	default:
+		d := base * 8
+		if d > 5*time.Minute {
+			return 5 * time.Minute
+		}
+		return d
+	}
+}
+
+func runHealthProbeLoop(
+	ctx context.Context,
+	l *diagnostics.Logger,
+	interval time.Duration,
+	transport, failureStage string,
+	probeFn func(context.Context) (time.Duration, error),
+) {
+	failed := false
+	consecutiveFails := 0
+	var failureStarted time.Time
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		started := time.Now()
+		probeCtx, cancel := context.WithTimeout(WithHealthProbeScope(ctx), 5*time.Second)
+		rtt, err := probeFn(probeCtx)
+		cancel()
+		if ctx.Err() != nil {
+			return
+		}
+		fields := errorFields(err)
+		fields["scope"] = "health_probe"
+		fields["transport"] = transport
+		fields["latency_ms"] = time.Since(started).Milliseconds()
+		if err == nil {
+			fields["rtt_ms"] = rtt.Milliseconds()
+		}
+		fields["probe_started_at"] = started.UTC().Format(time.RFC3339Nano)
+		if err != nil {
+			fields["failure_stage"] = failureStage
+			if !failed {
+				failureStarted = started
+			}
+			failed = true
+			consecutiveFails++
+			l.Record("path_probe_failed", fields)
+		} else {
+			if failed {
+				fields["observed_failure_window_ms"] = time.Since(failureStarted).Milliseconds()
+				l.Record("path_probe_recovered", fields)
+			} else {
+				l.Record("path_probe_ok", fields)
+			}
+			failed = false
+			consecutiveFails = 0
+		}
+
+		delay := nextProbeDelay(interval, consecutiveFails)
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
 }

@@ -22,7 +22,7 @@ import (
 	"github.com/674542449/tunnelx-lite/internal/warp"
 )
 
-const Version = "v0.8.5"
+const Version = "v0.8.6"
 
 type Config struct {
 	Name              string   `json:"name"`

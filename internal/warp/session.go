@@ -2,6 +2,7 @@ package warp
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	mathrand "math/rand/v2"
@@ -48,11 +49,16 @@ type Session struct {
 }
 
 func newSession(conn net.Conn, ciphers *sessionCiphers, isClient bool, onTCP func(*Stream, bool), onClosed func()) *Session {
+	var wCip, rCip *recordCipher
+	if ciphers != nil {
+		wCip = ciphers.write
+		rCip = ciphers.read
+	}
 	s := &Session{
 		conn:        conn,
 		isClient:    isClient,
-		wCip:        ciphers.write,
-		rCip:        ciphers.read,
+		wCip:        wCip,
+		rCip:        rCip,
 		streams:     make(map[uint32]*Stream),
 		pings:       make(map[uint64]chan struct{}),
 		nextSID:     1,
@@ -138,7 +144,16 @@ func (s *Session) sendRawFrame(plainFrame []byte, padSmall bool) error {
 	wb := writeBufPool.Get().(*[]byte)
 	buf := (*wb)[:0]
 	var err error
-	buf, err = s.wCip.sealRecord(buf, plainFrame, padSmall)
+	if s.wCip != nil {
+		buf, err = s.wCip.sealRecord(buf, plainFrame, padSmall)
+	} else {
+		if len(plainFrame) == 0 || len(plainFrame) > maxPlainFrameSize {
+			err = errors.New("TXWarp plain frame exceeds max record size")
+		} else {
+			buf = binary.BigEndian.AppendUint16(buf, uint16(len(plainFrame)))
+			buf = append(buf, plainFrame...)
+		}
+	}
 	if err == nil {
 		_ = s.conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
 		_, err = s.conn.Write(buf)
@@ -256,7 +271,27 @@ func (s *Session) removeStream(sid uint32) {
 func (s *Session) readLoop() {
 	var cipherScratch, plainScratch []byte
 	for {
-		plain, err := s.rCip.readRecord(s.conn, &cipherScratch, &plainScratch)
+		var plain []byte
+		var err error
+		if s.rCip != nil {
+			plain, err = s.rCip.readRecord(s.conn, &cipherScratch, &plainScratch)
+		} else {
+			var hdr [2]byte
+			if _, err = io.ReadFull(s.conn, hdr[:]); err == nil {
+				n := int(binary.BigEndian.Uint16(hdr[:]))
+				if n == 0 || n > maxPlainFrameSize {
+					err = errRecordCorrupt
+				} else {
+					if cap(plainScratch) < n {
+						plainScratch = make([]byte, n)
+					}
+					pbuf := plainScratch[:n]
+					if _, err = io.ReadFull(s.conn, pbuf); err == nil {
+						plain = pbuf
+					}
+				}
+			}
+		}
 		if err != nil {
 			s.fail(err)
 			return

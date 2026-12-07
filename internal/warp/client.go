@@ -33,11 +33,12 @@ type ClientConfig struct {
 	ServerIP       string
 	Port           int
 	Token          string
-	PublicKey      string // 服务端静态 X25519 公钥（base64url）
+	PublicKey      string // 服务端静态 X25519 公钥（base64url，未启用 RealityDialer 时必填）
 	Stripes        int    // 最大并发 TCP 条带数（默认 4，消除 TCP 队头阻塞）
 	ConnectTimeout time.Duration
 	LocalAddr      net.Addr
 	Control        func(network, address string, c syscall.RawConn) error
+	RealityDialer  func(ctx context.Context) (net.Conn, error)
 }
 
 // Client 管理一组并发的 TXWarp 加密 TCP 条带会话（Striped Multi-Carrier Pool）。
@@ -47,24 +48,47 @@ type Client struct {
 	tokHash   [32]byte
 	maxStripe int
 
-	mu       sync.Mutex
-	stripes  []*Session
-	inflight *warpDial
-	epoch    uint64
-	cursor   uint64
-	growing  bool
-	closed   bool
-	closedCh chan struct{}
-	dials    atomic.Int64
+	mu         sync.Mutex
+	stripes    []*Session
+	inflight   *warpDial
+	epoch      uint64
+	cursor     uint64
+	failStreak int
+	nextDialAt time.Time
+	growing    bool
+	closed     bool
+	closedCh   chan struct{}
+	dials      atomic.Int64
+}
+
+func warpDialBackoff(streak int) time.Duration {
+	switch {
+	case streak <= 0:
+		return 0
+	case streak == 1:
+		return 500 * time.Millisecond
+	case streak == 2:
+		return 1 * time.Second
+	case streak == 3:
+		return 2 * time.Second
+	case streak == 4:
+		return 5 * time.Second
+	default:
+		return 10 * time.Second
+	}
 }
 
 func NewClient(cfg ClientConfig) (*Client, error) {
 	if cfg.ServerIP == "" || cfg.Port < 1 || cfg.Port > 65535 || cfg.Token == "" {
 		return nil, errors.New("invalid TXWarp client endpoint or token")
 	}
-	pub, _, err := parsePublicKey(cfg.PublicKey)
-	if err != nil {
-		return nil, err
+	var pub *ecdh.PublicKey
+	if cfg.RealityDialer == nil || cfg.PublicKey != "" {
+		var err error
+		pub, _, err = parsePublicKey(cfg.PublicKey)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if cfg.ConnectTimeout <= 0 {
 		cfg.ConnectTimeout = 10 * time.Second
@@ -119,12 +143,16 @@ func (c *Client) Prewarm() {
 	}
 }
 
-// EnsureSession 确保至少一条 TXWarp 条带已完成 1-RTT 双向密码学认证。
+// EnsureSession 确保至少一条 TXWarp 条带已完成握手认证（显式调用清除退避窗口，立即发起拨号）。
 func (c *Client) EnsureSession(ctx context.Context) (*Session, error) {
+	c.mu.Lock()
+	c.failStreak = 0
+	c.nextDialAt = time.Time{}
+	c.mu.Unlock()
 	return c.pickSession(ctx)
 }
 
-// Probe 建立一条独立的探测连接完成 1-RTT 握手与加密 Ping，精确测量延迟且不干扰现有业务流。
+// Probe 建立一条独立的探测连接完成握手与加密 Ping，精确测量延迟且不干扰现有业务流。
 func (c *Client) Probe(ctx context.Context) (time.Duration, error) {
 	sess, err := c.dialSession(ctx)
 	if err != nil {
@@ -134,10 +162,51 @@ func (c *Client) Probe(ctx context.Context) (time.Duration, error) {
 	return sess.Ping(ctx)
 }
 
+// PingOrProbe 优先复用池中现有活跃条带执行 Ping 探活（零新增 TCP/TLS 握手），
+// 仅在池中无存活条带时按连接池策略新建并保留条带。
+func (c *Client) PingOrProbe(ctx context.Context) (time.Duration, error) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return 0, net.ErrClosed
+	}
+	var candidates []*Session
+	for _, s := range c.stripes {
+		if !s.IsDraining() {
+			candidates = append(candidates, s)
+		}
+	}
+	c.mu.Unlock()
+
+	for _, s := range candidates {
+		rtt, err := s.Ping(ctx)
+		if err == nil {
+			return rtt, nil
+		}
+		_ = s.Close()
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+	}
+
+	sess, err := c.pickSession(ctx)
+	if err != nil {
+		return 0, err
+	}
+	rtt, err := sess.Ping(ctx)
+	if err != nil {
+		_ = sess.Close()
+		return 0, err
+	}
+	return rtt, nil
+}
+
 // ResetCarriers 在物理网络切换（如 Wi-Fi <-> 5G 或 TUN 绑定物理网卡）后将旧条带置为关闭，迫使新流量立即走新网卡重建。
 func (c *Client) ResetCarriers() {
 	c.mu.Lock()
 	c.epoch++
+	c.failStreak = 0
+	c.nextDialAt = time.Time{}
 	if c.inflight != nil {
 		c.inflight.cancel()
 		c.inflight = nil
@@ -173,7 +242,7 @@ func (c *Client) OpenStream(ctx context.Context, target string, waitAck bool) (*
 }
 
 func (c *Client) pickSession(ctx context.Context) (*Session, error) {
-	for round := 0; round < 2; round++ {
+	for round := 0; round < 3; round++ {
 		c.mu.Lock()
 		if c.closed {
 			c.mu.Unlock()
@@ -198,7 +267,7 @@ func (c *Client) pickSession(ctx context.Context) (*Session, error) {
 			})
 			chosen := order[0]
 			// 当选中的最小负载条带已经有并发流，且尚未达到条带上限时，后台异步扩容新条带分摊负载
-			if chosen.ActiveStreams() > 0 && len(c.stripes) < c.maxStripe && !c.growing {
+			if chosen.ActiveStreams() > 0 && len(c.stripes) < c.maxStripe && !c.growing && time.Now().After(c.nextDialAt) {
 				c.growing = true
 				go c.growStripe(c.epoch)
 			}
@@ -213,7 +282,7 @@ func (c *Client) pickSession(ctx context.Context) (*Session, error) {
 			select {
 			case <-wait.done:
 				if wait.err != nil {
-					if round == 0 && errors.Is(wait.err, errCarrierReset) && ctx.Err() == nil {
+					if errors.Is(wait.err, errCarrierReset) && ctx.Err() == nil {
 						continue
 					}
 					return nil, wait.err
@@ -224,14 +293,30 @@ func (c *Client) pickSession(ctx context.Context) (*Session, error) {
 			}
 		}
 
+		if waitDur := time.Until(c.nextDialAt); waitDur > 0 {
+			c.mu.Unlock()
+			t := time.NewTimer(waitDur)
+			select {
+			case <-t.C:
+				continue
+			case <-ctx.Done():
+				t.Stop()
+				return nil, ctx.Err()
+			case <-c.closedCh:
+				t.Stop()
+				return nil, net.ErrClosed
+			}
+		}
+
 		dialCtx, cancel := context.WithTimeout(context.Background(), c.cfg.ConnectTimeout)
 		wait := &warpDial{done: make(chan struct{}), cancel: cancel}
 		epoch := c.epoch
+		allowRace := c.failStreak < 2
 		c.inflight = wait
 		c.mu.Unlock()
 
 		go func() {
-			sess, err := c.dialSession(dialCtx)
+			sess, err := c.dialSessionWithRace(dialCtx, allowRace)
 			cancel()
 
 			c.mu.Lock()
@@ -241,6 +326,9 @@ func (c *Client) pickSession(ctx context.Context) (*Session, error) {
 			if err != nil {
 				if !c.closed && c.epoch != epoch {
 					err = errCarrierReset
+				} else if !c.closed {
+					c.failStreak++
+					c.nextDialAt = time.Now().Add(warpDialBackoff(c.failStreak))
 				}
 				c.mu.Unlock()
 				wait.err = err
@@ -261,6 +349,8 @@ func (c *Client) pickSession(ctx context.Context) (*Session, error) {
 				close(wait.done)
 				return
 			}
+			c.failStreak = 0
+			c.nextDialAt = time.Time{}
 			if len(c.stripes) < c.maxStripe {
 				c.stripes = append(c.stripes, sess)
 				c.mu.Unlock()
@@ -278,7 +368,7 @@ func (c *Client) pickSession(ctx context.Context) (*Session, error) {
 		select {
 		case <-wait.done:
 			if wait.err != nil {
-				if round == 0 && errors.Is(wait.err, errCarrierReset) && ctx.Err() == nil {
+				if errors.Is(wait.err, errCarrierReset) && ctx.Err() == nil {
 					continue
 				}
 				return nil, wait.err
@@ -299,23 +389,35 @@ func (c *Client) growStripe(epoch uint64) {
 	cancel()
 
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.growing = false
 	if err != nil {
+		c.mu.Unlock()
 		return
 	}
 	if c.closed || c.epoch != epoch || len(c.stripes) >= c.maxStripe {
+		c.mu.Unlock()
 		_ = sess.Close()
 		return
 	}
 	c.stripes = append(c.stripes, sess)
+	c.mu.Unlock()
 }
 
 // dialSession 采用错峰竞速拨号（Staggered Happy-Eyeballs）：首条连接若因跨境丢包或临时五元组限流卡住超过 1.4s，
 // 自动在全新源端口上并发发起第二条候选握手，取最先完成者并立即回收另一条，消除单次丢包导致的 5s-12s 连接失败。
 func (c *Client) dialSession(ctx context.Context) (*Session, error) {
+	c.mu.Lock()
+	allowRace := c.failStreak < 2
+	c.mu.Unlock()
+	return c.dialSessionWithRace(ctx, allowRace)
+}
+
+func (c *Client) dialSessionWithRace(ctx context.Context, allowRace bool) (*Session, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if !allowRace {
+		return c.dialSessionOnce(ctx)
 	}
 	type dialOutcome struct {
 		sess *Session
@@ -391,36 +493,60 @@ func (c *Client) dialSession(ctx context.Context) (*Session, error) {
 }
 
 func (c *Client) dialSessionOnce(ctx context.Context) (*Session, error) {
-	addr := net.JoinHostPort(c.cfg.ServerIP, strconv.Itoa(c.cfg.Port))
-	nd := &net.Dialer{
-		Timeout:   c.cfg.ConnectTimeout,
-		KeepAlive: 30 * time.Second,
-		LocalAddr: c.cfg.LocalAddr,
-		Control:   c.cfg.Control,
-	}
-	raw, err := nd.DialContext(ctx, "tcp", addr)
-	if err != nil {
-		return nil, err
-	}
-	if tcp, ok := raw.(*net.TCPConn); ok {
-		_ = tcp.SetNoDelay(true)
-		_ = tcp.SetKeepAlive(true)
-		_ = tcp.SetKeepAlivePeriod(30 * time.Second)
-	}
+	var raw net.Conn
+	var err error
+	var ciphers *sessionCiphers
 
-	dl := time.Now().Add(c.cfg.ConnectTimeout)
-	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
-		dl = ctxDL
+	if c.cfg.RealityDialer != nil {
+		raw, err = c.cfg.RealityDialer(ctx)
+		if err != nil {
+			return nil, err
+		}
+		dl := time.Now().Add(c.cfg.ConnectTimeout)
+		if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
+			dl = ctxDL
+		}
+		_ = raw.SetDeadline(dl)
+		stopCancel := context.AfterFunc(ctx, func() { _ = raw.Close() })
+		err = clientRealityPreface(raw, c.tokHash)
+		stopCancel()
+		if err != nil {
+			_ = raw.Close()
+			return nil, err
+		}
+		_ = raw.SetDeadline(time.Time{})
+	} else {
+		addr := net.JoinHostPort(c.cfg.ServerIP, strconv.Itoa(c.cfg.Port))
+		nd := &net.Dialer{
+			Timeout:   c.cfg.ConnectTimeout,
+			KeepAlive: 30 * time.Second,
+			LocalAddr: c.cfg.LocalAddr,
+			Control:   c.cfg.Control,
+		}
+		raw, err = nd.DialContext(ctx, "tcp", addr)
+		if err != nil {
+			return nil, err
+		}
+		if tcp, ok := raw.(*net.TCPConn); ok {
+			_ = tcp.SetNoDelay(true)
+			_ = tcp.SetKeepAlive(true)
+			_ = tcp.SetKeepAlivePeriod(30 * time.Second)
+		}
+
+		dl := time.Now().Add(c.cfg.ConnectTimeout)
+		if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
+			dl = ctxDL
+		}
+		_ = raw.SetDeadline(dl)
+		stopCancel := context.AfterFunc(ctx, func() { _ = raw.Close() })
+		ciphers, err = clientHandshake(raw, c.srvPub, c.tokHash)
+		stopCancel()
+		if err != nil {
+			_ = raw.Close()
+			return nil, err
+		}
+		_ = raw.SetDeadline(time.Time{})
 	}
-	_ = raw.SetDeadline(dl)
-	stopCancel := context.AfterFunc(ctx, func() { _ = raw.Close() })
-	ciphers, err := clientHandshake(raw, c.srvPub, c.tokHash)
-	stopCancel()
-	if err != nil {
-		_ = raw.Close()
-		return nil, err
-	}
-	_ = raw.SetDeadline(time.Time{})
 
 	c.dials.Add(1)
 	var sess *Session

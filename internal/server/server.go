@@ -141,6 +141,9 @@ func (s *Server) Serve(ctx context.Context) error {
 				return werr
 			}
 		}
+		if vlessSrv != nil && warpSrv != nil {
+			vlessSrv.SetWarpHandler(warpSrv.HandleRealityConn)
+		}
 		txLn := newChanListener(ln.Addr())
 		peekSem := make(chan struct{}, 512)
 		go func() { errs <- s.HTTP.ServeTLS(txLn, "", "") }()

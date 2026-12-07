@@ -390,6 +390,52 @@ func TestSamePortSNIDemuxTxliteAndRealityCoexist(t *testing.T) {
 	if len(gResp) != 0 || time.Since(randStart) > 2*time.Second {
 		t.Fatalf("random binary probe leaked %d bytes or hung (%v)", len(gResp), time.Since(randStart))
 	}
+
+	// 验证 G：TXWarp over REALITY（txwarp:// 携带 rpbk/sni/sid）在同一端口通过 REALITY 握手接入并零额外拨号复用探活
+	wrm, err := client.New(config.Client{
+		Protocol:           "txwarp",
+		ServerName:         realitySNI,
+		ServerIP:           "127.0.0.1",
+		Port:               sharedPort,
+		Token:              tok,
+		Transport:          "warp",
+		WarpPublicKey:      warpPub,
+		RealityPublicKey:   pubB64,
+		RealityShortID:     sid,
+		RealityFingerprint: "chrome",
+		ConnectTimeout:     5,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wrm.Close()
+	wrCtx, wrCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer wrCancel()
+	if err := wrm.EnsureWarpSession(wrCtx); err != nil {
+		t.Fatalf("TXWarp over REALITY EnsureWarpSession failed: %v", err)
+	}
+	wrSt, err := wrm.OpenTCPFast(wrCtx, echoLn.Addr().String())
+	if err != nil {
+		t.Fatalf("TXWarp over REALITY OpenTCPFast failed: %v", err)
+	}
+	defer wrSt.Close()
+	wrMsg := []byte("TXWARP_OVER_REALITY_OK")
+	if _, err := wrSt.Write(wrMsg); err != nil {
+		t.Fatal(err)
+	}
+	wrGot := make([]byte, len(wrMsg))
+	if _, err := io.ReadFull(wrSt, wrGot); err != nil || !bytes.Equal(wrGot, wrMsg) {
+		t.Fatalf("TXWarp over REALITY echo got %q err=%v", wrGot, err)
+	}
+	dialsBefore := wrm.Stats.WarpDials.Load()
+	for i := 0; i < 3; i++ {
+		if _, err := wrm.CheckWarpHealth(wrCtx); err != nil {
+			t.Fatalf("TXWarp over REALITY CheckWarpHealth(%d) failed: %v", i, err)
+		}
+	}
+	if wrm.Stats.WarpDials.Load() != dialsBefore {
+		t.Fatalf("CheckWarpHealth triggered unexpected new dial: %d -> %d", dialsBefore, wrm.Stats.WarpDials.Load())
+	}
 }
 
 // fragmentedWriteConn 将首条 TLS ClientHello 记录（0x16）拆成两条合法的 TLS Handshake 记录分片发送，用于验证防分片绕过嗅探。

@@ -3,8 +3,10 @@ package client
 import (
 	"context"
 	"errors"
+	"net"
 	"time"
 
+	"github.com/674542449/tunnelx-lite/internal/vless"
 	"github.com/674542449/tunnelx-lite/internal/warp"
 )
 
@@ -18,6 +20,26 @@ type PacketTransport interface {
 // IsWarp 报告当前 Mux 是否运行在全新自研二进制多路流 TCP 协议（TXWarp）上。
 func (m *Mux) IsWarp() bool {
 	return m.Config.Transport == "warp" || m.Config.Protocol == "txwarp"
+}
+
+func (m *Mux) warpRealityDialer() func(context.Context) (net.Conn, error) {
+	if m.Config.RealityPublicKey == "" || m.Config.ServerName == "" {
+		return nil
+	}
+	return func(ctx context.Context) (net.Conn, error) {
+		return vless.DialRealityConn(ctx, vless.RealityDialConfig{
+			ServerIP:       m.Config.ServerIP,
+			Port:           m.Config.Port,
+			PublicKey:      m.Config.RealityPublicKey,
+			ShortID:        m.Config.RealityShortID,
+			ServerName:     m.Config.ServerName,
+			Fingerprint:    m.Config.RealityFingerprint,
+			ConnectTimeout: m.Config.Timeout(),
+			LocalAddr:      m.bindAddr,
+			Control:        m.dynamicUplinkControl(),
+			TuneConn:       tuneCarrierTCP,
+		})
+	}
 }
 
 func (m *Mux) warpClient() (*warp.Client, error) {
@@ -38,6 +60,7 @@ func (m *Mux) warpClient() (*warp.Client, error) {
 		ConnectTimeout: m.Config.Timeout(),
 		LocalAddr:      m.bindAddr,
 		Control:        m.dynamicUplinkControl(),
+		RealityDialer:  m.warpRealityDialer(),
 	})
 	if err != nil {
 		return nil, err
@@ -59,7 +82,7 @@ func (m *Mux) EnsureWarpSession(ctx context.Context) error {
 	return err
 }
 
-// ProbeWarp 执行一次独立的 1-RTT 双向认证与加密 Ping 探活，精确测量 RTT 且不干扰现有业务流。
+// ProbeWarp 执行一次独立的握手与加密 Ping 探活，精确测量 RTT 且不干扰现有业务流。
 func (m *Mux) ProbeWarp(ctx context.Context) (time.Duration, error) {
 	wc, err := warp.NewClient(warp.ClientConfig{
 		ServerIP:       m.Config.ServerIP,
@@ -70,12 +93,25 @@ func (m *Mux) ProbeWarp(ctx context.Context) (time.Duration, error) {
 		ConnectTimeout: m.Config.Timeout(),
 		LocalAddr:      m.bindAddr,
 		Control:        m.dynamicUplinkControl(),
+		RealityDialer:  m.warpRealityDialer(),
 	})
 	if err != nil {
 		return 0, err
 	}
 	defer wc.Close()
 	return wc.Probe(ctx)
+}
+
+// CheckWarpHealth 优先复用现有 TXWarp 活跃条带执行 Ping 探活（零新增 TCP/TLS 握手），
+// 仅在连接池为空时建立并保留新条带，避免高频新建短连接握手触发动态黑洞。
+func (m *Mux) CheckWarpHealth(ctx context.Context) (time.Duration, error) {
+	wc, err := m.warpClient()
+	if err != nil {
+		return 0, err
+	}
+	rtt, err := wc.PingOrProbe(ctx)
+	m.Stats.WarpDials.Store(wc.DialCount())
+	return rtt, err
 }
 
 func (m *Mux) openWarpTCP(ctx context.Context, target string, waitAck bool) (*Tunnel, error) {
