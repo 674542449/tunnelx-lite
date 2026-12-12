@@ -7,6 +7,8 @@ data class ServerItem(
     val port: Int,
     val family: String,
     val protocol: String = "txwarp",
+    val dialerProxyId: String = "",
+    val dialerProxyName: String = "",
 )
 
 data class ProbeResultItem(
@@ -30,12 +32,13 @@ data class DirectPresetItem(
 )
 
 data class EngineStatus(
-    val version: String = "v0.9.1",
+    val version: String = "v0.9.2",
     val connected: Boolean = false,
     val connectionState: String = "disconnected",
     val connectionStage: String = "disconnected",
     val nodeId: String = "",
     val nodeName: String = "",
+    val chainNames: List<String> = emptyList(),
     val selectedId: String = "",
     val proxyMode: String = "bypass_cn",
     val directDomains: List<String> = emptyList(),

@@ -24,6 +24,7 @@ func (m *Mux) vlessClient() (*vless.Client, error) {
 	}
 	vc, err := vless.NewClient(vless.ClientConfig{
 		ServerIP:       m.Config.ServerIP,
+		TargetHost:     m.Config.TargetHost,
 		Port:           m.Config.Port,
 		UUID:           m.Config.Token,
 		PublicKey:      m.Config.RealityPublicKey,
@@ -34,6 +35,7 @@ func (m *Mux) vlessClient() (*vless.Client, error) {
 		ConnectTimeout: m.Config.Timeout(),
 		LocalAddr:      m.bindAddr,
 		Control:        m.dynamicUplinkControl(),
+		DialContext:    m.upstreamDialContext(),
 		TuneConn:       tuneCarrierTCP,
 	})
 	if err != nil {
@@ -81,14 +83,16 @@ func (m *Mux) openVLESSTCP(ctx context.Context, target string) (*Tunnel, error) 
 		}
 	}
 	t := &Tunnel{
-		Reader:       conn,
-		Writer:       conn,
-		closeWrite:   closeWriteFn,
-		close:        conn.Close,
-		setDeadline:  conn.SetDeadline,
-		visionDirect: visionDirectFn,
-		transport:    "vless",
-		carrierID:    "vless",
+		Reader:           conn,
+		Writer:           conn,
+		closeWrite:       closeWriteFn,
+		close:            conn.Close,
+		setDeadline:      conn.SetDeadline,
+		setReadDeadline:  conn.SetReadDeadline,
+		setWriteDeadline: conn.SetWriteDeadline,
+		visionDirect:     visionDirectFn,
+		transport:        "vless",
+		carrierID:        "vless",
 	}
 	flowFrom(ctx).openedOn(t)
 	return t, nil

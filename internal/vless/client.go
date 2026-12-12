@@ -36,6 +36,7 @@ func (e *RealityAuthError) Error() string { return e.Msg }
 // RealityDialConfig 配置可复用的标准 REALITY TLS 1.3 握手参数（供 VLESS 与 TXWarp over REALITY 共用）。
 type RealityDialConfig struct {
 	ServerIP       string
+	TargetHost     string
 	Port           int
 	PublicKey      string
 	ShortID        string
@@ -44,12 +45,14 @@ type RealityDialConfig struct {
 	ConnectTimeout time.Duration
 	LocalAddr      net.Addr
 	Control        func(network, address string, c syscall.RawConn) error
+	DialContext    func(ctx context.Context, network, addr string) (net.Conn, error)
 	TuneConn       func(net.Conn)
 }
 
 // ClientConfig 配置标准 VLESS + REALITY + xtls-rprx-vision 纯 TCP 客户端。
 type ClientConfig struct {
 	ServerIP       string
+	TargetHost     string
 	Port           int
 	UUID           string
 	PublicKey      string
@@ -60,6 +63,7 @@ type ClientConfig struct {
 	ConnectTimeout time.Duration
 	LocalAddr      net.Addr
 	Control        func(network, address string, c syscall.RawConn) error
+	DialContext    func(ctx context.Context, network, addr string) (net.Conn, error)
 	TuneConn       func(net.Conn)
 }
 
@@ -101,7 +105,8 @@ func selectClientHelloID(fp string) utls.ClientHelloID {
 
 // NewClient 校验并构造标准 VLESS + REALITY 客户端。
 func NewClient(cfg ClientConfig) (*Client, error) {
-	if strings.TrimSpace(cfg.ServerIP) == "" {
+	hasHost := strings.TrimSpace(cfg.ServerIP) != "" || (cfg.DialContext != nil && strings.TrimSpace(cfg.TargetHost) != "")
+	if !hasHost {
 		return nil, errors.New("vless: server IP is required")
 	}
 	if cfg.Port < 1 || cfg.Port > 65535 {
@@ -150,7 +155,8 @@ func (c *Client) DialCount() int64 { return c.dials.Load() }
 
 // DialRealityConn 校验配置并建立一条完成标准 REALITY 认证握手的 *utls.UConn。
 func DialRealityConn(ctx context.Context, cfg RealityDialConfig) (*utls.UConn, error) {
-	if strings.TrimSpace(cfg.ServerIP) == "" {
+	hasHost := strings.TrimSpace(cfg.ServerIP) != "" || (cfg.DialContext != nil && strings.TrimSpace(cfg.TargetHost) != "")
+	if !hasHost {
 		return nil, errors.New("vless: server IP is required")
 	}
 	if cfg.Port < 1 || cfg.Port > 65535 {
@@ -183,11 +189,13 @@ func DialRealityConn(ctx context.Context, cfg RealityDialConfig) (*utls.UConn, e
 func (c *Client) DialReality(ctx context.Context) (*utls.UConn, error) {
 	uConn, err := dialRealityParsed(ctx, RealityDialConfig{
 		ServerIP:       c.cfg.ServerIP,
+		TargetHost:     c.cfg.TargetHost,
 		Port:           c.cfg.Port,
 		ServerName:     c.cfg.ServerName,
 		ConnectTimeout: c.cfg.ConnectTimeout,
 		LocalAddr:      c.cfg.LocalAddr,
 		Control:        c.cfg.Control,
+		DialContext:    c.cfg.DialContext,
 		TuneConn:       c.cfg.TuneConn,
 	}, c.serverPub, c.shortID, c.helloID)
 	if err != nil {
@@ -209,12 +217,23 @@ func dialRealityParsed(ctx context.Context, cfg RealityDialConfig, serverPub *ec
 		defer cancel()
 	}
 
-	nd := &net.Dialer{
-		LocalAddr: cfg.LocalAddr,
-		KeepAlive: 30 * time.Second,
-		Control:   cfg.Control,
+	host := strings.TrimSpace(cfg.ServerIP)
+	if host == "" {
+		host = strings.TrimSpace(cfg.TargetHost)
 	}
-	raw, err := nd.DialContext(dialCtx, "tcp", net.JoinHostPort(cfg.ServerIP, strconv.Itoa(cfg.Port)))
+	addr := net.JoinHostPort(host, strconv.Itoa(cfg.Port))
+	var raw net.Conn
+	var err error
+	if cfg.DialContext != nil {
+		raw, err = cfg.DialContext(dialCtx, "tcp", addr)
+	} else {
+		nd := &net.Dialer{
+			LocalAddr: cfg.LocalAddr,
+			KeepAlive: 30 * time.Second,
+			Control:   cfg.Control,
+		}
+		raw, err = nd.DialContext(dialCtx, "tcp", addr)
+	}
 	if err != nil {
 		return nil, err
 	}

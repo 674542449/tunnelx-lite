@@ -17,19 +17,22 @@ import (
 
 // Server is one imported share link. Tokens stay inside the DPAPI-protected file.
 type Server struct {
-	ID      string     `json:"id"`
-	Link    share.Link `json:"link"`
-	AddedAt int64      `json:"added_at"`
+	ID            string     `json:"id"`
+	Link          share.Link `json:"link"`
+	DialerProxyID string     `json:"dialer_proxy_id,omitempty"` // 可选前置代理节点 ID（链式代理）
+	AddedAt       int64      `json:"added_at"`
 }
 
 // ServerView is what the UI sees: everything except the secret token.
 type ServerView struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Host     string `json:"host"`
-	Port     int    `json:"port"`
-	Family   string `json:"family"`
-	Protocol string `json:"protocol"` // "txwarp"、"vless"、"hysteria2"、"tuic" 或 "anytls"
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	Host            string `json:"host"`
+	Port            int    `json:"port"`
+	Family          string `json:"family"`
+	Protocol        string `json:"protocol"` // "txwarp"、"vless"、"hysteria2"、"tuic"、"anytls"、"socks5" 或 "http"
+	DialerProxyID   string `json:"dialer_proxy_id,omitempty"`
+	DialerProxyName string `json:"dialer_proxy_name,omitempty"`
 }
 
 const serversFile = "servers.dpapi"
@@ -85,7 +88,7 @@ func (e *Engine) findLocked(id string) *Server {
 	return nil
 }
 
-func view(s Server) ServerView {
+func view(s Server, names map[string]string) ServerView {
 	family := "域名"
 	if addr, err := netip.ParseAddr(s.Link.Host); err == nil {
 		if addr.Unmap().Is4() {
@@ -94,21 +97,34 @@ func view(s Server) ServerView {
 			family = "IPv6"
 		}
 	}
-	return ServerView{ID: s.ID, Name: s.Link.Name, Host: s.Link.Host, Port: s.Link.Port, Family: family, Protocol: s.Link.NormalizedProtocol()}
+	return ServerView{
+		ID:              s.ID,
+		Name:            s.Link.Name,
+		Host:            s.Link.Host,
+		Port:            s.Link.Port,
+		Family:          family,
+		Protocol:        s.Link.NormalizedProtocol(),
+		DialerProxyID:   s.DialerProxyID,
+		DialerProxyName: names[s.DialerProxyID],
+	}
 }
 
 func (e *Engine) Servers() []ServerView {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	names := make(map[string]string, len(e.servers))
+	for _, s := range e.servers {
+		names[s.ID] = s.Link.Name
+	}
 	out := make([]ServerView, 0, len(e.servers))
 	for _, s := range e.servers {
-		out = append(out, view(s))
+		out = append(out, view(s, names))
 	}
 	return out
 }
 
-// Import accepts one or more links separated by whitespace (txwarp://, vless://, hysteria2://, tuic://, or anytls://).
-// A link for a server already in the list (same protocol, host, port, uuid and token) updates its metadata.
+// Import accepts one or more links separated by whitespace (txwarp://, vless://, hysteria2://, tuic://, anytls://, socks5://, or http(s)://).
+// A link for a server already in the list updates its metadata while preserving dialer proxy chaining.
 func (e *Engine) Import(text string) (added int, updated int, err error) {
 	var links []share.Link
 	for _, field := range strings.Fields(text) {
@@ -122,7 +138,7 @@ func (e *Engine) Import(text string) (added int, updated int, err error) {
 		links = append(links, l)
 	}
 	if len(links) == 0 {
-		return 0, 0, errors.New("未识别到有效的 txwarp://、vless://、hysteria2://、tuic:// 或 anytls:// 分享链接，请从服务器管理面板复制完整链接后重试")
+		return 0, 0, errors.New("未识别到有效的 txwarp://、vless://、hysteria2://、tuic://、anytls://、socks5:// 或 http(s):// 分享链接，请核对后重试")
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -130,7 +146,13 @@ func (e *Engine) Import(text string) (added int, updated int, err error) {
 	for _, l := range links {
 		found := false
 		for i := range list {
-			if list[i].Link.NormalizedProtocol() == l.NormalizedProtocol() && list[i].Link.Host == l.Host && list[i].Link.Port == l.Port && list[i].Link.UUID == l.UUID && list[i].Link.Token == l.Token {
+			if list[i].Link.NormalizedProtocol() == l.NormalizedProtocol() &&
+				list[i].Link.Host == l.Host &&
+				list[i].Link.Port == l.Port &&
+				list[i].Link.UUID == l.UUID &&
+				list[i].Link.Username == l.Username &&
+				list[i].Link.TLS == l.TLS &&
+				list[i].Link.Token == l.Token {
 				list[i].Link = l
 				found = true
 				updated++
@@ -175,15 +197,120 @@ func (e *Engine) Rename(id, name string) error {
 	return errors.New("服务器不存在")
 }
 
+func (e *Engine) isInActiveChainLocked(id string) bool {
+	if id == "" || (e.mux == nil && !e.connecting && !e.recovering && e.stopping == 0) {
+		return false
+	}
+	if e.nodeID == id {
+		return true
+	}
+	for _, cid := range e.chainIDs {
+		if cid == id {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveChainLocked 解析节点链路并按 [入口前置, ..., 落地出口] 顺序返回节点列表。
+func (e *Engine) resolveChainLocked(id string) ([]Server, error) {
+	var rev []Server
+	seen := map[string]bool{}
+	curID := id
+	for curID != "" {
+		if seen[curID] {
+			return nil, errors.New("链式代理存在循环引用，请重新设置前置代理")
+		}
+		seen[curID] = true
+		if len(seen) > 4 {
+			return nil, errors.New("链式代理最多支持 4 级跳转")
+		}
+		s := e.findLocked(curID)
+		if s == nil {
+			if len(rev) == 0 {
+				return nil, errors.New("请先选择服务器节点")
+			}
+			return nil, errors.New("链式配置的前置代理节点不存在或已被删除，请重新配置")
+		}
+		rev = append(rev, *s)
+		curID = s.DialerProxyID
+	}
+	chain := make([]Server, len(rev))
+	for i := range rev {
+		chain[i] = rev[len(rev)-1-i]
+	}
+	return chain, nil
+}
+
+// SetDialerProxy 为目标节点绑定或清除前置代理（实现链式代理：前置 -> 落地）。
+func (e *Engine) SetDialerProxy(id, dialerID string) error {
+	dialerID = strings.TrimSpace(dialerID)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	list := append([]Server(nil), e.servers...)
+	targetIdx := -1
+	for i := range list {
+		if list[i].ID == id {
+			targetIdx = i
+			break
+		}
+	}
+	if targetIdx < 0 {
+		return errors.New("服务器不存在")
+	}
+	if e.isInActiveChainLocked(id) || (dialerID != "" && e.isInActiveChainLocked(dialerID)) {
+		return errors.New("请先断开当前连接再修改前置代理")
+	}
+	if dialerID == "" {
+		list[targetIdx].DialerProxyID = ""
+		return e.saveServersLocked(list)
+	}
+	if dialerID == id {
+		return errors.New("不能将节点自身设为前置代理")
+	}
+	if list[targetIdx].Link.IsHy2() || list[targetIdx].Link.IsTUIC() {
+		return errors.New("Hysteria 2 与 TUIC v5 基于 UDP/QUIC，仅可作为前置代理，不支持作为链式落地节点")
+	}
+	if e.findLocked(dialerID) == nil {
+		return errors.New("所选前置代理节点不存在")
+	}
+
+	// 环路与深度校验
+	seen := map[string]bool{id: true}
+	cur := dialerID
+	for cur != "" {
+		if seen[cur] {
+			return errors.New("前置代理设置不能形成循环链路")
+		}
+		seen[cur] = true
+		if len(seen) > 4 {
+			return errors.New("链式代理最多支持 4 级跳转")
+		}
+		s := e.findLocked(cur)
+		if s == nil {
+			return errors.New("所选前置代理链路不完整")
+		}
+		if s.DialerProxyID != "" && (s.Link.IsHy2() || s.Link.IsTUIC()) {
+			return errors.New("UDP/QUIC 节点已绑定前置代理，链式链路无效")
+		}
+		cur = s.DialerProxyID
+	}
+	list[targetIdx].DialerProxyID = dialerID
+	return e.saveServersLocked(list)
+}
+
 func (e *Engine) Remove(id string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.nodeID == id && (e.mux != nil || e.connecting || e.recovering) {
-		return errors.New("请先断开当前服务器连接后再执行删除操作")
+	if e.isInActiveChainLocked(id) {
+		return errors.New("请先断开当前连接后再删除正在使用的节点或前置代理")
 	}
 	list := make([]Server, 0, len(e.servers))
 	for _, s := range e.servers {
 		if s.ID != id {
+			if s.DialerProxyID == id {
+				s.DialerProxyID = ""
+			}
 			list = append(list, s)
 		}
 	}

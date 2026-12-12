@@ -24,6 +24,7 @@ func (m *Mux) anytlsClient() (*anytls.Client, error) {
 	}
 	ac, err := anytls.NewClient(anytls.ClientConfig{
 		ServerIP:       m.Config.ServerIP,
+		TargetHost:     m.Config.TargetHost,
 		Port:           m.Config.Port,
 		Password:       m.Config.Token,
 		ServerName:     m.Config.ServerName,
@@ -31,6 +32,7 @@ func (m *Mux) anytlsClient() (*anytls.Client, error) {
 		Insecure:       m.Config.Insecure,
 		ConnectTimeout: m.Config.Timeout(),
 		Control:        m.dynamicUplinkControl(),
+		DialContext:    m.upstreamDialContext(),
 	})
 	if err != nil {
 		return nil, err
@@ -54,6 +56,7 @@ func (m *Mux) EnsureAnyTLSSession(ctx context.Context) error {
 func (m *Mux) ProbeAnyTLS(ctx context.Context) (time.Duration, error) {
 	ac, err := anytls.NewClient(anytls.ClientConfig{
 		ServerIP:       m.Config.ServerIP,
+		TargetHost:     m.Config.TargetHost,
 		Port:           m.Config.Port,
 		Password:       m.Config.Token,
 		ServerName:     m.Config.ServerName,
@@ -61,6 +64,7 @@ func (m *Mux) ProbeAnyTLS(ctx context.Context) (time.Duration, error) {
 		Insecure:       m.Config.Insecure,
 		ConnectTimeout: m.Config.Timeout(),
 		Control:        m.dynamicUplinkControl(),
+		DialContext:    m.upstreamDialContext(),
 	})
 	if err != nil {
 		return 0, err
@@ -100,10 +104,12 @@ func (m *Mux) openAnyTLSTCP(ctx context.Context, target string) (*Tunnel, error)
 			}
 			return nil
 		},
-		close:       conn.Close,
-		setDeadline: conn.SetDeadline,
-		transport:   "anytls",
-		carrierID:   "anytls",
+		close:            conn.Close,
+		setDeadline:      conn.SetDeadline,
+		setReadDeadline:  conn.SetReadDeadline,
+		setWriteDeadline: conn.SetWriteDeadline,
+		transport:        "anytls",
+		carrierID:        "anytls",
 	}
 	flowFrom(ctx).openedOn(t)
 	return t, nil

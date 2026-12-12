@@ -20,6 +20,7 @@ let logFilter = 'all';
 let logEntries = [];
 let lastTableSignature = '';
 let lastPresetsSignature = '';
+let lastChainQuickSig = '';
 let settingsHydrated = false;
 let lastSavedDomains = '';
 let checkReport = null;
@@ -166,7 +167,7 @@ function renderTable(active) {
     filter,
     on: connected(),
     nodeId: status.node_id || '',
-    servers: shown.map(s => [s.id, s.name, s.host, s.port, s.family, s.protocol || 'txwarp']),
+    servers: shown.map(s => [s.id, s.name, s.host, s.port, s.family, s.protocol || 'txwarp', s.dialer_proxy_id || '', s.dialer_proxy_name || '']),
     probes: shown.map(s => { const p = probes.get(s.id); return p ? [p.busy, p.ms, p.error] : null; }),
   });
   if (sig === lastTableSignature) return;
@@ -190,8 +191,17 @@ function renderTable(active) {
     }
 
     const nameTd = el('td', undefined, 'col-name');
-    nameTd.append(el('span', s.name, 'node-title'));
-    nameTd.title = s.name;
+    const nameWrap = el('div', undefined, 'node-name-cell');
+    nameWrap.append(el('span', s.name, 'node-title'));
+    if (s.dialer_proxy_name) {
+      const chainEl = el('button', '前置: ' + s.dialer_proxy_name + ' →', 'chain-badge');
+      chainEl.type = 'button';
+      chainEl.title = '点击修改链式代理：先经「' + s.dialer_proxy_name + '」转发至当前节点落地';
+      chainEl.onclick = ev => { ev.stopPropagation(); openChainWizard(s.id); };
+      nameWrap.append(chainEl);
+    }
+    nameTd.append(nameWrap);
+    nameTd.title = s.dialer_proxy_name ? (s.name + '（前置：' + s.dialer_proxy_name + '）') : s.name;
 
     const hostTd = el('td', s.host + ':' + s.port, 'col-host mono host-cell');
     hostTd.title = s.host + ':' + s.port;
@@ -203,6 +213,8 @@ function renderTable(active) {
       hysteria2: { pill: 'Hysteria 2', chip: 'HY2', desc: 'Hysteria 2（QUIC / UDP，支持原生 UDP 中继与拥塞控制）' },
       tuic: { pill: 'TUIC v5', chip: 'TUIC', desc: 'TUIC v5（QUIC / UDP，支持原生 UDP 转发与 BBR）' },
       anytls: { pill: 'AnyTLS', chip: 'ANYTLS', desc: 'AnyTLS（轻量抗特征 TLS 1.3 + 填充混淆）' },
+      socks5: { pill: 'SOCKS5', chip: 'SOCKS5', desc: '标准 SOCKS5 代理出站（支持做前置或链式落地）' },
+      http: { pill: 'HTTP', chip: 'HTTP', desc: '标准 HTTP / HTTPS (CONNECT) 代理出站（支持做前置或链式落地）' },
     };
     const proto = protoMeta[s.protocol] ? s.protocol : 'txwarp';
     const meta = protoMeta[proto];
@@ -227,8 +239,17 @@ function renderTable(active) {
 
     const opsTd = el('td', undefined, 'col-ops');
     const ops = el('div', undefined, 'row-ops');
+    const isChained = !!s.dialer_proxy_id;
+    const chainTip = isChained
+      ? ('修改链式代理（当前前置：' + (s.dialer_proxy_name || '已设置') + '）')
+      : (s.protocol === 'hysteria2' || s.protocol === 'tuic')
+      ? '设为前置代理（搭配其他落地节点）'
+      : (s.protocol === 'socks5' || s.protocol === 'http')
+      ? '设为落地节点（搭配前置代理）'
+      : '链式代理设置（前置 → 落地）';
     ops.append(
       makeIconBtn('测试延迟', '', '<polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>', () => probe(s.id)),
+      makeIconBtn(chainTip, isChained ? 'chain-on' : '', '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>', () => command('chain', s.id)),
       makeIconBtn('复制分享链接', '', '<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>', () => command('copy', s.id)),
       makeIconBtn('重命名', '', '<path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/>', () => command('rename', s.id)),
       makeIconBtn('删除', 'danger', '<polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/>', () => command('remove', s.id)),
@@ -251,7 +272,7 @@ function render() {
   const mode = pref.proxy_mode === 'global' ? 'global' : 'bypass_cn';
   const tun = status.tun || {};
 
-  $('brand-version').textContent = status.version || 'v0.9.1';
+  $('brand-version').textContent = status.version || 'v0.9.2';
   $('nav-node-count').textContent = String(servers.length);
   $('header-node-count').textContent = servers.length + ' 个节点';
 
@@ -266,8 +287,63 @@ function render() {
     : on ? '已连接' : '未连接';
 
   const currentNode = servers.find(s => s.id === (on || going ? status.node_id : (selected || active)));
-  $('active-node-name').textContent = currentNode ? currentNode.name : '未选择节点';
-  $('active-node-name').title = currentNode ? currentNode.name + ' (' + currentNode.host + ':' + currentNode.port + ')' : '';
+  const activeChain = Array.isArray(status.chain_names) && status.chain_names.length > 1 ? status.chain_names : null;
+  const chainLabel = (on || going) && activeChain
+    ? activeChain.join(' → ')
+    : currentNode
+    ? (currentNode.dialer_proxy_name ? (currentNode.dialer_proxy_name + ' → ' + currentNode.name) : currentNode.name)
+    : '未选择节点';
+  $('active-node-name').textContent = chainLabel;
+  $('active-node-name').title = currentNode ? (chainLabel + ' (' + currentNode.host + ':' + currentNode.port + ')') : '';
+
+  const hasAnyChain = servers.some(s => !!s.dialer_proxy_id);
+  const chainedFlag = (on || going) ? !!activeChain : !!currentNode?.dialer_proxy_id;
+  const wizardBtn = $('open-chain-wizard');
+  if (wizardBtn) {
+    wizardBtn.classList.toggle('chain-active', chainedFlag || hasAnyChain);
+    wizardBtn.disabled = busy;
+  }
+
+  const quickRow = $('chain-quick-row');
+  if (quickRow) {
+    const curId = currentNode?.id || '';
+    const curDialer = currentNode?.dialer_proxy_id || '';
+    const qSig = JSON.stringify([chainedFlag, curId, curDialer, servers.length, busy, going]);
+    if (qSig !== lastChainQuickSig) {
+      lastChainQuickSig = qSig;
+      const qActions = $('chain-quick-actions');
+      qActions.replaceChildren();
+      if (chainedFlag) {
+        quickRow.hidden = false;
+        quickRow.classList.add('on');
+        $('chain-quick-text').textContent = '链式已开启';
+        const modBtn = el('button', '修改', 'chain-mini-btn');
+        modBtn.type = 'button';
+        modBtn.disabled = busy;
+        modBtn.onclick = () => openChainWizard(curId);
+        const offBtn = el('button', '关闭', 'chain-mini-btn danger');
+        offBtn.type = 'button';
+        offBtn.disabled = busy || going;
+        const targetId = curId || status.node_id || '';
+        offBtn.onclick = () => {
+          if (targetId) task('关闭链式代理', () => applyChain(targetId, '', false));
+        };
+        qActions.append(modBtn, offBtn);
+      } else if (servers.length >= 2 && servers.some(canBeChainLanding)) {
+        quickRow.hidden = false;
+        quickRow.classList.remove('on');
+        $('chain-quick-text').textContent = '前置 → 落地';
+        const mkBtn = el('button', '一键组合链式代理', 'chain-mini-btn');
+        mkBtn.type = 'button';
+        mkBtn.disabled = busy;
+        mkBtn.onclick = () => openChainWizard(curId);
+        qActions.append(mkBtn);
+      } else {
+        quickRow.hidden = true;
+        quickRow.classList.remove('on');
+      }
+    }
+  }
 
   $('connect-label').textContent = on ? '断开连接' : going ? '连接中…' : '开始连接';
   $('connect-btn').classList.toggle('on', on);
@@ -283,19 +359,21 @@ function render() {
     hysteria2: { chip: 'HY2', desc: 'Hysteria 2（QUIC / UDP，支持原生 UDP 中继）' },
     tuic: { chip: 'TUIC', desc: 'TUIC v5（QUIC / UDP，支持原生 UDP 转发）' },
     anytls: { chip: 'ANYTLS', desc: 'AnyTLS（轻量抗特征 TLS 1.3 + 填充混淆）' },
+    socks5: { chip: 'SOCKS5', desc: 'SOCKS5 代理出站' },
+    http: { chip: 'HTTP', desc: 'HTTP / HTTPS CONNECT 代理出站' },
   };
   if (on) {
     const actual = protoChipMeta[status.transport] ? status.transport : 'txwarp';
     const meta = protoChipMeta[actual];
-    chip.textContent = meta.chip;
+    chip.textContent = chainedFlag ? ('链式·' + meta.chip) : meta.chip;
     chip.className = 'transport-chip ' + actual;
-    chip.title = '当前传输协议：' + meta.desc;
+    chip.title = (chainedFlag ? '链式代理出站：' + chainLabel + ' · ' : '当前传输协议：') + meta.desc;
   } else {
     const nodeProto = (currentNode && protoChipMeta[currentNode.protocol]) ? currentNode.protocol : 'txwarp';
     const meta = protoChipMeta[nodeProto];
-    chip.textContent = meta.chip;
+    chip.textContent = chainedFlag ? ('链式·' + meta.chip) : meta.chip;
     chip.className = 'transport-chip ' + nodeProto;
-    chip.title = '所选节点协议：' + meta.desc;
+    chip.title = (chainedFlag ? '链式路径：' + chainLabel + ' · ' : '所选节点协议：') + meta.desc;
   }
 
   // Orthogonal routing mode segmented control (hot-switchable while connected!)
@@ -821,29 +899,62 @@ if (window.runtime?.EventsOn) {
   window.runtime.EventsOn('txlite:confirm-close', openCloseConfirmDialog);
 }
 
-function dialog(title, nodes, onOk, okText = '确定', destructive = false) {
+function dialog(title, nodes, onOk, okText = '确定', destructive = false, extraBtns = []) {
   $('dialog-title').textContent = title;
   $('dialog-body').replaceChildren(...nodes);
   $('dialog-error').textContent = '';
   $('dialog-ok').textContent = okText;
   $('dialog-ok').hidden = !onOk;
   $('dialog-cancel').textContent = onOk ? '取消' : '关闭';
+
+  const leftBox = $('dialog-actions-left');
+  const rightBox = $('dialog-actions-right');
+  leftBox?.replaceChildren();
+  for (const old of rightBox?.querySelectorAll('.dialog-extra-btn') || []) old.remove();
+
+  const extraNodes = [];
+  const setModalBusy = on => {
+    $('dialog-ok').disabled = on;
+    for (const b of extraNodes) b.disabled = on;
+  };
+  for (const cfg of extraBtns || []) {
+    const btn = el('button', cfg.text, 'btn dialog-extra-btn' + (cfg.cls ? ' ' + cfg.cls : ''));
+    btn.type = 'button';
+    if (cfg.id) btn.id = cfg.id;
+    if (cfg.hidden) btn.hidden = true;
+    btn.onclick = async () => {
+      $('dialog-error').textContent = '';
+      setModalBusy(true);
+      try {
+        await cfg.onClick();
+        dlg.close('ok');
+      } catch (e) {
+        $('dialog-error').textContent = errText(e);
+      } finally {
+        setModalBusy(false);
+      }
+    };
+    extraNodes.push(btn);
+    if (cfg.side === 'left' && leftBox) leftBox.append(btn);
+    else if (rightBox) rightBox.insertBefore(btn, $('dialog-ok'));
+  }
+
   $('dialog-form').onsubmit = async ev => {
     ev.preventDefault();
     if (!onOk) { dlg.close(); return; }
-    $('dialog-ok').disabled = true;
+    setModalBusy(true);
     try {
       await onOk();
       dlg.close('ok');
     } catch (e) {
       $('dialog-error').textContent = errText(e);
     } finally {
-      $('dialog-ok').disabled = false;
+      setModalBusy(false);
     }
   };
   dlg.showModal();
   if (destructive) $('dialog-cancel').focus();
-  else dlg.querySelector('textarea, input')?.focus();
+  else dlg.querySelector('textarea, input, select')?.focus();
 }
 $('dialog-cancel').onclick = () => dlg.close('cancel');
 $('dialog-x').onclick = () => dlg.close('cancel');
@@ -865,6 +976,283 @@ function openMenu(id, x, y) {
 }
 function closeMenu() { $('menu').hidden = true; }
 
+function canBeChainLanding(s) {
+  return !!s && s.protocol !== 'hysteria2' && s.protocol !== 'tuic';
+}
+
+function isProxyExitProto(s) {
+  return !!s && (s.protocol === 'socks5' || s.protocol === 'http');
+}
+
+function protoLabelShort(proto) {
+  const m = { txwarp: 'TXWarp', vless: 'REALITY', hysteria2: 'Hysteria 2', tuic: 'TUIC v5', anytls: 'AnyTLS', socks5: 'SOCKS5', http: 'HTTP' };
+  return m[proto] || proto.toUpperCase();
+}
+
+function wouldChainCycle(landingId, frontId) {
+  if (!landingId || !frontId) return false;
+  const seen = new Set([landingId]);
+  let cur = frontId;
+  while (cur) {
+    if (seen.has(cur)) return true;
+    seen.add(cur);
+    if (seen.size > 4) return true;
+    cur = servers.find(v => v.id === cur)?.dialer_proxy_id || '';
+  }
+  return false;
+}
+
+function pickBestFront(excludeId) {
+  return servers.find(v => v.id !== excludeId && !isProxyExitProto(v) && probes.get(v.id)?.ms !== undefined)
+    || servers.find(v => v.id !== excludeId && !isProxyExitProto(v))
+    || servers.find(v => v.id !== excludeId)
+    || null;
+}
+
+function pickChainDefaults(hintId) {
+  const hint = hintId ? servers.find(v => v.id === hintId) : null;
+  if (hint) {
+    if (!canBeChainLanding(hint)) {
+      const landing = servers.find(v => v.id !== hint.id && canBeChainLanding(v) && isProxyExitProto(v) && !wouldChainCycle(v.id, hint.id))
+        || servers.find(v => v.id !== hint.id && canBeChainLanding(v) && !wouldChainCycle(v.id, hint.id));
+      return { frontId: hint.id, landingId: landing?.id || '' };
+    }
+    const existingFront = hint.dialer_proxy_id && servers.some(v => v.id === hint.dialer_proxy_id) ? hint.dialer_proxy_id : '';
+    const frontId = existingFront || pickBestFront(hint.id)?.id || '';
+    return { frontId, landingId: hint.id };
+  }
+  const active = servers.find(v => v.id === (status.node_id || selected || status.preferences?.selected_id));
+  if (active && active.dialer_proxy_id && canBeChainLanding(active)) {
+    return { frontId: active.dialer_proxy_id, landingId: active.id };
+  }
+  const chained = servers.find(v => v.dialer_proxy_id && canBeChainLanding(v));
+  if (chained) {
+    return { frontId: chained.dialer_proxy_id, landingId: chained.id };
+  }
+  const exitNode = servers.find(v => isProxyExitProto(v) && canBeChainLanding(v));
+  if (exitNode) {
+    return { frontId: pickBestFront(exitNode.id)?.id || '', landingId: exitNode.id };
+  }
+  const front = servers[0];
+  const landing = servers.find(v => v.id !== front?.id && canBeChainLanding(v));
+  return { frontId: front?.id || '', landingId: landing?.id || '' };
+}
+
+function activeChainIncludes(nodeId) {
+  if (!nodeId || !status.node_id) return false;
+  const seen = new Set();
+  let cur = status.node_id;
+  while (cur && !seen.has(cur)) {
+    if (cur === nodeId) return true;
+    seen.add(cur);
+    cur = servers.find(v => v.id === cur)?.dialer_proxy_id || '';
+  }
+  return false;
+}
+
+async function applyChain(landingId, frontId, connectNow) {
+  const wasBusy = busy;
+  if (!wasBusy) {
+    busy = true;
+    render();
+  }
+  try {
+    if (connecting()) {
+      try { await bridge().CancelConnect(); } catch {}
+      for (let i = 0; i < 30; i++) {
+        await new Promise(r => setTimeout(r, 50));
+        try {
+          status = await bridge().Status();
+          if (!connecting()) break;
+        } catch {
+          break;
+        }
+      }
+    }
+    if (connected() && (connectNow || activeChainIncludes(landingId) || (frontId && activeChainIncludes(frontId)))) {
+      await bridge().Disconnect();
+    }
+    await bridge().SetDialerProxy(landingId, frontId);
+    probes.delete(landingId);
+    await refresh();
+    const landingObj = servers.find(v => v.id === landingId);
+    const frontObj = servers.find(v => v.id === frontId);
+    if (!frontId) {
+      const msg = '已关闭「' + (landingObj?.name || '当前节点') + '」的链式代理';
+      log(msg, 'ok');
+      toast(msg, 'ok');
+      return;
+    }
+    if (connectNow) {
+      selected = landingId;
+      await connectTo(landingId);
+      log('链式已启用并连接：' + (frontObj?.name || '前置') + ' → ' + (landingObj?.name || '落地'), 'ok');
+    } else {
+      const msg = '链式已保存：' + (frontObj?.name || '前置') + ' → ' + (landingObj?.name || '落地');
+      log(msg, 'ok');
+      toast(msg, 'ok');
+    }
+  } finally {
+    if (!wasBusy) busy = false;
+    await refresh();
+  }
+}
+
+function openChainWizard(hintId = '') {
+  const landingPool = servers.filter(canBeChainLanding);
+  if (servers.length < 2 || landingPool.length === 0) {
+    const desc = servers.length < 2
+      ? '链式代理需要至少 2 个节点：先经「① 前置节点」中转，再由「② 落地节点（如 SOCKS5 / HTTP）」访问网站。请先添加节点。'
+      : '当前列表仅有 Hysteria 2 / TUIC 节点（它们仅可作为前置代理），请再添加 1 个 SOCKS5、HTTP、TXWarp、REALITY 或 AnyTLS 节点作为落地出口。';
+    return dialog('链式代理配置', [el('p', desc, 'note')], () => {
+      setTimeout(openManualImport, 0);
+    }, '去添加节点');
+  }
+
+  const defaults = pickChainDefaults(hintId);
+
+  const flowCard = el('div', undefined, 'chain-flow-card');
+  const track = el('div', undefined, 'chain-flow-track');
+
+  const localBox = el('div', undefined, 'chain-flow-node local');
+  localBox.append(el('span', '起点', 'chain-flow-role'), el('span', '本机', 'chain-flow-name'));
+
+  const frontBox = el('div', undefined, 'chain-flow-node');
+  const frontRole = el('span', '① 前置（中转）', 'chain-flow-role');
+  const frontName = el('span', '—', 'chain-flow-name');
+  frontBox.append(frontRole, frontName);
+
+  const landingBox = el('div', undefined, 'chain-flow-node landing');
+  const landingRole = el('span', '② 落地（出口 IP）', 'chain-flow-role');
+  const landingName = el('span', '—', 'chain-flow-name');
+  landingBox.append(landingRole, landingName);
+
+  track.append(localBox, el('span', '→', 'chain-flow-arrow'), frontBox, el('span', '→', 'chain-flow-arrow'), landingBox);
+  const tip = el('p', undefined, 'chain-flow-tip');
+  tip.innerHTML = '说明：网站最终看到的是 <strong>② 落地节点</strong> 的 IP，先选①再选②保存即可。';
+  flowCard.append(track, tip);
+
+  const step1 = el('div', undefined, 'chain-step-card');
+  const frontLbl = el('label', '① 选择前置节点（负责连出去）');
+  frontLbl.htmlFor = 'chain-front-select';
+  const frontSel = el('select');
+  frontSel.id = 'chain-front-select';
+  frontSel.name = 'front_id';
+  frontSel.setAttribute('aria-describedby', 'chain-wizard-help');
+  step1.append(frontLbl, frontSel, el('p', '任何协议都能做前置（常用 TXWarp / REALITY / Hysteria 2 等中转）。', 'chain-step-sub'));
+
+  const step2 = el('div', undefined, 'chain-step-card');
+  const step2Head = el('div', undefined, 'chain-swap-row');
+  const landingLbl = el('label', '② 选择落地节点（最终访问网站）');
+  landingLbl.htmlFor = 'chain-landing-select';
+  const swapBtn = el('button', '互换前置与落地', 'chain-mini-btn');
+  swapBtn.type = 'button';
+  swapBtn.title = '对调当前选择的前置节点与落地节点';
+  step2Head.append(landingLbl, swapBtn);
+  const landingSel = el('select');
+  landingSel.id = 'chain-landing-select';
+  landingSel.name = 'landing_id';
+  landingSel.setAttribute('aria-describedby', 'chain-wizard-help');
+  step2.append(step2Head, landingSel, el('p', '推荐将 SOCKS5 / HTTP 作为落地，也可选择其他 TCP 节点。', 'chain-step-sub'));
+
+  const help = el('p', '已自动隐藏不可落地的协议（Hysteria 2 / TUIC）及会形成环路的选项；如当前正在连接，保存时会自动平滑切换。', 'note');
+  help.id = 'chain-wizard-help';
+
+  let curFront = defaults.frontId;
+  let curLanding = defaults.landingId;
+
+  const syncWizard = changed => {
+    const validLandings = servers.filter(canBeChainLanding);
+    if (!validLandings.some(v => v.id === curLanding)) {
+      curLanding = validLandings[0]?.id || '';
+    }
+    landingSel.replaceChildren();
+    for (const cand of validLandings) {
+      const rec = isProxyExitProto(cand) ? ' · 推荐落地' : '';
+      const opt = el('option', cand.name + ' (' + protoLabelShort(cand.protocol) + rec + ')');
+      opt.value = cand.id;
+      landingSel.append(opt);
+    }
+    landingSel.value = curLanding;
+
+    const validFronts = servers.filter(v => v.id !== curLanding && !wouldChainCycle(curLanding, v.id));
+    if (!validFronts.some(v => v.id === curFront)) {
+      const landingObj = servers.find(v => v.id === curLanding);
+      const savedFront = landingObj?.dialer_proxy_id && validFronts.some(v => v.id === landingObj.dialer_proxy_id) ? landingObj.dialer_proxy_id : '';
+      curFront = savedFront || validFronts.find(v => !isProxyExitProto(v))?.id || validFronts[0]?.id || '';
+    }
+    frontSel.replaceChildren();
+    for (const cand of validFronts) {
+      const opt = el('option', cand.name + ' (' + protoLabelShort(cand.protocol) + ')');
+      opt.value = cand.id;
+      frontSel.append(opt);
+    }
+    frontSel.value = curFront;
+
+    const fObj = servers.find(v => v.id === curFront);
+    const lObj = servers.find(v => v.id === curLanding);
+    frontName.textContent = fObj ? (fObj.name + ' · ' + protoLabelShort(fObj.protocol)) : '未选择';
+    landingName.textContent = lObj ? (lObj.name + ' · ' + protoLabelShort(lObj.protocol)) : '未选择';
+    swapBtn.disabled = !fObj || !lObj || !canBeChainLanding(fObj) || fObj.id === lObj.id || wouldChainCycle(fObj.id, lObj.id);
+
+    const clearBtn = $('chain-clear-btn');
+    if (clearBtn) {
+      clearBtn.hidden = !(lObj && lObj.dialer_proxy_id);
+    }
+    if (changed) $('dialog-error').textContent = '';
+  };
+
+  frontSel.onchange = () => {
+    curFront = frontSel.value;
+    syncWizard(true);
+  };
+  landingSel.onchange = () => {
+    curLanding = landingSel.value;
+    const lObj = servers.find(v => v.id === curLanding);
+    if (lObj?.dialer_proxy_id) curFront = lObj.dialer_proxy_id;
+    syncWizard(true);
+  };
+  swapBtn.onclick = () => {
+    const oldFront = curFront;
+    curFront = curLanding;
+    curLanding = oldFront;
+    syncWizard(true);
+  };
+
+  const initLanding = servers.find(v => v.id === curLanding);
+  const extraBtns = [
+    {
+      id: 'chain-clear-btn',
+      text: '关闭链式',
+      cls: 'btn-danger',
+      side: 'left',
+      hidden: !(initLanding && initLanding.dialer_proxy_id),
+      onClick: () => applyChain(curLanding, '', false),
+    },
+    {
+      text: '仅保存',
+      side: 'right',
+      onClick: async () => {
+        if (!curFront || !curLanding) throw Error('请先选好前置节点和落地节点');
+        await applyChain(curLanding, curFront, false);
+      },
+    },
+  ];
+
+  dialog(
+    '链式代理设置（两步搞定）',
+    [flowCard, step1, step2, help],
+    async () => {
+      if (!curFront || !curLanding) throw Error('请先选好前置节点和落地节点');
+      await applyChain(curLanding, curFront, true);
+    },
+    '保存并连接',
+    false,
+    extraBtns,
+  );
+  syncWizard(false);
+}
+
 async function command(cmd, id) {
   const s = servers.find(v => v.id === id);
   if (!s) return;
@@ -879,6 +1267,9 @@ async function command(cmd, id) {
     }
     selected = id;
     return task('连接', () => connectTo(id));
+  }
+  if (cmd === 'chain') {
+    return openChainWizard(id);
   }
   if (cmd === 'probe') return probe(id);
   if (cmd === 'copy') {
@@ -918,8 +1309,8 @@ async function command(cmd, id) {
 
 function openManualImport() {
   const t = el('textarea');
-  t.placeholder = 'txwarp://…、vless://…、hysteria2://…、tuic://… 或 anytls://…\n可一次粘贴多个链接，每行一个';
-  dialog('添加分享链接', [field('分享链接', t)], () => importText(t.value), '导入');
+  t.placeholder = 'txwarp://…、vless://…、hysteria2://…、tuic://…、anytls://… 或：\nsocks5://账号:密码@IP:端口#我的落地\nhttp://IP:端口#HTTP代理\n可一次粘贴多个链接，每行一个';
+  dialog('添加分享 / 代理链接', [field('分享或代理链接', t)], () => importText(t.value), '导入');
 }
 
 // Event bindings
@@ -1003,6 +1394,7 @@ $('import-clipboard').onclick = () => task('导入', () => importText());
 $('empty-paste').onclick = () => task('导入', () => importText());
 $('import-manual').onclick = openManualImport;
 $('empty-manual').onclick = openManualImport;
+$('open-chain-wizard').onclick = () => openChainWizard('');
 
 $('probe-all').onclick = async () => {
   if (probeAllBusy || !servers.length) return;
@@ -1170,6 +1562,6 @@ document.addEventListener('keydown', e => {
 });
 
 applyTheme(getStoredTheme());
-log('客户端已就绪。请从服务器管理面板复制 txwarp://、vless://、hysteria2://、tuic:// 或 anytls:// 分享链接，按 Ctrl+V 完成导入。');
+log('客户端已就绪。支持导入 txwarp://、vless://、hysteria2://、tuic://、anytls://、socks5:// 及 http(s):// 链接；可右键节点配置前置链式代理。');
 refresh();
 setInterval(() => { if (!busy) refresh(); }, 1000);

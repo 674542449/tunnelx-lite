@@ -106,10 +106,12 @@ func (m *Mux) openHy2TCP(ctx context.Context, target string) (*Tunnel, error) {
 			}
 			return nil
 		},
-		close:       conn.Close,
-		setDeadline: conn.SetDeadline,
-		transport:   "hysteria2",
-		carrierID:   "hysteria2",
+		close:            conn.Close,
+		setDeadline:      conn.SetDeadline,
+		setReadDeadline:  conn.SetReadDeadline,
+		setWriteDeadline: conn.SetWriteDeadline,
+		transport:        "hysteria2",
+		carrierID:        "hysteria2",
 	}
 	flowFrom(ctx).openedOn(t)
 	return t, nil

@@ -17,6 +17,7 @@ import (
 	"github.com/674542449/tunnelx-lite/internal/config"
 	"github.com/674542449/tunnelx-lite/internal/diagnostics"
 	"github.com/674542449/tunnelx-lite/internal/hy2"
+	"github.com/674542449/tunnelx-lite/internal/proxyclient"
 	"github.com/674542449/tunnelx-lite/internal/tuic"
 	"github.com/674542449/tunnelx-lite/internal/vless"
 	"github.com/674542449/tunnelx-lite/internal/warp"
@@ -38,6 +39,10 @@ type Stats struct {
 	TUICDials     atomic.Int64
 	AnyTLSStreams atomic.Int64
 	AnyTLSDials   atomic.Int64
+	SOCKS5Streams atomic.Int64
+	SOCKS5Dials   atomic.Int64
+	HTTPStreams   atomic.Int64
+	HTTPDials     atomic.Int64
 }
 
 type Mux struct {
@@ -53,6 +58,11 @@ type Mux struct {
 	tuic       *tuic.Client
 	anytlsMu   sync.Mutex
 	anytls     *anytls.Client
+	socks5Mu   sync.Mutex
+	socks5     *proxyclient.SOCKS5Client
+	httpMu     sync.Mutex
+	httpc      *proxyclient.HTTPClient
+	upstream   atomic.Pointer[Mux]
 	closed     atomic.Bool
 	Stats      Stats
 	recorder   atomic.Pointer[diagnostics.Logger]
@@ -64,8 +74,42 @@ type Mux struct {
 	uplinkIfV6 atomic.Uint32
 }
 
-// SetUplinkInterface 在 TUN 模式下将出站拨号绑定到物理网卡，防止回环抓包。
+// SetUpstream 设置前置代理 Mux（用于链式代理：前置代理先拨号至当前节点的 Server:Port）。
+func (m *Mux) SetUpstream(front *Mux) {
+	m.upstream.Store(front)
+}
+
+// Upstream 返回当前节点绑定的前置代理 Mux（未设置链式时为 nil）。
+func (m *Mux) Upstream() *Mux {
+	return m.upstream.Load()
+}
+
+type noFlowContext struct {
+	context.Context
+}
+
+func (c noFlowContext) Value(key any) any {
+	if _, ok := key.(flowKey); ok {
+		return nil
+	}
+	return c.Context.Value(key)
+}
+
+func (m *Mux) upstreamDialContext() func(ctx context.Context, network, addr string) (net.Conn, error) {
+	front := m.Upstream()
+	if front == nil {
+		return nil
+	}
+	return func(ctx context.Context, _, addr string) (net.Conn, error) {
+		return front.DialConn(noFlowContext{ctx}, addr)
+	}
+}
+
+// SetUplinkInterface 在 TUN 模式下将出站拨号绑定到物理网卡，防止回环抓包；链式场景递归下发至入口节点。
 func (m *Mux) SetUplinkInterface(ifV4, ifV6 uint32) {
+	if front := m.Upstream(); front != nil {
+		front.SetUplinkInterface(ifV4, ifV6)
+	}
 	prevV4 := m.uplinkIfV4.Swap(ifV4)
 	prevV6 := m.uplinkIfV6.Swap(ifV6)
 	if (ifV4 != prevV4 || ifV6 != prevV6) && (ifV4 != 0 || ifV6 != 0) {
@@ -84,6 +128,9 @@ func (m *Mux) dynamicUplinkControl() func(network, address string, c syscall.Raw
 
 // ResetCarriers 在物理网络切换（如 Wi-Fi <-> 5G）后立即重置所有活跃底层会话，以便按新网卡重建。
 func (m *Mux) ResetCarriers() {
+	if front := m.Upstream(); front != nil {
+		front.ResetCarriers()
+	}
 	m.resetWarpCarriers()
 	m.resetHy2Carriers()
 	m.resetTUICCarriers()
@@ -110,6 +157,10 @@ func (m *Mux) Mode() string {
 		return "tuic"
 	case m.IsAnyTLS():
 		return "anytls"
+	case m.IsSOCKS5():
+		return "socks5"
+	case m.IsHTTP():
+		return "http"
 	default:
 		return m.Config.Protocol
 	}
@@ -118,11 +169,19 @@ func (m *Mux) Mode() string {
 // ActiveTransport 返回供状态栏、日志与诊断报告使用的当前活跃传输协议名称。
 func (m *Mux) ActiveTransport() string { return m.Mode() }
 
-// SupportsUDP 报告当前节点协议是否支持原生 UDP 中继转发（Hysteria 2 与 TUIC v5）。
-func (m *Mux) SupportsUDP() bool { return m.IsHy2() || m.IsTUIC() }
+// SupportsUDP 报告当前节点协议是否支持原生全锥形 UDP 中继转发（非链式下的 Hysteria 2 与 TUIC v5）。
+func (m *Mux) SupportsUDP() bool {
+	if m.Upstream() != nil {
+		return false
+	}
+	return m.IsHy2() || m.IsTUIC()
+}
 
-// Prewarm 在后台预先建立 TXWarp 备用条带，降低首包建流延迟（Hy2/TUIC/AnyTLS 已在建连验证阶段预热单会话）。
+// Prewarm 在后台预先建立 TXWarp 备用条带，降低首包建流延迟；链式场景先预热前置节点。
 func (m *Mux) Prewarm() {
+	if front := m.Upstream(); front != nil {
+		front.Prewarm()
+	}
 	if !m.prewarmed.CompareAndSwap(false, true) {
 		return
 	}
@@ -146,6 +205,10 @@ func (m *Mux) Probe(ctx context.Context) (time.Duration, error) {
 		return m.ProbeTUIC(ctx)
 	case m.IsAnyTLS():
 		return m.ProbeAnyTLS(ctx)
+	case m.IsSOCKS5():
+		return m.ProbeSOCKS5(ctx)
+	case m.IsHTTP():
+		return m.ProbeHTTP(ctx)
 	default:
 		return 0, errors.New("unsupported transport protocol")
 	}
@@ -164,6 +227,10 @@ func (m *Mux) CheckHealth(ctx context.Context) (time.Duration, error) {
 		return m.CheckTUICHealth(ctx)
 	case m.IsAnyTLS():
 		return m.CheckAnyTLSHealth(ctx)
+	case m.IsSOCKS5():
+		return m.ProbeSOCKS5(ctx)
+	case m.IsHTTP():
+		return m.ProbeHTTP(ctx)
 	default:
 		return 0, errors.New("unsupported transport protocol")
 	}
@@ -185,12 +252,14 @@ func securityError(e error) bool {
 type Tunnel struct {
 	io.Reader
 	io.Writer
-	closeWrite   func() error
-	close        func() error
-	setDeadline  func(time.Time) error
-	visionDirect func() bool
-	transport    string
-	carrierID    string
+	closeWrite       func() error
+	close            func() error
+	setDeadline      func(time.Time) error
+	setReadDeadline  func(time.Time) error
+	setWriteDeadline func(time.Time) error
+	visionDirect     func() bool
+	transport        string
+	carrierID        string
 }
 
 func (t *Tunnel) CloseWrite() error { return t.closeWrite() }
@@ -200,6 +269,40 @@ func (t *Tunnel) SetDeadline(v time.Time) error {
 		return t.setDeadline(v)
 	}
 	return nil
+}
+func (t *Tunnel) SetReadDeadline(v time.Time) error {
+	if t.setReadDeadline != nil {
+		return t.setReadDeadline(v)
+	}
+	return t.SetDeadline(v)
+}
+func (t *Tunnel) SetWriteDeadline(v time.Time) error {
+	if t.setWriteDeadline != nil {
+		return t.setWriteDeadline(v)
+	}
+	return t.SetDeadline(v)
+}
+
+type tunnelNetConn struct {
+	*Tunnel
+	remote net.Addr
+}
+
+func (c *tunnelNetConn) LocalAddr() net.Addr  { return &net.TCPAddr{} }
+func (c *tunnelNetConn) RemoteAddr() net.Addr { return c.remote }
+
+type stringAddr string
+
+func (a stringAddr) Network() string { return "tcp" }
+func (a stringAddr) String() string  { return string(a) }
+
+// DialConn 打开经当前 Mux 转发的 TCP 隧道并包装为标准 net.Conn（供链式下游协议直接作为拨号通道使用）。
+func (m *Mux) DialConn(ctx context.Context, target string) (net.Conn, error) {
+	t, err := m.OpenTCP(ctx, target)
+	if err != nil {
+		return nil, err
+	}
+	return &tunnelNetConn{Tunnel: t, remote: stringAddr(target)}, nil
 }
 func (t *Tunnel) Transport() string { return t.transport }
 
@@ -248,6 +351,10 @@ func (m *Mux) openTCPByProtocol(ctx context.Context, target string, waitAck bool
 		t, err = m.openTUICTCP(ctx, target)
 	case m.IsAnyTLS():
 		t, err = m.openAnyTLSTCP(ctx, target)
+	case m.IsSOCKS5():
+		t, err = m.openSOCKS5TCP(ctx, target)
+	case m.IsHTTP():
+		t, err = m.openHTTPTCP(ctx, target)
 	default:
 		err = errors.New("unsupported transport protocol")
 	}
@@ -296,5 +403,10 @@ func (m *Mux) Close() error {
 	m.closeHy2()
 	m.closeTUIC()
 	m.closeAnyTLS()
+	m.closeSOCKS5()
+	m.closeHTTP()
+	if front := m.Upstream(); front != nil {
+		_ = front.Close()
+	}
 	return nil
 }

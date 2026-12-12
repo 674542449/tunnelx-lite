@@ -161,6 +161,19 @@ func (s *Service) Call(action string, payload []byte) (resp []byte) {
 		}
 		return okJSON(true)
 
+	case "set_dialer_proxy":
+		var req struct {
+			ID       string `json:"id"`
+			DialerID string `json:"dialer_id"`
+		}
+		if err := decodePayload(payload, &req); err != nil {
+			return errJSON(err)
+		}
+		if err := eng.SetDialerProxy(req.ID, req.DialerID); err != nil {
+			return errJSON(err)
+		}
+		return okJSON(true)
+
 	case "share_link":
 		var req struct {
 			ID string `json:"id"`

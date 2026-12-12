@@ -378,6 +378,47 @@ private fun TxliteRootApp(
                                 .onFailure { showMessage(it.message ?: "删除失败") }
                         }
                     },
+                    onApplyChain = { landingId, frontId, connectNow ->
+                        scope.launch {
+                            busy = true
+                            try {
+                                val involvesActive = status.nodeId == landingId ||
+                                    (frontId.isNotEmpty() && status.nodeId == frontId) ||
+                                    servers.any {
+                                        it.id == status.nodeId &&
+                                            (it.dialerProxyId == landingId || (frontId.isNotEmpty() && it.dialerProxyId == frontId))
+                                    }
+                                val isLive = vpnEvent.running || vpnEvent.connecting || status.connected || status.connectionState == "connecting"
+                                if (isLive && (connectNow || involvesActive)) {
+                                    onStopVpn()
+                                    for (i in 0 until 20) {
+                                        delay(150L)
+                                        val st = withContext(Dispatchers.IO) { runCatching { CoreBridge.status() }.getOrNull() }
+                                        if (st != null && !st.connected && st.connectionState != "connecting") {
+                                            break
+                                        }
+                                    }
+                                }
+                                withContext(Dispatchers.IO) { CoreBridge.setDialerProxy(landingId, frontId) }
+                                probes = probes - landingId
+                                refreshState()
+                                if (frontId.isEmpty()) {
+                                    showMessage("已关闭链式代理")
+                                } else if (connectNow) {
+                                    selectedId = landingId
+                                    withContext(Dispatchers.IO) { runCatching { CoreBridge.selectServer(landingId) } }
+                                    onStartVpn(landingId)
+                                    showMessage("链式代理已保存并开始连接")
+                                } else {
+                                    showMessage("链式代理已保存")
+                                }
+                            } catch (e: Throwable) {
+                                showMessage(e.message ?: "设置链式代理失败")
+                            } finally {
+                                busy = false
+                            }
+                        }
+                    },
                 )
 
                 1 -> CheckScreen(

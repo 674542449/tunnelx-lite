@@ -32,6 +32,7 @@ type warpDial struct {
 // ClientConfig 配置 TXWarp 客户端多条带自适应连接池。
 type ClientConfig struct {
 	ServerIP       string
+	TargetHost     string
 	Port           int
 	Token          string
 	PublicKey      string // 服务端静态 X25519 公钥（base64url，未启用 RealityDialer 时必填）
@@ -39,6 +40,7 @@ type ClientConfig struct {
 	ConnectTimeout time.Duration
 	LocalAddr      net.Addr
 	Control        func(network, address string, c syscall.RawConn) error
+	DialContext    func(ctx context.Context, network, addr string) (net.Conn, error)
 	RealityDialer  func(ctx context.Context) (net.Conn, error)
 }
 
@@ -82,7 +84,8 @@ func warpDialBackoff(streak int) time.Duration {
 }
 
 func NewClient(cfg ClientConfig) (*Client, error) {
-	if cfg.ServerIP == "" || cfg.Port < 1 || cfg.Port > 65535 || cfg.Token == "" {
+	hasHost := cfg.ServerIP != "" || (cfg.DialContext != nil && cfg.TargetHost != "")
+	if !hasHost || cfg.Port < 1 || cfg.Port > 65535 || cfg.Token == "" {
 		return nil, errors.New("invalid TXWarp client endpoint or token")
 	}
 	var pub *ecdh.PublicKey
@@ -541,14 +544,22 @@ func (c *Client) dialSessionOnce(ctx context.Context) (*Session, error) {
 		}
 		_ = raw.SetDeadline(time.Time{})
 	} else {
-		addr := net.JoinHostPort(c.cfg.ServerIP, strconv.Itoa(c.cfg.Port))
-		nd := &net.Dialer{
-			Timeout:   c.cfg.ConnectTimeout,
-			KeepAlive: 30 * time.Second,
-			LocalAddr: c.cfg.LocalAddr,
-			Control:   c.cfg.Control,
+		host := c.cfg.ServerIP
+		if host == "" {
+			host = c.cfg.TargetHost
 		}
-		raw, err = nd.DialContext(ctx, "tcp", addr)
+		addr := net.JoinHostPort(host, strconv.Itoa(c.cfg.Port))
+		if c.cfg.DialContext != nil {
+			raw, err = c.cfg.DialContext(ctx, "tcp", addr)
+		} else {
+			nd := &net.Dialer{
+				Timeout:   c.cfg.ConnectTimeout,
+				KeepAlive: 30 * time.Second,
+				LocalAddr: c.cfg.LocalAddr,
+				Control:   c.cfg.Control,
+			}
+			raw, err = nd.DialContext(ctx, "tcp", addr)
+		}
 		if err != nil {
 			return nil, err
 		}

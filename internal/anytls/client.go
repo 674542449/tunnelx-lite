@@ -23,6 +23,7 @@ import (
 // ClientConfig 配置 AnyTLS 客户端。
 type ClientConfig struct {
 	ServerIP       string
+	TargetHost     string
 	Port           int
 	Password       string
 	ServerName     string
@@ -30,6 +31,7 @@ type ClientConfig struct {
 	Insecure       bool
 	ConnectTimeout time.Duration
 	Control        func(network, address string, c syscall.RawConn) error
+	DialContext    func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 // Client 管理带连接池复用与自适应填充的 AnyTLS 客户端。
@@ -44,7 +46,8 @@ type Client struct {
 
 // NewClient 校验配置并创建 AnyTLS 客户端实例。
 func NewClient(cfg ClientConfig) (*Client, error) {
-	if net.ParseIP(strings.TrimSpace(cfg.ServerIP)) == nil {
+	hasHost := net.ParseIP(strings.TrimSpace(cfg.ServerIP)) != nil || (cfg.DialContext != nil && strings.TrimSpace(cfg.TargetHost) != "")
+	if !hasHost {
 		return nil, errors.New("anytls: invalid literal server_ip")
 	}
 	if cfg.Port < 1 || cfg.Port > 65535 || cfg.Password == "" {
@@ -76,11 +79,22 @@ func (c *Client) dialTLS(ctx context.Context) (net.Conn, error) {
 		dialCtx, cancel = context.WithTimeout(dialCtx, c.cfg.ConnectTimeout)
 		defer cancel()
 	}
-	nd := &net.Dialer{
-		KeepAlive: 30 * time.Second,
-		Control:   c.cfg.Control,
+	host := strings.TrimSpace(c.cfg.ServerIP)
+	if host == "" {
+		host = strings.TrimSpace(c.cfg.TargetHost)
 	}
-	raw, err := nd.DialContext(dialCtx, "tcp", net.JoinHostPort(c.cfg.ServerIP, strconv.Itoa(c.cfg.Port)))
+	addr := net.JoinHostPort(host, strconv.Itoa(c.cfg.Port))
+	var raw net.Conn
+	var err error
+	if c.cfg.DialContext != nil {
+		raw, err = c.cfg.DialContext(dialCtx, "tcp", addr)
+	} else {
+		nd := &net.Dialer{
+			KeepAlive: 30 * time.Second,
+			Control:   c.cfg.Control,
+		}
+		raw, err = nd.DialContext(dialCtx, "tcp", addr)
+	}
 	if err != nil {
 		return nil, err
 	}

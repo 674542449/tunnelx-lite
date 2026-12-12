@@ -21,14 +21,18 @@ import (
 
 const Version = "1"
 
-// Client 描述客户端连接单一节点所需的全部核心配置。
+// Client 描述客户端连接单一或链式节点所需的全部核心配置。
 type Client struct {
-	Protocol           string `json:"protocol,omitempty"` // "txwarp"、"vless"、"hysteria2"、"tuic" 或 "anytls"
+	Protocol           string `json:"protocol,omitempty"` // "txwarp"、"vless"、"hysteria2"、"tuic"、"anytls"、"socks5" 或 "http"
 	ServerName         string `json:"server_name"`
 	ServerIP           string `json:"server_ip"`
+	TargetHost         string `json:"target_host,omitempty"` // 链式落地节点原始域名或地址（允许前置代理远端解析）
 	Port               int    `json:"port"`
+	Username           string `json:"username,omitempty"`
 	Token              string `json:"token"`
 	Transport          string `json:"transport"`
+	TLS                bool   `json:"tls,omitempty"`
+	Chained            bool   `json:"chained,omitempty"` // 是否作为链式代理的下游跳
 	CertPin            string `json:"cert_pin,omitempty"` // 64 位小写 hex 叶子证书 SHA-256 指纹
 	Insecure           bool   `json:"insecure,omitempty"`
 	WarpPublicKey      string `json:"warp_public_key,omitempty"`
@@ -135,7 +139,7 @@ func decode32ByteKey(s string) bool {
 	return false
 }
 
-// NormalizeProtocol 将客户端协议/传输名称规范化为五大标准值之一。
+// NormalizeProtocol 将客户端协议/传输名称规范化为标准值之一。
 func NormalizeProtocol(proto, transport string) string {
 	for _, v := range []string{proto, transport} {
 		switch strings.ToLower(strings.TrimSpace(v)) {
@@ -149,6 +153,10 @@ func NormalizeProtocol(proto, transport string) string {
 			return "tuic"
 		case "anytls":
 			return "anytls"
+		case "socks5", "socks", "socks5h":
+			return "socks5"
+		case "http", "https":
+			return "http"
 		}
 	}
 	return ""
@@ -163,7 +171,7 @@ func (c *Client) Validate() error {
 	}
 	norm := NormalizeProtocol(c.Protocol, c.Transport)
 	if norm == "" {
-		return errors.New("protocol/transport must be txwarp, vless, hysteria2, tuic or anytls")
+		return errors.New("protocol/transport must be txwarp, vless, hysteria2, tuic, anytls, socks5 or http")
 	}
 	c.Protocol = norm
 	if norm == "txwarp" {
@@ -172,8 +180,15 @@ func (c *Client) Validate() error {
 		c.Transport = norm
 	}
 
-	if net.ParseIP(c.ServerIP) == nil {
-		return errors.New("server_ip must be a literal bootstrap IP; no local DNS lookup")
+	c.TargetHost = strings.Trim(strings.TrimSpace(c.TargetHost), "[]")
+	if !c.Chained {
+		if net.ParseIP(c.ServerIP) == nil {
+			return errors.New("server_ip must be a literal bootstrap IP; no local DNS lookup")
+		}
+	} else if net.ParseIP(c.ServerIP) == nil {
+		if c.TargetHost == "" || len(c.TargetHost) > 253 || strings.ContainsAny(c.TargetHost, " \t\r\n/\\@?#") {
+			return errors.New("chained hop requires server_ip or valid target_host")
+		}
 	}
 	if c.Port < 1 || c.Port > 65535 {
 		return errors.New("invalid server port")
@@ -271,6 +286,20 @@ func (c *Client) Validate() error {
 			return errors.New("anytls requires a password")
 		}
 		if strings.TrimSpace(c.CertPin) != "" {
+			normPin, err := NormalizePinSHA256(c.CertPin)
+			if err != nil {
+				return err
+			}
+			c.CertPin = normPin
+		}
+
+	case "socks5":
+		if len(c.Username) > 255 || len(c.Token) > 255 {
+			return errors.New("socks5 username/password must be at most 255 bytes")
+		}
+
+	case "http":
+		if c.TLS && strings.TrimSpace(c.CertPin) != "" {
 			normPin, err := NormalizePinSHA256(c.CertPin)
 			if err != nil {
 				return err

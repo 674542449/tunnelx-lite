@@ -29,6 +29,7 @@ func (m *Mux) warpRealityDialer() func(context.Context) (net.Conn, error) {
 	return func(ctx context.Context) (net.Conn, error) {
 		return vless.DialRealityConn(ctx, vless.RealityDialConfig{
 			ServerIP:       m.Config.ServerIP,
+			TargetHost:     m.Config.TargetHost,
 			Port:           m.Config.Port,
 			PublicKey:      m.Config.RealityPublicKey,
 			ShortID:        m.Config.RealityShortID,
@@ -37,6 +38,7 @@ func (m *Mux) warpRealityDialer() func(context.Context) (net.Conn, error) {
 			ConnectTimeout: m.Config.Timeout(),
 			LocalAddr:      m.bindAddr,
 			Control:        m.dynamicUplinkControl(),
+			DialContext:    m.upstreamDialContext(),
 			TuneConn:       tuneCarrierTCP,
 		})
 	}
@@ -53,6 +55,7 @@ func (m *Mux) warpClient() (*warp.Client, error) {
 	}
 	wc, err := warp.NewClient(warp.ClientConfig{
 		ServerIP:       m.Config.ServerIP,
+		TargetHost:     m.Config.TargetHost,
 		Port:           m.Config.Port,
 		Token:          m.Config.Token,
 		PublicKey:      m.Config.WarpPublicKey,
@@ -60,6 +63,7 @@ func (m *Mux) warpClient() (*warp.Client, error) {
 		ConnectTimeout: m.Config.Timeout(),
 		LocalAddr:      m.bindAddr,
 		Control:        m.dynamicUplinkControl(),
+		DialContext:    m.upstreamDialContext(),
 		RealityDialer:  m.warpRealityDialer(),
 	})
 	if err != nil {
@@ -86,6 +90,7 @@ func (m *Mux) EnsureWarpSession(ctx context.Context) error {
 func (m *Mux) ProbeWarp(ctx context.Context) (time.Duration, error) {
 	wc, err := warp.NewClient(warp.ClientConfig{
 		ServerIP:       m.Config.ServerIP,
+		TargetHost:     m.Config.TargetHost,
 		Port:           m.Config.Port,
 		Token:          m.Config.Token,
 		PublicKey:      m.Config.WarpPublicKey,
@@ -93,6 +98,7 @@ func (m *Mux) ProbeWarp(ctx context.Context) (time.Duration, error) {
 		ConnectTimeout: m.Config.Timeout(),
 		LocalAddr:      m.bindAddr,
 		Control:        m.dynamicUplinkControl(),
+		DialContext:    m.upstreamDialContext(),
 		RealityDialer:  m.warpRealityDialer(),
 	})
 	if err != nil {
@@ -137,13 +143,15 @@ func (m *Mux) openWarpTCP(ctx context.Context, target string, waitAck bool) (*Tu
 	m.Stats.WarpStreams.Add(1)
 	m.Stats.WarpDials.Store(wc.DialCount())
 	t := &Tunnel{
-		Reader:      st,
-		Writer:      st,
-		closeWrite:  st.CloseWrite,
-		close:       st.Close,
-		setDeadline: st.SetDeadline,
-		transport:   "txwarp",
-		carrierID:   "warp",
+		Reader:           st,
+		Writer:           st,
+		closeWrite:       st.CloseWrite,
+		close:            st.Close,
+		setDeadline:      st.SetDeadline,
+		setReadDeadline:  st.SetReadDeadline,
+		setWriteDeadline: st.SetWriteDeadline,
+		transport:        "txwarp",
+		carrierID:        "warp",
 	}
 	flowFrom(ctx).openedOn(t)
 	return t, nil

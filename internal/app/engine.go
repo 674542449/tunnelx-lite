@@ -22,7 +22,7 @@ import (
 	"github.com/674542449/tunnelx-lite/internal/tunmode"
 )
 
-const Version = "v0.9.1"
+const Version = "v0.9.2"
 
 type Settings struct {
 	SOCKS string `json:"socks_listen"`
@@ -133,6 +133,7 @@ type Engine struct {
 	healthInterval                       time.Duration
 	healthTimeout                        time.Duration
 	nodeID, nodeName                     string
+	chainIDs, chainNames                 []string
 	connectedAt, priorTime               time.Time
 	priorUp, priorDown, upRate, downRate int64
 	proxyRecoveryError, startupWarning   string
@@ -281,7 +282,7 @@ func (e *Engine) Status() map[string]any {
 			systemProxyTaken = true
 		}
 	}
-	s := map[string]any{"version": Version, "connected": e.mux != nil, "connection_state": state, "connection_stage": e.stage, "health": e.health, "preferences": e.preferences, "startup_warning": e.startupWarning, "node_name": e.nodeName, "node_id": e.nodeID, "system_proxy": e.system.Enabled(), "system_proxy_taken": systemProxyTaken, "tun_proxy_conflict": tunProxyConflict, "socks": e.settings.SOCKS, "http": e.settings.HTTP, "logs": filepath.Join(e.root, "logs"), "proxy_recovery_error": e.proxyRecoveryError, "server_count": len(e.servers)}
+	s := map[string]any{"version": Version, "connected": e.mux != nil, "connection_state": state, "connection_stage": e.stage, "health": e.health, "preferences": e.preferences, "startup_warning": e.startupWarning, "node_name": e.nodeName, "node_id": e.nodeID, "chain_names": append([]string(nil), e.chainNames...), "system_proxy": e.system.Enabled(), "system_proxy_taken": systemProxyTaken, "tun_proxy_conflict": tunProxyConflict, "socks": e.settings.SOCKS, "http": e.settings.HTTP, "logs": filepath.Join(e.root, "logs"), "proxy_recovery_error": e.proxyRecoveryError, "server_count": len(e.servers)}
 	s["routing_rules"] = e.ruleInfo
 	s["direct_presets"] = append([]string(nil), e.preferences.DirectPresets...)
 	s["external_tun_conflict"] = extTunConflict

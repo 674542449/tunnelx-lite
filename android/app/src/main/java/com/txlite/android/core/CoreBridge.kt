@@ -66,12 +66,13 @@ object CoreBridge {
             }
         }
         return EngineStatus(
-            version = d.optString("version", "v0.9.1"),
+            version = d.optString("version", "v0.9.2"),
             connected = d.optBoolean("connected", false),
             connectionState = d.optString("connection_state", "disconnected"),
             connectionStage = d.optString("connection_stage", "disconnected"),
             nodeId = d.optString("node_id", ""),
             nodeName = d.optString("node_name", ""),
+            chainNames = jsonStringList(d.optJSONArray("chain_names")),
             selectedId = pref.optString("selected_id", ""),
             proxyMode = if (pref.optString("proxy_mode") == "global") "global" else "bypass_cn",
             directDomains = jsonStringList(pref.optJSONArray("direct_domains")),
@@ -110,6 +111,8 @@ object CoreBridge {
                     port = o.optInt("port"),
                     family = o.optString("family"),
                     protocol = o.optString("protocol", "txwarp"),
+                    dialerProxyId = o.optString("dialer_proxy_id", ""),
+                    dialerProxyName = o.optString("dialer_proxy_name", ""),
                 )
             )
         }
@@ -127,6 +130,10 @@ object CoreBridge {
 
     fun remove(id: String) {
         invoke("remove", JSONObject().put("id", id))
+    }
+
+    fun setDialerProxy(id: String, dialerId: String) {
+        invoke("set_dialer_proxy", JSONObject().put("id", id).put("dialer_id", dialerId))
     }
 
     fun shareLink(id: String): String {

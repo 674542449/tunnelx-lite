@@ -5,6 +5,8 @@
 //	hysteria2://PASSWORD@HOST:PORT/?sni=SNI&pinSHA256=HEX64&insecure=1[&obfs=salamander&obfs-password=OBFSPASS]#NAME
 //	tuic://UUID:PASSWORD@HOST:PORT?congestion_control=bbr&alpn=h3&sni=SNI&udp_relay_mode=native&allow_insecure=1&pin=HEX64#NAME
 //	anytls://PASSWORD@HOST:PORT/?sni=SNI&insecure=1&pin=HEX64#NAME
+//	socks5://[USER:PASS@]HOST:PORT#NAME
+//	http(s)://[USER:PASS@]HOST:PORT#NAME
 //
 // 其中 HOST 为 IPv4、方括号包裹的 IPv6 或域名。
 package share
@@ -17,26 +19,34 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/674542449/tunnelx-lite/internal/config"
 	"github.com/674542449/tunnelx-lite/internal/vless"
 )
 
 const (
-	WarpScheme   = "txwarp"
-	VLESSScheme  = "vless"
-	Hy2Scheme    = "hysteria2"
-	Hy2AltScheme = "hy2"
-	TUICScheme   = "tuic"
-	AnyTLSScheme = "anytls"
+	WarpScheme     = "txwarp"
+	VLESSScheme    = "vless"
+	Hy2Scheme      = "hysteria2"
+	Hy2AltScheme   = "hy2"
+	TUICScheme     = "tuic"
+	AnyTLSScheme   = "anytls"
+	SOCKS5Scheme   = "socks5"
+	SOCKSAltScheme = "socks"
+	SOCKS5HScheme  = "socks5h"
+	HTTPScheme     = "http"
+	HTTPSScheme    = "https"
 )
 
 type Link struct {
-	Protocol           string `json:"protocol"` // "txwarp"、"vless"、"hysteria2"、"tuic" 或 "anytls"
+	Protocol           string `json:"protocol"` // "txwarp"、"vless"、"hysteria2"、"tuic"、"anytls"、"socks5" 或 "http"
 	Name               string `json:"name"`
 	Host               string `json:"host"`
 	Port               int    `json:"port"`
-	Token              string `json:"token"`                        // txwarp 密钥 / vless UUID / hy2, tuic, anytls 密码
+	Username           string `json:"username,omitempty"`           // socks5 / http 用户名
+	Token              string `json:"token"`                        // txwarp 密钥 / vless UUID / hy2, tuic, anytls, socks5, http 密码
+	TLS                bool   `json:"tls,omitempty"`                // https 出站代理启用 TLS
 	UUID               string `json:"uuid,omitempty"`               // tuic UUID
 	ServerName         string `json:"server_name,omitempty"`        // REALITY SNI 或 TLS SNI
 	CertPin            string `json:"cert_pin,omitempty"`           // 64 位小写 hex 叶子证书 SHA-256 指纹
@@ -59,11 +69,19 @@ func (l Link) IsVLESS() bool  { return strings.EqualFold(l.Protocol, VLESSScheme
 func (l Link) IsHy2() bool    { p := strings.ToLower(l.Protocol); return p == Hy2Scheme || p == Hy2AltScheme }
 func (l Link) IsTUIC() bool   { return strings.EqualFold(l.Protocol, TUICScheme) }
 func (l Link) IsAnyTLS() bool { return strings.EqualFold(l.Protocol, AnyTLSScheme) }
+func (l Link) IsSOCKS5() bool {
+	p := strings.ToLower(strings.TrimSpace(l.Protocol))
+	return p == SOCKS5Scheme || p == SOCKSAltScheme || p == SOCKS5HScheme
+}
+func (l Link) IsHTTP() bool {
+	p := strings.ToLower(strings.TrimSpace(l.Protocol))
+	return p == HTTPScheme || p == HTTPSScheme
+}
 
 // SupportsUDP 报告当前节点协议是否支持原生全锥形 UDP 转发（仅 Hysteria 2 与 TUIC v5）。
 func (l Link) SupportsUDP() bool { return l.IsHy2() || l.IsTUIC() }
 
-// NormalizedProtocol 返回规范化协议标识（"txwarp"、"vless"、"hysteria2"、"tuic" 或 "anytls"）。
+// NormalizedProtocol 返回规范化协议标识（"txwarp"、"vless"、"hysteria2"、"tuic"、"anytls"、"socks5" 或 "http"）。
 func (l Link) NormalizedProtocol() string {
 	switch {
 	case l.IsWarp():
@@ -76,20 +94,42 @@ func (l Link) NormalizedProtocol() string {
 		return TUICScheme
 	case l.IsAnyTLS():
 		return AnyTLSScheme
+	case l.IsSOCKS5():
+		return SOCKS5Scheme
+	case l.IsHTTP():
+		return HTTPScheme
 	default:
 		return strings.ToLower(strings.TrimSpace(l.Protocol))
 	}
 }
 
-// HasSupportedScheme 检查字符串是否以受支持的分享链接协议头开头。
+// HasSupportedScheme 检查字符串是否为受支持的分享或代理链接。
+// 对 http:// 与 https:// 额外要求显式端口且路径为空或 "/"，避免误导入普通网页链接。
 func HasSupportedScheme(field string) bool {
-	low := strings.ToLower(strings.TrimSpace(field))
-	return strings.HasPrefix(low, WarpScheme+"://") ||
+	trimmed := strings.TrimSpace(field)
+	low := strings.ToLower(trimmed)
+	if strings.HasPrefix(low, WarpScheme+"://") ||
 		strings.HasPrefix(low, VLESSScheme+"://") ||
 		strings.HasPrefix(low, Hy2Scheme+"://") ||
 		strings.HasPrefix(low, Hy2AltScheme+"://") ||
 		strings.HasPrefix(low, TUICScheme+"://") ||
-		strings.HasPrefix(low, AnyTLSScheme+"://")
+		strings.HasPrefix(low, AnyTLSScheme+"://") ||
+		strings.HasPrefix(low, SOCKS5Scheme+"://") ||
+		strings.HasPrefix(low, SOCKSAltScheme+"://") ||
+		strings.HasPrefix(low, SOCKS5HScheme+"://") {
+		return true
+	}
+	if strings.HasPrefix(low, HTTPScheme+"://") || strings.HasPrefix(low, HTTPSScheme+"://") {
+		u, err := url.Parse(trimmed)
+		if err != nil || u.Hostname() == "" || strings.TrimSpace(u.Port()) == "" {
+			return false
+		}
+		if u.Path != "" && u.Path != "/" {
+			return false
+		}
+		return true
+	}
+	return false
 }
 
 func boolQuery(q url.Values, keys ...string) bool {
@@ -203,6 +243,30 @@ func (l Link) String() string {
 		if l.Insecure || l.CertPin != "" {
 			q.Set("insecure", "1")
 		}
+
+	case SOCKS5Scheme:
+		if l.Username != "" || l.Token != "" {
+			user = url.UserPassword(l.Username, l.Token)
+		}
+
+	case HTTPScheme:
+		if l.TLS {
+			proto = HTTPSScheme
+		}
+		if l.Username != "" || l.Token != "" {
+			user = url.UserPassword(l.Username, l.Token)
+		}
+		if l.TLS {
+			if l.ServerName != "" {
+				q.Set("sni", l.ServerName)
+			}
+			if l.CertPin != "" {
+				q.Set("pin", l.CertPin)
+			}
+			if l.Insecure || l.CertPin != "" {
+				q.Set("insecure", "1")
+			}
+		}
 	}
 
 	u := url.URL{
@@ -214,6 +278,19 @@ func (l Link) String() string {
 		Fragment: l.Name,
 	}
 	return u.String()
+}
+
+func decodeBase64String(s string) (string, bool) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", false
+	}
+	for _, enc := range []*base64.Encoding{base64.RawStdEncoding, base64.StdEncoding, base64.RawURLEncoding, base64.URLEncoding} {
+		if b, err := enc.DecodeString(s); err == nil && utf8.Valid(b) {
+			return string(b), true
+		}
+	}
+	return "", false
 }
 
 func valid32ByteKey(s string) bool {
@@ -241,15 +318,40 @@ func userAuthString(ui *url.Userinfo) string {
 }
 
 func Parse(raw string) (Link, error) {
-	u, e := url.Parse(strings.TrimSpace(raw))
-	if e != nil || u.User == nil || u.Opaque != "" {
-		return Link{}, errors.New("仅支持 txwarp://、vless://、hysteria2://、tuic:// 或 anytls:// 分享链接")
+	trimmed := strings.TrimSpace(raw)
+	u, e := url.Parse(trimmed)
+	if e != nil || u.Opaque != "" {
+		return Link{}, errors.New("仅支持 txwarp://、vless://、hysteria2://、tuic://、anytls://、socks5:// 或 http(s):// 链接")
 	}
 	scheme := strings.ToLower(u.Scheme)
 	switch scheme {
 	case WarpScheme, VLESSScheme, Hy2Scheme, Hy2AltScheme, TUICScheme, AnyTLSScheme:
+		if u.User == nil {
+			return Link{}, errors.New("仅支持 txwarp://、vless://、hysteria2://、tuic://、anytls://、socks5:// 或 http(s):// 链接")
+		}
+	case SOCKS5Scheme, SOCKSAltScheme, SOCKS5HScheme:
+		// 兼容 v2rayN / Shadowrocket 常见格式：socks://base64(user:pass@host:port)#name 或 socks://base64(host:port)#name
+		if u.User == nil && strings.TrimSpace(u.Port()) == "" && u.Hostname() != "" {
+			if decoded, ok := decodeBase64String(u.Host); ok && strings.Contains(decoded, ":") {
+				rebuilt := SOCKS5Scheme + "://" + decoded
+				if u.RawQuery != "" {
+					rebuilt += "?" + u.RawQuery
+				}
+				if u.Fragment != "" {
+					rebuilt += "#" + url.PathEscape(u.Fragment)
+				}
+				if u2, err2 := url.Parse(rebuilt); err2 == nil {
+					u = u2
+					scheme = SOCKS5Scheme
+				}
+			}
+		}
+	case HTTPScheme, HTTPSScheme:
+		if u.Path != "" && u.Path != "/" {
+			return Link{}, errors.New("HTTP(S) 代理链接不应包含网页路径")
+		}
 	default:
-		return Link{}, errors.New("仅支持 txwarp://、vless://、hysteria2://、tuic:// 或 anytls:// 分享链接")
+		return Link{}, errors.New("仅支持 txwarp://、vless://、hysteria2://、tuic://、anytls://、socks5:// 或 http(s):// 链接")
 	}
 	portStr := strings.TrimSpace(u.Port())
 	var port int
@@ -468,6 +570,57 @@ func Parse(raw string) (Link, error) {
 			l.CertPin = norm
 		}
 		l.Insecure = boolQuery(q, "insecure", "allow_insecure")
+
+	case SOCKS5Scheme, SOCKSAltScheme, SOCKS5HScheme:
+		l.Protocol = SOCKS5Scheme
+		if u.User != nil {
+			uname := u.User.Username()
+			pw, hasPw := u.User.Password()
+			if !hasPw && scheme == SOCKSAltScheme && uname != "" {
+				if decoded, ok := decodeBase64String(uname); ok && strings.Contains(decoded, ":") {
+					parts := strings.SplitN(decoded, ":", 2)
+					uname, pw, hasPw = parts[0], parts[1], true
+				}
+			}
+			l.Username = uname
+			if hasPw {
+				l.Token = pw
+			}
+		}
+		if len(l.Username) > 255 || len(l.Token) > 255 {
+			return Link{}, errors.New("SOCKS5 用户名或密码过长（最多 255 字节）")
+		}
+
+	case HTTPScheme, HTTPSScheme:
+		l.Protocol = HTTPScheme
+		l.TLS = scheme == HTTPSScheme
+		if u.User != nil {
+			l.Username = u.User.Username()
+			if pw, ok := u.User.Password(); ok {
+				l.Token = pw
+			}
+		}
+		if l.TLS {
+			l.ServerName = strings.TrimSpace(q.Get("sni"))
+			if l.ServerName == "" && net.ParseIP(l.Host) == nil {
+				l.ServerName = l.Host
+			}
+			if strings.ContainsAny(l.ServerName, ` /\@`) {
+				return Link{}, errors.New("HTTPS 代理链接的 sni 无效")
+			}
+			rawPin := strings.TrimSpace(q.Get("pin"))
+			if rawPin == "" {
+				rawPin = strings.TrimSpace(q.Get("pinSHA256"))
+			}
+			if rawPin != "" {
+				norm, err := config.NormalizePinSHA256(rawPin)
+				if err != nil {
+					return Link{}, err
+				}
+				l.CertPin = norm
+			}
+			l.Insecure = boolQuery(q, "insecure", "allow_insecure")
+		}
 	}
 
 	if l.Name == "" {
@@ -483,11 +636,65 @@ func Parse(raw string) (Link, error) {
 func (l Link) Client(ip string) config.Client {
 	proto := l.NormalizedProtocol()
 	switch proto {
+	case TUICScheme:
+		sni := strings.TrimSpace(l.ServerName)
+		if sni == "" && net.ParseIP(strings.TrimSpace(l.Host)) == nil {
+			sni = strings.TrimSpace(l.Host)
+		}
+		return config.Client{
+			Protocol:       TUICScheme,
+			ServerName:     sni,
+			ServerIP:       ip,
+			TargetHost:     l.Host,
+			Port:           l.Port,
+			UUID:           l.UUID,
+			Token:          l.Token,
+			Transport:      TUICScheme,
+			CertPin:        l.CertPin,
+			Insecure:       l.Insecure,
+			ALPN:           l.ALPN,
+			UDPRelayMode:   l.UDPRelayMode,
+			ConnectTimeout: 12,
+			MaxConnections: 1024,
+		}
+	case SOCKS5Scheme:
+		return config.Client{
+			Protocol:       SOCKS5Scheme,
+			ServerIP:       ip,
+			TargetHost:     l.Host,
+			Port:           l.Port,
+			Username:       l.Username,
+			Token:          l.Token,
+			Transport:      SOCKS5Scheme,
+			ConnectTimeout: 12,
+			MaxConnections: 1024,
+		}
+	case HTTPScheme:
+		sni := strings.TrimSpace(l.ServerName)
+		if l.TLS && sni == "" && net.ParseIP(strings.TrimSpace(l.Host)) == nil {
+			sni = strings.TrimSpace(l.Host)
+		}
+		return config.Client{
+			Protocol:       HTTPScheme,
+			ServerName:     sni,
+			ServerIP:       ip,
+			TargetHost:     l.Host,
+			Port:           l.Port,
+			Username:       l.Username,
+			Token:          l.Token,
+			Transport:      HTTPScheme,
+			TLS:            l.TLS,
+			CertPin:        l.CertPin,
+			Insecure:       l.Insecure,
+			ConnectTimeout: 12,
+			MaxConnections: 1024,
+		}
 	case WarpScheme:
 		return config.Client{
 			Protocol:           WarpScheme,
 			ServerName:         l.ServerName,
 			ServerIP:           ip,
+			TargetHost:         l.Host,
 			Port:               l.Port,
 			Token:              l.Token,
 			Transport:          "warp",
@@ -503,6 +710,7 @@ func (l Link) Client(ip string) config.Client {
 			Protocol:           VLESSScheme,
 			ServerName:         l.ServerName,
 			ServerIP:           ip,
+			TargetHost:         l.Host,
 			Port:               l.Port,
 			Token:              l.Token,
 			Transport:          VLESSScheme,
@@ -522,6 +730,7 @@ func (l Link) Client(ip string) config.Client {
 			Protocol:       Hy2Scheme,
 			ServerName:     sni,
 			ServerIP:       ip,
+			TargetHost:     l.Host,
 			Port:           l.Port,
 			Token:          l.Token,
 			Transport:      Hy2Scheme,
@@ -534,26 +743,6 @@ func (l Link) Client(ip string) config.Client {
 			ConnectTimeout: 12,
 			MaxConnections: 1024,
 		}
-	case TUICScheme:
-		sni := strings.TrimSpace(l.ServerName)
-		if sni == "" && net.ParseIP(strings.TrimSpace(l.Host)) == nil {
-			sni = strings.TrimSpace(l.Host)
-		}
-		return config.Client{
-			Protocol:       TUICScheme,
-			ServerName:     sni,
-			ServerIP:       ip,
-			Port:           l.Port,
-			UUID:           l.UUID,
-			Token:          l.Token,
-			Transport:      TUICScheme,
-			CertPin:        l.CertPin,
-			Insecure:       l.Insecure,
-			ALPN:           l.ALPN,
-			UDPRelayMode:   l.UDPRelayMode,
-			ConnectTimeout: 12,
-			MaxConnections: 1024,
-		}
 	default:
 		sni := strings.TrimSpace(l.ServerName)
 		if sni == "" && net.ParseIP(strings.TrimSpace(l.Host)) == nil {
@@ -563,6 +752,7 @@ func (l Link) Client(ip string) config.Client {
 			Protocol:       AnyTLSScheme,
 			ServerName:     sni,
 			ServerIP:       ip,
+			TargetHost:     l.Host,
 			Port:           l.Port,
 			Token:          l.Token,
 			Transport:      AnyTLSScheme,

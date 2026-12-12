@@ -81,6 +81,9 @@ func (a *App) CopyShareLink(id string) error {
 }
 func (a *App) Rename(id, name string) error { return a.engine.Rename(id, name) }
 func (a *App) Remove(id string) error       { return a.engine.Remove(id) }
+func (a *App) SetDialerProxy(id, dialerID string) error {
+	return a.engine.SetDialerProxy(id, dialerID)
+}
 
 // Connect always sets the Windows system proxy (except in TUN mode);
 // Disconnect restores it. There is no separate switch.

@@ -104,10 +104,12 @@ func (m *Mux) openTUICTCP(ctx context.Context, target string) (*Tunnel, error) {
 			}
 			return nil
 		},
-		close:       conn.Close,
-		setDeadline: conn.SetDeadline,
-		transport:   "tuic",
-		carrierID:   "tuic",
+		close:            conn.Close,
+		setDeadline:      conn.SetDeadline,
+		setReadDeadline:  conn.SetReadDeadline,
+		setWriteDeadline: conn.SetWriteDeadline,
+		transport:        "tuic",
+		carrierID:        "tuic",
 	}
 	flowFrom(ctx).openedOn(t)
 	return t, nil
