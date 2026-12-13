@@ -12,6 +12,7 @@ import (
 
 	"github.com/674542449/tunnelx-lite/internal/client"
 	"github.com/674542449/tunnelx-lite/internal/fsutil"
+	"github.com/674542449/tunnelx-lite/internal/processowner"
 	"github.com/674542449/tunnelx-lite/internal/routing"
 	"github.com/674542449/tunnelx-lite/internal/tunmode"
 )
@@ -139,6 +140,39 @@ func (e *Engine) SaveDirectPresets(ids []string) error {
 		}
 	}
 	return nil
+}
+
+// SaveDirectProcesses 更新指定直连进程与子进程规则列表（支持连接中热生效）。
+func (e *Engine) SaveDirectProcesses(raw string) ([]string, error) {
+	norm, err := processowner.ParseRules(raw)
+	if err != nil {
+		return nil, err
+	}
+	e.mu.Lock()
+	if e.connecting || e.recovering || e.stopping > 0 {
+		e.mu.Unlock()
+		return nil, errors.New("正在切换连接状态，请稍后再试")
+	}
+	p := e.preferences
+	p.DirectProcesses = norm
+	if err = e.savePreferencesLocked(p); err != nil {
+		e.mu.Unlock()
+		return nil, err
+	}
+	liveProxy := e.proxy
+	e.mu.Unlock()
+	if liveProxy != nil {
+		if serr := liveProxy.SetDirectProcesses(norm); serr != nil {
+			return nil, serr
+		}
+		liveProxy.ResetConnections()
+	}
+	return append([]string(nil), norm...), nil
+}
+
+// ListRunningProcesses 返回当前系统正在运行的用户进程摘要列表。
+func (e *Engine) ListRunningProcesses() []processowner.ProcessInfo {
+	return processowner.ListRunningProcesses()
 }
 
 // SaveTUN enables or disables TUN mode (orthogonal to bypass_cn / global).

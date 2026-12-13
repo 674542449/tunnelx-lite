@@ -21,6 +21,7 @@ let logEntries = [];
 let lastTableSignature = '';
 let lastPresetsSignature = '';
 let lastChainQuickSig = '';
+let lastProcessesSignature = '';
 let settingsHydrated = false;
 let lastSavedDomains = '';
 let checkReport = null;
@@ -272,7 +273,7 @@ function render() {
   const mode = pref.proxy_mode === 'global' ? 'global' : 'bypass_cn';
   const tun = status.tun || {};
 
-  $('brand-version').textContent = status.version || 'v0.9.2';
+  $('brand-version').textContent = status.version || 'v0.9.3';
   $('nav-node-count').textContent = String(servers.length);
   $('header-node-count').textContent = servers.length + ' 个节点';
 
@@ -704,6 +705,128 @@ function renderDirectPresets(disabled) {
   host.replaceChildren(...nodes);
 }
 
+function parseProcessRulesText(text) {
+  const seen = new Set();
+  const out = [];
+  for (const raw of String(text || '').split(/[\n\r,;]+/)) {
+    let s = raw.trim();
+    if (s.length >= 2 && ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))) {
+      s = s.slice(1, -1).trim();
+    }
+    if (!s) continue;
+    const key = s.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(s);
+  }
+  return out;
+}
+
+function renderProcessChips(disabled = false) {
+  const host = $('direct-process-chips');
+  const ta = $('set-processes');
+  if (!host || !ta) return;
+  const rules = parseProcessRulesText(ta.value);
+  const sig = JSON.stringify({ disabled, rules });
+  if (sig === lastProcessesSignature) return;
+  lastProcessesSignature = sig;
+  const nodes = rules.map(rule => {
+    const chip = el('span', undefined, 'proc-chip');
+    chip.title = rule;
+    chip.append(el('span', rule, 'proc-chip-text'));
+    const x = el('button', '✕', 'proc-chip-x');
+    x.type = 'button';
+    x.disabled = disabled;
+    x.setAttribute('aria-label', '移除直连进程 ' + rule);
+    x.onclick = () => {
+      const next = parseProcessRulesText(ta.value).filter(v => v.toLowerCase() !== rule.toLowerCase());
+      ta.value = next.join('\n');
+      lastProcessesSignature = '';
+      renderProcessChips(disabled);
+    };
+    chip.append(x);
+    return chip;
+  });
+  host.replaceChildren(...nodes);
+}
+
+function appendProcessRule(rule) {
+  const ta = $('set-processes');
+  if (!ta) return false;
+  const clean = parseProcessRulesText(rule)[0];
+  if (!clean) return false;
+  const existing = parseProcessRulesText(ta.value);
+  if (existing.some(v => v.toLowerCase() === clean.toLowerCase())) {
+    toast('列表中已存在「' + clean + '」');
+    return false;
+  }
+  existing.push(clean);
+  ta.value = existing.join('\n');
+  lastProcessesSignature = '';
+  renderProcessChips(busy || connecting());
+  toast('已添加「' + clean + '」，点击「保存进程规则」立即生效', 'ok');
+  return true;
+}
+
+async function openProcessPicker() {
+  let list = [];
+  try {
+    list = (await bridge().ListRunningProcesses()) || [];
+  } catch (e) {
+    toast('获取进程列表失败：' + errText(e), 'err');
+    return;
+  }
+  const searchWrap = el('div', undefined, 'field');
+  const lbl = el('label', '搜索正在运行的程序');
+  lbl.htmlFor = 'proc-picker-filter';
+  const input = el('input');
+  input.type = 'search';
+  input.id = 'proc-picker-filter';
+  input.name = 'proc_filter';
+  input.placeholder = '输入程序名或路径关键词筛选…';
+  input.setAttribute('aria-describedby', 'proc-picker-help');
+  searchWrap.append(lbl, input);
+
+  const listEl = el('div', undefined, 'proc-picker-list');
+  const help = el('p', '点击「添加」默认按程序名匹配，可同时放行该程序启动的所有子进程；添加后记得点击「保存进程规则」。', 'note');
+  help.id = 'proc-picker-help';
+
+  const renderList = () => {
+    const q = input.value.trim().toLowerCase();
+    const curSet = new Set(parseProcessRulesText($('set-processes')?.value).map(v => v.toLowerCase()));
+    const matched = list.filter(item => !q || (item.name + ' ' + (item.path || '')).toLowerCase().includes(q));
+    if (!matched.length) {
+      listEl.replaceChildren(el('div', '没有匹配到运行中的程序', 'proc-picker-empty'));
+      return;
+    }
+    const items = matched.map(item => {
+      const row = el('div', undefined, 'proc-picker-item');
+      const meta = el('div', undefined, 'proc-picker-meta');
+      meta.append(
+        el('span', item.name, 'proc-picker-name'),
+        el('span', item.path || ('PID ' + item.pid), 'proc-picker-path mono'),
+      );
+      meta.title = item.path || item.name;
+      const targetRule = item.name || item.path;
+      const added = targetRule && curSet.has(targetRule.toLowerCase());
+      const addBtn = el('button', added ? '已添加' : '添加', 'btn btn-sm' + (added ? '' : ' btn-accent'));
+      addBtn.type = 'button';
+      addBtn.disabled = !!added;
+      addBtn.onclick = () => {
+        appendProcessRule(targetRule);
+        renderList();
+      };
+      row.append(meta, addBtn);
+      return row;
+    });
+    listEl.replaceChildren(...items);
+  };
+
+  input.oninput = renderList;
+  renderList();
+  dialog('选择运行中的程序', [searchWrap, listEl, help], null);
+}
+
 function hydrateSettings(force) {
   const pref = status.preferences || {};
   const rules = status.routing_rules || {};
@@ -712,19 +835,27 @@ function hydrateSettings(force) {
   const going = connecting();
 
   const domainsStr = (pref.direct_domains || []).join('\n');
+  const procsStr = (Array.isArray(status.direct_processes) ? status.direct_processes : (pref.direct_processes || [])).join('\n');
 
   if (force || !settingsHydrated) {
     $('set-domains').value = domainsStr;
+    if ($('set-processes')) $('set-processes').value = procsStr;
     $('set-dns-override').checked = status.dns_override !== false;
     $('set-domestic-dns').value = (status.domestic_dns || []).join('\n');
     $('set-remote-dns').value = (status.remote_dns || []).join('\n');
     lastSavedDomains = domainsStr;
+    lastProcessesSignature = '';
     settingsHydrated = true;
   }
 
   renderDirectPresets(busy || going);
+  renderProcessChips(busy || going);
   $('set-domains').disabled = busy || going;
   $('save-exceptions').disabled = busy || going;
+  if ($('set-processes')) $('set-processes').disabled = busy || going;
+  if ($('save-processes')) $('save-processes').disabled = busy || going;
+  if ($('btn-pick-process')) $('btn-pick-process').disabled = busy || going;
+  if ($('btn-browse-exe')) $('btn-browse-exe').disabled = busy || going;
   $('set-dns-override').disabled = busy || going;
   $('set-domestic-dns').disabled = busy || going || !$('set-dns-override').checked;
   $('set-remote-dns').disabled = busy || going;
@@ -1430,6 +1561,37 @@ $('save-exceptions').onclick = () => task('保存直连例外', async () => {
   log(msg, 'ok');
   toast(msg, 'ok');
 });
+
+if ($('set-processes')) {
+  $('set-processes').oninput = () => renderProcessChips(busy || connecting());
+}
+if ($('btn-pick-process')) {
+  $('btn-pick-process').onclick = () => openProcessPicker();
+}
+if ($('btn-browse-exe')) {
+  $('btn-browse-exe').onclick = async () => {
+    try {
+      const p = await bridge().BrowseProcessExe();
+      if (p) appendProcessRule(p);
+    } catch (e) {
+      toast('选择文件失败：' + errText(e), 'err');
+    }
+  };
+}
+if ($('save-processes')) {
+  $('save-processes').onclick = () => task('保存进程直连规则', async () => {
+    const saved = await bridge().SaveDirectProcesses($('set-processes').value);
+    $('set-processes').value = (saved || []).join('\n');
+    lastProcessesSignature = '';
+    settingsHydrated = false;
+    renderProcessChips(busy || connecting());
+    const msg = (saved && saved.length)
+      ? ('进程直连规则已保存（共 ' + saved.length + ' 条）' + (connected() ? '并立即生效' : ''))
+      : ('已清空进程直连规则' + (connected() ? '并立即生效' : ''));
+    log(msg, 'ok');
+    toast(msg, 'ok');
+  });
+}
 
 $('set-dns-override').onchange = () => {
   $('set-domestic-dns').disabled = busy || connecting() || !$('set-dns-override').checked;

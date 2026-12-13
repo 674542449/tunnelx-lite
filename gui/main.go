@@ -27,6 +27,7 @@ import (
 	"github.com/674542449/tunnelx-lite/internal/app"
 	"github.com/674542449/tunnelx-lite/internal/config"
 	"github.com/674542449/tunnelx-lite/internal/fsutil"
+	"github.com/674542449/tunnelx-lite/internal/processowner"
 	"github.com/674542449/tunnelx-lite/internal/systemproxy"
 )
 
@@ -102,6 +103,21 @@ func (a *App) SaveProxyMode(mode, exceptions string) error {
 }
 func (a *App) SaveDirectPresets(presets []string) error {
 	return a.engine.SaveDirectPresets(presets)
+}
+func (a *App) SaveDirectProcesses(raw string) ([]string, error) {
+	return a.engine.SaveDirectProcesses(raw)
+}
+func (a *App) ListRunningProcesses() []processowner.ProcessInfo {
+	return a.engine.ListRunningProcesses()
+}
+func (a *App) BrowseProcessExe() (string, error) {
+	if a.ctx == nil {
+		return "", errors.New("窗口尚未就绪")
+	}
+	return rt.OpenFileDialog(a.ctx, rt.OpenDialogOptions{
+		Title:   "选择需要直连的程序 (.exe)",
+		Filters: []rt.FileFilter{{DisplayName: "可执行程序 (*.exe)", Pattern: "*.exe"}},
+	})
 }
 func (a *App) SaveCloseAction(action string) error {
 	return a.engine.SaveCloseAction(action)

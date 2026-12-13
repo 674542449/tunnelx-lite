@@ -45,6 +45,12 @@ type Proxy struct {
 	revDNS          map[netip.Addr]revDNSEntry
 	uplink          atomic.Pointer[tunUplink]
 	dnsCfg          atomic.Pointer[DNSConfig]
+	procMatcher     atomic.Pointer[processowner.Matcher]
+	procTracker     *processowner.ProcessTracker
+	tunV4, tunV6    netip.Addr
+	peerMu          sync.Mutex
+	directPeers     map[netip.Addr]time.Time
+	proxyPeers      map[netip.Addr]time.Time
 	directDoHMu     sync.Mutex
 	directDoHClient *http.Client
 	directDNSQuery  func(context.Context, string, []byte) ([]byte, error) // tests only
@@ -93,7 +99,171 @@ func putClientRelayBuf(b *[]byte) { clientRelayBufPool.Put(b) }
 
 func NewProxy(m *Mux) *Proxy {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &Proxy{Mux: m, slots: make(chan struct{}, m.Config.MaxConnections), dnsSlots: make(chan struct{}, 64), ctx: ctx, cancel: cancel, connections: map[net.Conn]bool{}}
+	return &Proxy{
+		Mux:         m,
+		slots:       make(chan struct{}, m.Config.MaxConnections),
+		dnsSlots:    make(chan struct{}, 64),
+		ctx:         ctx,
+		cancel:      cancel,
+		connections: map[net.Conn]bool{},
+		procTracker: processowner.NewTracker(),
+		tunV4:       netip.MustParseAddr("198.18.77.1"),
+		tunV6:       netip.MustParseAddr("fd01:198:18::1"),
+		directPeers: make(map[netip.Addr]time.Time),
+		proxyPeers:  make(map[netip.Addr]time.Time),
+	}
+}
+
+// SetDirectProcesses 更新运行期进程直连规则（包含其派生的所有子孙进程），支持连接中热生效。
+func (p *Proxy) SetDirectProcesses(rules []string) error {
+	m, err := processowner.NewMatcher(rules)
+	if err != nil {
+		return err
+	}
+	p.procMatcher.Store(m)
+	if p.procTracker != nil {
+		p.procTracker.ClearSticky()
+	}
+	p.peerMu.Lock()
+	clear(p.directPeers)
+	clear(p.proxyPeers)
+	p.peerMu.Unlock()
+	return nil
+}
+
+func (p *Proxy) hasDirectProcesses() bool {
+	m := p.procMatcher.Load()
+	return m != nil && !m.Empty()
+}
+
+func (p *Proxy) isTUNForwarder(owner diagnostics.Owner) bool {
+	if !owner.Matched || owner.PID == 0 {
+		return true
+	}
+	return strings.EqualFold(owner.Name, "tun2socks.exe") || strings.EqualFold(owner.Name, "tun2socks")
+}
+
+func (p *Proxy) matchDirectOwner(owner diagnostics.Owner) (string, string, bool) {
+	m := p.procMatcher.Load()
+	if m == nil || m.Empty() || !owner.Matched || owner.PID == 0 {
+		return "", "", false
+	}
+	if p.procTracker != nil {
+		if rule, name, ok := p.procTracker.MatchPID(owner.PID, m); ok {
+			if name == "" {
+				name = owner.Name
+			}
+			return rule, name, true
+		}
+	}
+	if rule, ok := m.MatchProcess(owner.Name, ""); ok {
+		return rule, owner.Name, true
+	}
+	return "", "", false
+}
+
+func (p *Proxy) matchTUNDirectTCP(target string) (string, diagnostics.Owner, bool) {
+	m := p.procMatcher.Load()
+	if m == nil || m.Empty() || p.procTracker == nil {
+		return "", diagnostics.Owner{}, false
+	}
+	v4, v6 := p.tunV4, p.tunV6
+	if !v4.IsValid() {
+		v4 = netip.MustParseAddr("198.18.77.1")
+	}
+	if !v6.IsValid() {
+		v6 = netip.MustParseAddr("fd01:198:18::1")
+	}
+	return p.procTracker.LookupTUNTCP(target, v4, v6, m)
+}
+
+const (
+	tunPeerTTL        = 60 * time.Second
+	tunPeerMaxEntries = 512
+)
+
+func parseLiteralTargetIP(target string) (netip.Addr, bool) {
+	host, _, err := net.SplitHostPort(target)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	ip, err := netip.ParseAddr(strings.Trim(host, "[]"))
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return ip.Unmap(), true
+}
+
+func prunePeerMap(m map[netip.Addr]time.Time, now time.Time) {
+	for k, ts := range m {
+		if now.Sub(ts) > tunPeerTTL {
+			delete(m, k)
+		}
+	}
+	if len(m) >= tunPeerMaxEntries {
+		clear(m)
+	}
+}
+
+func (p *Proxy) recordDirectPeer(target string) {
+	if !p.TUN || !p.hasDirectProcesses() {
+		return
+	}
+	ip, ok := parseLiteralTargetIP(target)
+	if !ok {
+		return
+	}
+	now := time.Now()
+	p.peerMu.Lock()
+	if p.directPeers == nil {
+		p.directPeers = make(map[netip.Addr]time.Time)
+	}
+	if len(p.directPeers) >= tunPeerMaxEntries {
+		prunePeerMap(p.directPeers, now)
+	}
+	p.directPeers[ip] = now
+	p.peerMu.Unlock()
+}
+
+func (p *Proxy) recordProxyPeer(target string) {
+	if !p.TUN || !p.hasDirectProcesses() {
+		return
+	}
+	ip, ok := parseLiteralTargetIP(target)
+	if !ok {
+		return
+	}
+	now := time.Now()
+	p.peerMu.Lock()
+	if p.proxyPeers == nil {
+		p.proxyPeers = make(map[netip.Addr]time.Time)
+	}
+	if len(p.proxyPeers) >= tunPeerMaxEntries {
+		prunePeerMap(p.proxyPeers, now)
+	}
+	p.proxyPeers[ip] = now
+	p.peerMu.Unlock()
+}
+
+func (p *Proxy) isTUNDirectUDPPeer(target string) bool {
+	if !p.TUN || !p.hasDirectProcesses() {
+		return false
+	}
+	ip, ok := parseLiteralTargetIP(target)
+	if !ok {
+		return false
+	}
+	now := time.Now()
+	p.peerMu.Lock()
+	defer p.peerMu.Unlock()
+	dts, dOk := p.directPeers[ip]
+	if !dOk || now.Sub(dts) > tunPeerTTL {
+		return false
+	}
+	if pts, pOk := p.proxyPeers[ip]; pOk && now.Sub(pts) <= tunPeerTTL {
+		return false
+	}
+	return true
 }
 func (p *Proxy) Start() error {
 	ln, e := net.Listen("tcp", p.Mux.Config.SOCKSListen)
@@ -295,6 +465,27 @@ func (p *Proxy) socksConn(c net.Conn) {
 	case 1:
 		ctx, flow := p.Mux.beginFlow(p.ctx, target, "socks_connect", owner)
 		defer flow.end()
+		ctx = context.WithValue(ctx, ownerKey{}, owner)
+		if p.TUN && p.hasDirectProcesses() && p.isTUNForwarder(owner) {
+			if rule, realOwner, ok := p.matchTUNDirectTCP(target); ok {
+				flowFrom(ctx).event("route_selected", map[string]any{
+					"route":        "direct",
+					"rule":         "process_direct",
+					"process":      realOwner.Name,
+					"process_rule": rule,
+				})
+				p.recordDirectPeer(target)
+				t, e := p.openDirectTCP(ctx, target)
+				if e != nil {
+					socksReply(c, 1, "0.0.0.0:0")
+					return
+				}
+				defer t.Close()
+				socksReply(c, 0, "0.0.0.0:0")
+				p.relayFlow(c, c, t, flow)
+				return
+			}
+		}
 		if p.TUN && p.shouldSniffTUN(target) {
 			p.socksConnectTUNSniff(ctx, c, target, flow)
 			return
@@ -308,10 +499,12 @@ func (p *Proxy) socksConn(c net.Conn) {
 		socksReply(c, 0, "0.0.0.0:0")
 		p.relayFlow(c, c, t, flow)
 	case 3:
-		// 仅 TUN 模式拦截 :53 DNS，或当前节点支持原生 UDP（Hysteria 2 / TUIC v5）时放行 SOCKS5 UDP Associate。
+		// 仅 TUN 模式拦截 :53 DNS、命中本地直连进程规则，或当前节点支持原生 UDP（Hysteria 2 / TUIC v5）时放行 SOCKS5 UDP Associate。
 		if !p.TUN && !p.Mux.SupportsUDP() {
-			socksReply(c, 7, "0.0.0.0:0")
-			return
+			if _, _, ok := p.matchDirectOwner(owner); !ok {
+				socksReply(c, 7, "0.0.0.0:0")
+				return
+			}
 		}
 		p.udpAssociate(context.WithValue(p.ctx, ownerKey{}, owner), c, target)
 	default:
@@ -754,7 +947,16 @@ func (p *Proxy) udpAssociate(parent context.Context, control net.Conn, requested
 			continue
 		}
 		_, dstPort, perr := net.SplitHostPort(target)
-		if perr != nil || (!(p.TUN && dstPort == "53") && !p.Mux.SupportsUDP()) {
+		directUDPAllowed := false
+		if perr == nil && p.hasDirectProcesses() {
+			if !p.TUN {
+				owner, _ := ctx.Value(ownerKey{}).(diagnostics.Owner)
+				_, _, directUDPAllowed = p.matchDirectOwner(owner)
+			} else if dstPort != "53" {
+				directUDPAllowed = p.isTUNDirectUDPPeer(target)
+			}
+		}
+		if perr != nil || (!(p.TUN && dstPort == "53") && !directUDPAllowed && !p.Mux.SupportsUDP()) {
 			p.Mux.Stats.UDPDropped.Add(1)
 			continue
 		}

@@ -425,6 +425,7 @@ func (e *Engine) connect(id string, systemProxy bool, recovery uint64, externalT
 		mode = routing.Global
 	}
 	rules, exceptions, presets, dnsCfg := e.rules, joinLines(e.preferences.DirectDomains), append([]string(nil), e.preferences.DirectPresets...), e.preferences.dnsConfig()
+	directProcesses := append([]string(nil), e.preferences.DirectProcesses...)
 	e.mu.Unlock()
 	var m *client.Mux
 	var p *client.Proxy
@@ -537,6 +538,9 @@ func (e *Engine) connect(id string, systemProxy bool, recovery uint64, externalT
 		return err
 	}
 	p.SetRouter(router)
+	if err = p.SetDirectProcesses(directProcesses); err != nil {
+		return err
+	}
 	if err = p.Start(); err != nil {
 		return fmt.Errorf("本地代理端口被占用，请先退出其他代理软件：%w", err)
 	}

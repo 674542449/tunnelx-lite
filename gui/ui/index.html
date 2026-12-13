@@ -26,7 +26,7 @@ try {
       </div>
       <div class="brand-info">
         <strong class="brand-name">txlite</strong>
-        <span class="brand-ver" id="brand-version">v0.9.2</span>
+        <span class="brand-ver" id="brand-version">v0.9.3</span>
       </div>
     </div>
 
@@ -321,6 +321,26 @@ try {
               <div class="rule-meta-text" id="rule-info-text">正在加载分流规则…</div>
               <button type="button" id="btn-update-rules" class="btn">更新分流规则</button>
             </div>
+          </article>
+
+          <article class="card">
+            <div class="card-head">
+              <div>
+                <h2>指定进程直连（含全部子进程）</h2>
+                <p class="card-desc">匹配到的程序及其启动的所有子进程均自动走本地直连，同时支持系统代理与 TUN 虚拟网卡模式，保存后立即生效。</p>
+              </div>
+              <button type="button" id="save-processes" class="btn btn-accent">保存进程规则</button>
+            </div>
+            <div class="proc-toolbar">
+              <button type="button" id="btn-pick-process" class="btn">选择运行中的程序</button>
+              <button type="button" id="btn-browse-exe" class="btn">浏览选择 .exe</button>
+            </div>
+            <div id="direct-process-chips" class="proc-chips" aria-label="已添加的直连进程"></div>
+            <label class="field" for="set-processes">
+              <span class="field-label">直连进程列表（支持程序名、完整 .exe 路径或目录路径，每行一条）</span>
+              <textarea id="set-processes" rows="4" placeholder="例如：&#10;myapp.exe&#10;D:\Software\MyApp\client.exe&#10;D:\Software\MyApp\"></textarea>
+            </label>
+            <p class="field-note">填写程序名（如 <code>client.exe</code>）会自动直连它拉起的全部子进程；填写目录路径（以 <code>\</code> 结尾）会放行该目录下全部程序。</p>
           </article>
 
           <article class="card">

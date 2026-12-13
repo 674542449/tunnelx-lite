@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/674542449/tunnelx-lite/internal/diagnostics"
 	"github.com/674542449/tunnelx-lite/internal/routing"
 )
 
@@ -112,6 +113,24 @@ func (p *Proxy) openTCP(ctx context.Context, target string) (*Tunnel, error) {
 	return p.openTCPWithHint(ctx, target, target)
 }
 
+func (p *Proxy) openDirectTCP(ctx context.Context, dialAddr string) (*Tunnel, error) {
+	c, e := p.dialDirectContext(ctx, "tcp", dialAddr, 10*time.Second)
+	if e != nil {
+		flowFrom(ctx).failure("direct_dial", e)
+		return nil, e
+	}
+	tuneLocalTCP(c)
+	stop := context.AfterFunc(p.ctx, func() { c.Close() })
+	t := &Tunnel{Reader: c, Writer: c, close: func() error { stop(); return c.Close() }, closeWrite: func() error {
+		if tcp, ok := c.(*net.TCPConn); ok {
+			return tcp.CloseWrite()
+		}
+		return nil
+	}, setDeadline: c.SetDeadline, transport: "direct"}
+	flowFrom(ctx).openedOn(t)
+	return t, nil
+}
+
 // openTCPWithHint routes using routeTarget (which may be a sniffed SNI/HTTP
 // hostname or reverse-DNS domain in TUN mode), dials original target directly
 // when direct, and proxies routeTarget when proxied.
@@ -121,8 +140,24 @@ func (p *Proxy) openTCPWithHint(ctx context.Context, target, routeTarget string)
 			return p.dnsTCP(ctx), nil
 		}
 	}
+	if p.hasDirectProcesses() {
+		owner, _ := ctx.Value(ownerKey{}).(diagnostics.Owner)
+		if !p.isTUNForwarder(owner) {
+			if rule, procName, ok := p.matchDirectOwner(owner); ok {
+				flowFrom(ctx).event("route_selected", map[string]any{
+					"route":        "direct",
+					"rule":         "process_direct",
+					"process":      procName,
+					"process_rule": rule,
+				})
+				p.recordDirectPeer(target)
+				return p.openDirectTCP(ctx, target)
+			}
+		}
+	}
 	d := p.route(ctx, routeTarget)
 	if !d.Direct {
+		p.recordProxyPeer(target)
 		proxyTarget := target
 		if routeTarget != "" && routeTarget != target {
 			proxyTarget = routeTarget
@@ -148,21 +183,7 @@ func (p *Proxy) openTCPWithHint(ctx context.Context, target, routeTarget string)
 			}
 		}
 	}
-	c, e := p.dialDirectContext(ctx, "tcp", dialAddr, 10*time.Second)
-	if e != nil {
-		flowFrom(ctx).failure("direct_dial", e)
-		return nil, e
-	}
-	tuneLocalTCP(c)
-	stop := context.AfterFunc(p.ctx, func() { c.Close() })
-	t := &Tunnel{Reader: c, Writer: c, close: func() error { stop(); return c.Close() }, closeWrite: func() error {
-		if tcp, ok := c.(*net.TCPConn); ok {
-			return tcp.CloseWrite()
-		}
-		return nil
-	}, setDeadline: c.SetDeadline, transport: "direct"}
-	flowFrom(ctx).openedOn(t)
-	return t, nil
+	return p.openDirectTCP(ctx, dialAddr)
 }
 
 var errUDPDisabled = errors.New("当前协议不支持 UDP 转发")
@@ -174,6 +195,26 @@ func (p *Proxy) openUDP(ctx context.Context, target string) (PacketTransport, er
 	}
 	if p.TUN && port == "53" {
 		return p.dnsUDP(ctx), nil
+	}
+	if p.hasDirectProcesses() {
+		owner, _ := ctx.Value(ownerKey{}).(diagnostics.Owner)
+		if !p.TUN {
+			if rule, procName, ok := p.matchDirectOwner(owner); ok {
+				flowFrom(ctx).event("route_selected", map[string]any{
+					"route":        "direct",
+					"rule":         "process_direct",
+					"process":      procName,
+					"process_rule": rule,
+				})
+				return p.dialDirectUDP(ctx, target)
+			}
+		} else if p.isTUNDirectUDPPeer(target) {
+			flowFrom(ctx).event("route_selected", map[string]any{
+				"route": "direct",
+				"rule":  "process_direct_udp",
+			})
+			return p.dialDirectUDP(ctx, target)
+		}
 	}
 	if !p.Mux.SupportsUDP() {
 		flowFrom(ctx).failure("udp_disabled", errUDPDisabled)

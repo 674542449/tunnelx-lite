@@ -22,7 +22,7 @@ import (
 	"github.com/674542449/tunnelx-lite/internal/tunmode"
 )
 
-const Version = "v0.9.2"
+const Version = "v0.9.3"
 
 type Settings struct {
 	SOCKS string `json:"socks_listen"`
@@ -34,8 +34,9 @@ type Preferences struct {
 	SelectedID    string   `json:"selected_id"`
 	ProxyMode     string   `json:"proxy_mode"`
 	TUNEnabled    bool     `json:"tun_enabled,omitempty"`
-	DirectDomains []string `json:"direct_domains"`
-	DirectPresets []string `json:"direct_presets,omitempty"` // 可选开启的内置直连规则包，如 ["netease", "tencent", "alibaba"]
+	DirectDomains   []string `json:"direct_domains"`
+	DirectPresets   []string `json:"direct_presets,omitempty"`   // 可选开启的内置直连规则包，如 ["netease", "tencent", "alibaba"]
+	DirectProcesses []string `json:"direct_processes,omitempty"` // 指定直连进程及子进程规则（进程名/完整路径/目录）
 	Transport     string   `json:"transport,omitempty"`      // "tcp" (direct TLS 1.3 + Vision)
 	CloseAction   string   `json:"close_action,omitempty"`   // 连接中点右上角关闭行为：""("ask")、"tray"(最小化到托盘) 或 "quit"(断开并退出)
 	// DNSOverride enables encrypted split-horizon DNS (default true when nil):
@@ -285,6 +286,7 @@ func (e *Engine) Status() map[string]any {
 	s := map[string]any{"version": Version, "connected": e.mux != nil, "connection_state": state, "connection_stage": e.stage, "health": e.health, "preferences": e.preferences, "startup_warning": e.startupWarning, "node_name": e.nodeName, "node_id": e.nodeID, "chain_names": append([]string(nil), e.chainNames...), "system_proxy": e.system.Enabled(), "system_proxy_taken": systemProxyTaken, "tun_proxy_conflict": tunProxyConflict, "socks": e.settings.SOCKS, "http": e.settings.HTTP, "logs": filepath.Join(e.root, "logs"), "proxy_recovery_error": e.proxyRecoveryError, "server_count": len(e.servers)}
 	s["routing_rules"] = e.ruleInfo
 	s["direct_presets"] = append([]string(nil), e.preferences.DirectPresets...)
+	s["direct_processes"] = append([]string(nil), e.preferences.DirectProcesses...)
 	s["external_tun_conflict"] = extTunConflict
 	s["available_direct_presets"] = routing.BuiltinDirectPresets()
 	s["close_action"] = e.closeActionLocked()
