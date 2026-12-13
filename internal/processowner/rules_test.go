@@ -8,7 +8,7 @@ import (
 func TestParseAndNormalizeRules(t *testing.T) {
 	raw := `
 		"D:\Apps\Niche Tool\tool.exe"
-		nicheapp, helper.exe; 'C:/Games/My Launcher/'
+		nicheapp, helper.exe; 'C:/Games/My Launcher/'，foo.exe、bar；baz.exe
 		nicheapp.exe
 	`
 	rules, err := ParseRules(raw)
@@ -20,6 +20,9 @@ func TestParseAndNormalizeRules(t *testing.T) {
 		`nicheapp.exe`,
 		`helper.exe`,
 		`C:\Games\My Launcher\`,
+		`foo.exe`,
+		`bar.exe`,
+		`baz.exe`,
 	}
 	if !slices.Equal(rules, want) {
 		t.Fatalf("unexpected rules:\ngot:  %#v\nwant: %#v", rules, want)

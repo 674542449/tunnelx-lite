@@ -40,10 +40,10 @@ type Matcher struct {
 	dirs  []dirRule
 }
 
-// ParseRules 解析以换行、逗号或分号分隔的进程直连规则文本（保留 Windows 盘符冒号）。
+// ParseRules 解析以换行、中英文逗号、顿号或分号分隔的进程直连规则文本（保留 Windows 盘符冒号）。
 func ParseRules(raw string) ([]string, error) {
 	items := strings.FieldsFunc(raw, func(r rune) bool {
-		return r == '\n' || r == '\r' || r == ',' || r == ';'
+		return r == '\n' || r == '\r' || r == ',' || r == ';' || r == '，' || r == '、' || r == '；'
 	})
 	return NormalizeRules(items)
 }

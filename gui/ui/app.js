@@ -13,7 +13,8 @@ let selected = '';
 let probes = new Map();
 let busy = false;
 let probeAllBusy = false;
-let refreshing = false;
+let refreshInFlight = 0;
+let refreshSeq = 0;
 let menuFor = '';
 let activeView = 'nodes';
 let logFilter = 'all';
@@ -23,6 +24,9 @@ let lastPresetsSignature = '';
 let lastChainQuickSig = '';
 let lastProcessesSignature = '';
 let settingsHydrated = false;
+let domainsDirty = false;
+let processesDirty = false;
+let dnsDirty = false;
 let lastSavedDomains = '';
 let checkReport = null;
 let customCheckItems = [];
@@ -125,20 +129,23 @@ async function task(label, fn) {
     }
   } finally {
     busy = false;
-    await refresh();
+    await refresh(true);
   }
 }
 
-async function refresh() {
-  if (refreshing) return;
-  refreshing = true;
+async function refresh(force = false) {
+  if (!force && refreshInFlight > 0) return;
+  const seq = ++refreshSeq;
+  refreshInFlight++;
   try {
-    status = await bridge().Status();
-    servers = await bridge().Servers();
+    const [st, sv] = await Promise.all([bridge().Status(), bridge().Servers()]);
+    if (seq !== refreshSeq) return;
+    status = st;
+    servers = sv;
   } catch {
     return;
   } finally {
-    refreshing = false;
+    refreshInFlight = Math.max(0, refreshInFlight - 1);
   }
   if (!servers.some(s => s.id === selected)) {
     selected = status.preferences?.selected_id || servers[0]?.id || '';
@@ -273,7 +280,7 @@ function render() {
   const mode = pref.proxy_mode === 'global' ? 'global' : 'bypass_cn';
   const tun = status.tun || {};
 
-  $('brand-version').textContent = status.version || 'v0.9.3';
+  $('brand-version').textContent = status.version || 'v0.9.4';
   $('nav-node-count').textContent = String(servers.length);
   $('header-node-count').textContent = servers.length + ' 个节点';
 
@@ -708,7 +715,7 @@ function renderDirectPresets(disabled) {
 function parseProcessRulesText(text) {
   const seen = new Set();
   const out = [];
-  for (const raw of String(text || '').split(/[\n\r,;]+/)) {
+  for (const raw of String(text || '').split(/[\n\r,;，、；]+/)) {
     let s = raw.trim();
     if (s.length >= 2 && ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))) {
       s = s.slice(1, -1).trim();
@@ -739,10 +746,13 @@ function renderProcessChips(disabled = false) {
     x.disabled = disabled;
     x.setAttribute('aria-label', '移除直连进程 ' + rule);
     x.onclick = () => {
-      const next = parseProcessRulesText(ta.value).filter(v => v.toLowerCase() !== rule.toLowerCase());
-      ta.value = next.join('\n');
+      const nextText = parseProcessRulesText(ta.value)
+        .filter(v => v.toLowerCase() !== rule.toLowerCase())
+        .join('\n');
+      ta.value = nextText;
       lastProcessesSignature = '';
       renderProcessChips(disabled);
+      saveDirectProcessesText(nextText, '移除进程直连规则', { allowEmpty: true });
     };
     chip.append(x);
     return chip;
@@ -750,7 +760,36 @@ function renderProcessChips(disabled = false) {
   host.replaceChildren(...nodes);
 }
 
-function appendProcessRule(rule) {
+async function saveDirectProcessesText(rawText, label = '保存进程直连规则', { allowEmpty = false } = {}) {
+  const textToSave = String(rawText ?? '');
+  const prevList = Array.isArray(status.direct_processes)
+    ? status.direct_processes
+    : (status.preferences?.direct_processes || []);
+  const hadRules = prevList.length > 0;
+  if (!allowEmpty && textToSave.trim() === '' && !hadRules) {
+    toast('请先添加或输入要直连的进程（可点击「选择运行中的程序」或「浏览选择 .exe」）', 'warn');
+    return false;
+  }
+  let okSaved = false;
+  await task(label, async () => {
+    const saved = (await bridge().SaveDirectProcesses(textToSave)) || [];
+    status.direct_processes = saved;
+    if (status.preferences) status.preferences.direct_processes = saved;
+    if ($('set-processes')) $('set-processes').value = saved.join('\n');
+    processesDirty = false;
+    lastProcessesSignature = '';
+    renderProcessChips(false);
+    const msg = saved.length
+      ? ('进程直连规则已保存（共 ' + saved.length + ' 条）' + (connected() ? '并立即生效' : ''))
+      : ('已清空进程直连规则' + (connected() ? '并立即生效' : ''));
+    log(msg, 'ok');
+    toast(msg, 'ok');
+    okSaved = true;
+  });
+  return okSaved;
+}
+
+async function appendProcessRule(rule) {
   const ta = $('set-processes');
   if (!ta) return false;
   const clean = parseProcessRulesText(rule)[0];
@@ -761,11 +800,11 @@ function appendProcessRule(rule) {
     return false;
   }
   existing.push(clean);
-  ta.value = existing.join('\n');
+  const nextText = existing.join('\n');
+  ta.value = nextText;
   lastProcessesSignature = '';
   renderProcessChips(busy || connecting());
-  toast('已添加「' + clean + '」，点击「保存进程规则」立即生效', 'ok');
-  return true;
+  return saveDirectProcessesText(nextText, '保存进程直连规则');
 }
 
 async function openProcessPicker() {
@@ -788,9 +827,10 @@ async function openProcessPicker() {
   searchWrap.append(lbl, input);
 
   const listEl = el('div', undefined, 'proc-picker-list');
-  const help = el('p', '点击「添加」默认按程序名匹配，可同时放行该程序启动的所有子进程；添加后记得点击「保存进程规则」。', 'note');
+  const help = el('p', '点击「添加」默认按程序名匹配并立即保存生效，可同时放行该程序启动的所有子进程。', 'note');
   help.id = 'proc-picker-help';
 
+  let pickerSaving = false;
   const renderList = () => {
     const q = input.value.trim().toLowerCase();
     const curSet = new Set(parseProcessRulesText($('set-processes')?.value).map(v => v.toLowerCase()));
@@ -811,10 +851,17 @@ async function openProcessPicker() {
       const added = targetRule && curSet.has(targetRule.toLowerCase());
       const addBtn = el('button', added ? '已添加' : '添加', 'btn btn-sm' + (added ? '' : ' btn-accent'));
       addBtn.type = 'button';
-      addBtn.disabled = !!added;
-      addBtn.onclick = () => {
-        appendProcessRule(targetRule);
+      addBtn.disabled = !!added || pickerSaving;
+      addBtn.onclick = async () => {
+        if (pickerSaving) return;
+        pickerSaving = true;
         renderList();
+        try {
+          await appendProcessRule(targetRule);
+        } finally {
+          pickerSaving = false;
+          renderList();
+        }
       };
       row.append(meta, addBtn);
       return row;
@@ -837,16 +884,23 @@ function hydrateSettings(force) {
   const domainsStr = (pref.direct_domains || []).join('\n');
   const procsStr = (Array.isArray(status.direct_processes) ? status.direct_processes : (pref.direct_processes || [])).join('\n');
 
-  if (force || !settingsHydrated) {
+  if (!settingsHydrated || (force && !domainsDirty)) {
     $('set-domains').value = domainsStr;
+    lastSavedDomains = domainsStr;
+    domainsDirty = false;
+  }
+  if (!settingsHydrated || (force && !processesDirty)) {
     if ($('set-processes')) $('set-processes').value = procsStr;
+    lastProcessesSignature = '';
+    processesDirty = false;
+  }
+  if (!settingsHydrated || (force && !dnsDirty)) {
     $('set-dns-override').checked = status.dns_override !== false;
     $('set-domestic-dns').value = (status.domestic_dns || []).join('\n');
     $('set-remote-dns').value = (status.remote_dns || []).join('\n');
-    lastSavedDomains = domainsStr;
-    lastProcessesSignature = '';
-    settingsHydrated = true;
+    dnsDirty = false;
   }
+  settingsHydrated = true;
 
   renderDirectPresets(busy || going);
   renderProcessChips(busy || going);
@@ -1551,19 +1605,25 @@ $('probe-all').onclick = async () => {
   }
 };
 
-$('save-exceptions').onclick = () => task('保存直连例外', async () => {
+$('set-domains').oninput = () => { domainsDirty = true; };
+$('save-exceptions').onclick = () => {
   const mode = status.preferences?.proxy_mode === 'global' ? 'global' : 'bypass_cn';
   const val = $('set-domains').value;
-  await bridge().SaveProxyMode(mode, val);
-  lastSavedDomains = val;
-  settingsHydrated = false;
-  const msg = '直连例外已保存' + (connected() ? '并立即生效' : '');
-  log(msg, 'ok');
-  toast(msg, 'ok');
-});
+  return task('保存直连例外', async () => {
+    await bridge().SaveProxyMode(mode, val);
+    lastSavedDomains = val;
+    domainsDirty = false;
+    const msg = '直连例外已保存' + (connected() ? '并立即生效' : '');
+    log(msg, 'ok');
+    toast(msg, 'ok');
+  });
+};
 
 if ($('set-processes')) {
-  $('set-processes').oninput = () => renderProcessChips(busy || connecting());
+  $('set-processes').oninput = () => {
+    processesDirty = true;
+    renderProcessChips(busy || connecting());
+  };
 }
 if ($('btn-pick-process')) {
   $('btn-pick-process').onclick = () => openProcessPicker();
@@ -1572,30 +1632,22 @@ if ($('btn-browse-exe')) {
   $('btn-browse-exe').onclick = async () => {
     try {
       const p = await bridge().BrowseProcessExe();
-      if (p) appendProcessRule(p);
+      if (p) await appendProcessRule(p);
     } catch (e) {
       toast('选择文件失败：' + errText(e), 'err');
     }
   };
 }
 if ($('save-processes')) {
-  $('save-processes').onclick = () => task('保存进程直连规则', async () => {
-    const saved = await bridge().SaveDirectProcesses($('set-processes').value);
-    $('set-processes').value = (saved || []).join('\n');
-    lastProcessesSignature = '';
-    settingsHydrated = false;
-    renderProcessChips(busy || connecting());
-    const msg = (saved && saved.length)
-      ? ('进程直连规则已保存（共 ' + saved.length + ' 条）' + (connected() ? '并立即生效' : ''))
-      : ('已清空进程直连规则' + (connected() ? '并立即生效' : ''));
-    log(msg, 'ok');
-    toast(msg, 'ok');
-  });
+  $('save-processes').onclick = () => saveDirectProcessesText($('set-processes').value, '保存进程直连规则');
 }
 
 $('set-dns-override').onchange = () => {
+  dnsDirty = true;
   $('set-domestic-dns').disabled = busy || connecting() || !$('set-dns-override').checked;
 };
+$('set-domestic-dns').oninput = () => { dnsDirty = true; };
+$('set-remote-dns').oninput = () => { dnsDirty = true; };
 
 const dnsPresets = {
   'ali-tencent': 'https://223.5.5.5/dns-query\nhttps://223.6.6.6/dns-query\nhttps://1.12.12.12/dns-query',
@@ -1604,22 +1656,25 @@ const dnsPresets = {
 };
 for (const btn of document.querySelectorAll('[data-dns-preset]')) {
   btn.onclick = () => {
+    dnsDirty = true;
     $('set-dns-override').checked = true;
     $('set-domestic-dns').disabled = false;
     $('set-domestic-dns').value = dnsPresets[btn.dataset.dnsPreset] || '';
   };
 }
 
-$('save-dns').onclick = () => task('保存 DNS 覆写', async () => {
+$('save-dns').onclick = () => {
   const enabled = $('set-dns-override').checked;
   const domestic = $('set-domestic-dns').value;
   const remote = $('set-remote-dns').value;
-  await bridge().SaveDNS(enabled, domestic, remote);
-  settingsHydrated = false;
-  const msg = (enabled ? '防污染 DNS 覆写已保存' : '已关闭国内 DNS 覆写') + (connected() ? '并立即生效' : '');
-  log(msg, 'ok');
-  toast(msg, 'ok');
-});
+  return task('保存 DNS 覆写', async () => {
+    await bridge().SaveDNS(enabled, domestic, remote);
+    dnsDirty = false;
+    const msg = (enabled ? '防污染 DNS 覆写已保存' : '已关闭国内 DNS 覆写') + (connected() ? '并立即生效' : '');
+    log(msg, 'ok');
+    toast(msg, 'ok');
+  });
+};
 
 $('btn-update-rules').onclick = () => task('更新分流规则', async () => {
   log('正在下载最新 MetaCubeX 分流规则…');
