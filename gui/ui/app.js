@@ -68,6 +68,8 @@ function errText(e) {
 
 const connected = () => status.connected === true || ['connected', 'degraded'].includes(status.connection_state);
 const connecting = () => status.connection_state === 'connecting';
+const isMac = () => status.platform === 'darwin' || /Mac/i.test(navigator.platform || '');
+const sysProxyLabel = () => (isMac() ? 'macOS 系统代理' : 'Windows 系统代理');
 
 function toast(text, kind = '') {
   const host = $('toast-host');
@@ -280,7 +282,7 @@ function render() {
   const mode = pref.proxy_mode === 'global' ? 'global' : 'bypass_cn';
   const tun = status.tun || {};
 
-  $('brand-version').textContent = status.version || 'v0.9.4';
+  $('brand-version').textContent = status.version || 'v0.9.5';
   $('nav-node-count').textContent = String(servers.length);
   $('header-node-count').textContent = servers.length + ' 个节点';
 
@@ -393,10 +395,32 @@ function render() {
   }
   $('mode-live-hint').textContent = on ? '已实时生效' : '支持实时切换';
 
+  const mac = isMac();
+  const tunRow = $('tun-row');
+  if (tunRow) tunRow.hidden = mac;
+  const procCard = $('card-direct-processes');
+  if (procCard) procCard.hidden = mac;
+  const hideBtn = $('btn-hide-tray');
+  const hideLbl = $('btn-hide-tray-label');
+  if (hideLbl) hideLbl.textContent = mac ? '隐藏窗口' : '最小化至托盘';
+  if (hideBtn) hideBtn.title = mac ? '隐藏主窗口并在后台保持运行（点击程序坞图标可恢复显示）' : '将主窗口最小化至系统托盘并保持后台运行';
+  const closeTrayBtn = $('close-tray-btn');
+  if (closeTrayBtn) closeTrayBtn.textContent = mac ? '隐藏到后台' : '最小化至托盘';
+  const pasteBtn = $('import-clipboard');
+  if (pasteBtn) {
+    const keyHint = mac ? '⌘+V' : 'Ctrl+V';
+    pasteBtn.title = '从剪贴板导入 txwarp://、vless://、hysteria2://、tuic://、anytls://、socks5:// 或 http(s):// 分享链接 (' + keyHint + ')';
+  }
+  const emptyHint = $('empty-paste-hint');
+  if (emptyHint) {
+    const kbd = mac ? '<kbd>⌘</kbd>+<kbd>V</kbd>' : '<kbd>Ctrl</kbd>+<kbd>V</kbd>';
+    emptyHint.innerHTML = '请复制 <code>txwarp://</code>、<code>vless://</code>、<code>hysteria2://</code>、<code>tuic://</code>、<code>anytls://</code>、<code>socks5://</code> 或 <code>http(s)://</code> 链接，按 ' + kbd + ' 或点击下方按钮完成导入；导入 2 个以上节点后可点击上方「链式代理」一键组合。';
+  }
+
   // Independent TUN toggle
   const tunToggle = $('tun-toggle');
-  tunToggle.checked = tunEnabled;
-  tunToggle.disabled = busy || on || going;
+  tunToggle.checked = !mac && tunEnabled;
+  tunToggle.disabled = mac || busy || on || going;
   const tunSub = $('tun-sub');
   if (tunActive) {
     const udpSuffix = status.udp_supported === true ? '（TCP + UDP）' : '（TCP）';
@@ -438,7 +462,7 @@ function render() {
     captureEl.textContent = 'TUN 虚拟网卡 · ' + modeNames[mode];
     captureEl.className = 'metric-value ok';
   } else if (proxyOn) {
-    captureEl.textContent = 'Windows 系统代理 · ' + modeNames[mode];
+    captureEl.textContent = sysProxyLabel() + ' · ' + modeNames[mode];
     captureEl.className = 'metric-value ok';
   } else {
     captureEl.textContent = '未启用（' + (tunEnabled ? 'TUN + ' : '') + modeNames[mode] + '）';
@@ -462,9 +486,9 @@ function render() {
     warningParts.push('检测到其他代理软件的虚拟网卡（' + extTun + '）正在接管系统默认路由，txlite 已自动绕过该虚拟网卡连接服务器；为避免本地分流冲突，建议关闭其他代理软件的 TUN 模式。');
   }
   if (taken && tunActive) {
-    warningParts.push('检测到 Windows 系统代理被其他程序开启' + (tunProxyConflict ? '（' + tunProxyConflict + '）' : '') + '，浏览器等应用可能会绕过 TUN 虚拟网卡。');
+    warningParts.push('检测到 ' + sysProxyLabel() + '被其他程序开启' + (tunProxyConflict ? '（' + tunProxyConflict + '）' : '') + '，浏览器等应用可能会绕过 TUN 虚拟网卡。');
   } else if (taken) {
-    warningParts.push('Windows 系统代理已被其他软件接管，部分应用可能未经过 txlite。');
+    warningParts.push(sysProxyLabel() + '已被其他软件接管，部分应用可能未经过 txlite。');
   }
   const warning = warningParts.join(' ');
   $('banner-text').textContent = warning;
@@ -925,7 +949,13 @@ function hydrateSettings(force) {
       : '随版本内置') +
     '（MetaCubeX meta-rules-dat）';
 
+  const mac = isMac();
   $('info-ports').textContent = status.socks ? ('SOCKS5 ' + status.socks + '  /  HTTP ' + status.http) : '—';
+  if ($('info-tun-label')) $('info-tun-label').hidden = mac;
+  if ($('info-tun')) $('info-tun').hidden = mac;
+  if ($('btn-recover-proxy')) $('btn-recover-proxy').textContent = mac ? '恢复系统代理' : '恢复系统代理 / TUN';
+  const traySettingBtn = document.querySelector('.close-action-btn[data-close-action="tray"]');
+  if (traySettingBtn) traySettingBtn.textContent = mac ? '隐藏到后台' : '最小化至托盘';
   $('info-tun').textContent = !tun.supported
     ? '当前系统不支持'
     : !tun.assets_ready
@@ -1541,7 +1571,7 @@ $('connect-btn').onclick = () => task(connected() ? '断开' : '连接', async (
     const hadProxy = status.system_proxy === true && status.system_proxy_taken !== true;
     const hadTun = status.tun_active === true;
     await bridge().Disconnect();
-    const msg = hadTun ? '已断开，TUN 虚拟网卡与 DNS 已恢复' : hadProxy ? '已断开，Windows 系统代理已恢复' : '已断开连接';
+    const msg = hadTun ? '已断开，TUN 虚拟网卡与 DNS 已恢复' : hadProxy ? ('已断开，' + sysProxyLabel() + '已恢复') : '已断开连接';
     log(msg);
     toast(msg);
     return;
@@ -1686,7 +1716,8 @@ $('btn-update-rules').onclick = () => task('更新分流规则', async () => {
 
 const doRecover = () => task('恢复网络', async () => {
   await bridge().RecoverProxy();
-  log('已恢复 Windows 原有系统代理与 TUN 网络状态', 'ok');
+  const msg = isMac() ? '已恢复 macOS 原有系统代理设置' : '已恢复 Windows 原有系统代理与 TUN 网络状态';
+  log(msg, 'ok');
   toast('网络状态已恢复', 'ok');
 });
 $('btn-recover-proxy').onclick = doRecover;
@@ -1718,7 +1749,7 @@ for (const btn of document.querySelectorAll('.close-action-btn')) {
       await bridge().SaveCloseAction(act);
       status.close_action = act;
       updateCloseActionButtons();
-      const labels = { ask: '每次询问', tray: '最小化至托盘', quit: '断开并退出' };
+      const labels = { ask: '每次询问', tray: isMac() ? '隐藏到后台' : '最小化至托盘', quit: '断开并退出' };
       toast('关闭窗口行为已设为「' + (labels[act] || act) + '」', 'ok');
     } catch (e) {
       toast(errText(e), 'err');
@@ -1760,7 +1791,7 @@ $('filter').oninput = () => render();
 
 document.addEventListener('keydown', e => {
   if (dlg.open || closeDlg.open || e.target.matches('input, textarea, select')) return;
-  if (e.ctrlKey && e.key.toLowerCase() === 'v') {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
     e.preventDefault();
     $('import-clipboard').click();
     return;

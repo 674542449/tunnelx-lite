@@ -1,0 +1,103 @@
+name: Build macOS Apple Silicon DMG
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional existing GitHub Release tag to attach DMG to (e.g. v0.9.5)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      - name: Verify vendor patches
+        run: python3 scripts/patch-vendor.py
+
+      - name: Run macOS Go tests
+        run: go test -mod=vendor -tags=http2legacy -count=1 ./internal/systemproxy ./internal/app ./internal/client ./internal/share ./internal/proxyclient
+
+      - name: Install Wails CLI v2.16.0
+        run: |
+          set -euo pipefail
+          go install github.com/wailsapp/wails/v2/cmd/wails@v2.16.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Build Apple Silicon App (darwin/arm64)
+        working-directory: gui
+        run: |
+          set -euo pipefail
+          rm -rf build/bin/*.app
+          wails build -platform darwin/arm64 -m -nosyncgomod -s -skipbindings -tags http2legacy -o txlite
+          APP_PATH="$(find build/bin -maxdepth 1 -name '*.app' -print -quit)"
+          test -n "$APP_PATH" && test -d "$APP_PATH"
+          BIN_PATH="$(find "$APP_PATH/Contents/MacOS" -maxdepth 1 -type f -print -quit)"
+          test -n "$BIN_PATH" && test -f "$BIN_PATH"
+          ARCHS="$(lipo -archs "$BIN_PATH" | xargs)"
+          echo "Built app=$APP_PATH bin=$BIN_PATH archs=$ARCHS"
+          test "$ARCHS" = "arm64"
+          codesign --force --deep --sign - "$APP_PATH"
+          codesign --verify --deep --strict "$APP_PATH"
+
+      - name: Package Apple Silicon DMG
+        run: |
+          set -euo pipefail
+          APP_PATH="$(find gui/build/bin -maxdepth 1 -name '*.app' -print -quit)"
+          mkdir -p dist-macos/dmg-src dist-macos/out
+          cp -R "$APP_PATH" dist-macos/dmg-src/txlite.app
+          ln -s /Applications dist-macos/dmg-src/Applications
+          hdiutil create -volname "txlite" -srcfolder dist-macos/dmg-src -ov -format UDZO dist-macos/out/txlite-macos-arm64.dmg
+          (cd dist-macos/out && shasum -a 256 txlite-macos-arm64.dmg | tee txlite-macos-arm64.dmg.sha256)
+          ls -lh dist-macos/out/
+
+      - name: Upload DMG build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: txlite-macos-arm64
+          path: |
+            dist-macos/out/txlite-macos-arm64.dmg
+            dist-macos/out/txlite-macos-arm64.dmg.sha256
+
+      - name: Attach DMG to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          TAG=""
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          elif [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          fi
+          if [ -z "$TAG" ]; then
+            echo "No release tag specified; skipping Release upload."
+            exit 0
+          fi
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG does not exist yet; skipping Release upload."
+            exit 0
+          fi
+          gh release upload "$TAG" dist-macos/out/txlite-macos-arm64.dmg --clobber
+          if gh release download "$TAG" -p SHA256SUMS -O dist-macos/SHA256SUMS 2>/dev/null; then
+            tr -d '\r' < dist-macos/SHA256SUMS | grep -v 'txlite-macos-arm64.dmg' > dist-macos/SHA256SUMS.new || true
+            cat dist-macos/out/txlite-macos-arm64.dmg.sha256 >> dist-macos/SHA256SUMS.new
+            mv dist-macos/SHA256SUMS.new dist-macos/SHA256SUMS
+            gh release upload "$TAG" dist-macos/SHA256SUMS --clobber
+          fi

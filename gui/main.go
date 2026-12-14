@@ -1,4 +1,4 @@
-//go:build windows
+//go:build windows || darwin
 
 package main
 
@@ -10,18 +10,14 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"sync/atomic"
 	"time"
 
-	"github.com/getlantern/systray"
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
 	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
-	"github.com/wailsapp/wails/v2/pkg/options/windows"
 	rt "github.com/wailsapp/wails/v2/pkg/runtime"
 
 	"github.com/674542449/tunnelx-lite/internal/app"
@@ -33,11 +29,6 @@ import (
 
 //go:embed ui/*
 var assets embed.FS
-
-//go:embed build/windows/tray.ico
-var trayIcon []byte
-
-const webView2URL = "https://developer.microsoft.com/en-us/microsoft-edge/webview2/"
 
 type App struct {
 	engine             *app.Engine
@@ -56,6 +47,8 @@ type ImportResult struct {
 func (a *App) Status() map[string]any {
 	s := a.engine.Status()
 	s["data_directory"] = a.dataDir
+	s["platform"] = runtime.GOOS
+	s["arch"] = runtime.GOARCH
 	if a.closePromptPending.Swap(false) {
 		s["close_prompt_pending"] = true
 	}
@@ -114,10 +107,7 @@ func (a *App) BrowseProcessExe() (string, error) {
 	if a.ctx == nil {
 		return "", errors.New("窗口尚未就绪")
 	}
-	return rt.OpenFileDialog(a.ctx, rt.OpenDialogOptions{
-		Title:   "选择需要直连的程序 (.exe)",
-		Filters: []rt.FileFilter{{DisplayName: "可执行程序 (*.exe)", Pattern: "*.exe"}},
-	})
+	return browseProcessExe(a.ctx)
 }
 func (a *App) SaveCloseAction(action string) error {
 	return a.engine.SaveCloseAction(action)
@@ -131,7 +121,7 @@ func (a *App) SaveTransport(t string) error { return a.engine.SaveTransport(t) }
 func (a *App) RecoverProxy() error          { return a.engine.RecoverProxy() }
 func (a *App) ConnLogs() []app.ConnLog      { return a.engine.ConnLogs() }
 func (a *App) OpenLogs() error {
-	return exec.Command("explorer.exe", filepath.Join(a.dataDir, "logs")).Start()
+	return openLogsDir(a.dataDir)
 }
 func (a *App) ExportDiagnostics() (string, error) {
 	path, err := rt.SaveFileDialog(a.ctx, rt.SaveDialogOptions{Title: "导出脱敏诊断报告", DefaultFilename: "txlite-diagnostics-" + time.Now().Format("20060102-150405") + ".txt", Filters: []rt.FileFilter{{DisplayName: "文本文件 (*.txt)", Pattern: "*.txt"}}, CanCreateDirectories: true})
@@ -178,7 +168,7 @@ func (a *App) Quit() error {
 	if a.ctx != nil {
 		rt.WindowHide(a.ctx)
 	}
-	systray.Quit()
+	onAppShutdownPlatform()
 	// 硬超时看门狗：即使系统底层驱动、WMI 或 WebView2 拆卸异常挂起，也绝不允许进程残留后台。
 	go func() {
 		time.Sleep(6 * time.Second)
@@ -246,50 +236,12 @@ func (a *App) startup(ctx context.Context) {
 	// Shutting down or signing out while connected must not leave Windows
 	// pointing at a proxy or TUN NRPT DNS rule that is about to disappear.
 	watchSessionEnd(func() { _ = a.engine.ReleaseNetwork() })
-	// systray 创建隐藏 Win32 窗口并运行 GetMessageW 消息泵，必须独占绑定同一个 OS 线程，
-	// 否则 Go 调度器迁移协程会导致托盘菜单点击无响应以及 Quit() 时 WM_CLOSE 投递失效。
-	go func() {
-		runtime.LockOSThread()
-		systray.Run(func() {
-			systray.SetIcon(trayIcon)
-			systray.SetTitle("txlite")
-			systray.SetTooltip("txlite")
-			show := systray.AddMenuItem("显示主界面", "")
-			toggle := systray.AddMenuItem("连接 / 断开", "")
-			systray.AddSeparator()
-			quit := systray.AddMenuItem("退出", "")
-			go func() {
-				for {
-					select {
-					case <-ctx.Done():
-						return
-					case <-show.ClickedCh:
-						rt.WindowShow(ctx)
-					case <-toggle.ClickedCh:
-						go a.toggleConnection()
-					case <-quit.ClickedCh:
-						_ = a.Quit()
-						return
-					}
-				}
-			}()
-		}, func() {})
-	}()
-}
-
-func dataDirectory(exeDir, stateDir string) (string, error) {
-	if stateDir != "" {
-		return filepath.Abs(stateDir)
-	}
-	// A "portable" folder next to the program keeps everything beside it.
-	if info, err := os.Stat(filepath.Join(exeDir, "portable")); err == nil && info.IsDir() {
-		return filepath.Join(exeDir, "portable"), nil
-	}
-	local := os.Getenv("LOCALAPPDATA")
-	if strings.TrimSpace(local) == "" {
-		return "", errors.New("无法确定本机应用数据目录，请使用 -state-dir 指定可写位置")
-	}
-	return filepath.Join(local, "txlite"), nil
+	startTray(
+		ctx,
+		func() { rt.WindowShow(ctx) },
+		a.toggleConnection,
+		func() { _ = a.Quit() },
+	)
 }
 
 func run() error {
@@ -317,28 +269,25 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	messages := windows.DefaultMessages()
-	messages.MissingRequirements, messages.Error = "txlite · 缺少运行环境", "txlite · 启动失败"
-	messages.Webview2NotInstalled = "Microsoft Edge WebView2 运行时尚未安装或需要更新"
-	messages.ContactAdmin = "txlite 需要 Microsoft Edge WebView2 Runtime。\n请从微软官网安装 Evergreen Runtime 后重新打开：\n" + webView2URL
 	geometry := loadWindowState(dir)
-	return wails.Run(&options.App{
+	opts := &options.App{
 		Title: "txlite", Width: geometry.Width, Height: geometry.Height, MinWidth: 800, MinHeight: 540,
 		AssetServer: &assetserver.Options{Assets: ui}, BackgroundColour: &options.RGBA{R: 244, G: 246, B: 250, A: 255},
 		OnStartup: a.startup, OnBeforeClose: a.onBeforeClose,
-		OnShutdown: func(context.Context) { systray.Quit(); _ = engine.Shutdown() }, HideWindowOnClose: false, Bind: []any{a},
+		OnShutdown: func(context.Context) { onAppShutdownPlatform(); _ = engine.Shutdown() }, HideWindowOnClose: false, Bind: []any{a},
 		SingleInstanceLock: &options.SingleInstanceLock{UniqueId: "7c8bd4f0-0e3f-4b1b-9f1a-3b1e1d7c6a11", OnSecondInstanceLaunch: func(options.SecondInstanceData) {
 			if a.ctx != nil {
 				rt.WindowShow(a.ctx)
 			}
 		}},
-		Windows: &windows.Options{Theme: windows.SystemDefault, Messages: messages, WebviewUserDataPath: filepath.Join(dir, "webview2")},
-	})
+	}
+	applyPlatformOptions(opts, dir)
+	return wails.Run(opts)
 }
 
 func main() {
 	if err := run(); err != nil {
-		message := "txlite 启动失败。\n" + err.Error() + "\n\n如果提示 WebView2 缺失，请安装：" + webView2URL
+		message := "txlite 启动失败。\n" + err.Error() + startupErrorHint()
 		fmt.Fprintln(os.Stderr, message)
 		systemproxy.ShowError(message)
 		os.Exit(1)

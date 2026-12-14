@@ -480,6 +480,7 @@ button, input, select, textarea { font: inherit; color: var(--text); }
   padding-top: 8px;
   border-top: 1px solid var(--line);
 }
+.tun-row[hidden], .card[hidden], dt[hidden], dd[hidden] { display: none; }
 .tun-meta { display: flex; flex-direction: column; min-width: 0; }
 .tun-title { font-size: 12px; font-weight: 600; }
 .tun-sub { font-size: 11px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

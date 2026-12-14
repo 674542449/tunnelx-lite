@@ -26,7 +26,7 @@ try {
       </div>
       <div class="brand-info">
         <strong class="brand-name">txlite</strong>
-        <span class="brand-ver" id="brand-version">v0.9.4</span>
+        <span class="brand-ver" id="brand-version">v0.9.5</span>
       </div>
     </div>
 
@@ -87,7 +87,7 @@ try {
         </div>
       </div>
 
-      <div class="tun-row">
+      <div class="tun-row" id="tun-row">
         <div class="tun-meta">
           <span class="tun-title">TUN 虚拟网卡</span>
           <span class="tun-sub" id="tun-sub">全局流量接管（支持 TCP / 原生 UDP）</span>
@@ -113,7 +113,7 @@ try {
     <div class="sidebar-footer" aria-label="窗口与退出操作">
       <button type="button" id="btn-hide-tray" class="sidebar-foot-btn" title="将主窗口最小化至系统托盘并保持后台运行">
         <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="7 13 12 18 17 13"/><line x1="12" y1="6" x2="12" y2="18"/></svg>
-        <span>最小化至托盘</span>
+        <span id="btn-hide-tray-label">最小化至托盘</span>
       </button>
       <button type="button" id="btn-quit-app" class="sidebar-foot-btn quit" title="断开代理连接、恢复系统网络设置并退出程序">
         <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
@@ -201,7 +201,7 @@ try {
               <svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L4 6v6c0 5.25 3.4 9.74 8 11 4.6-1.26 8-5.75 8-11V6l-8-4z"/><path d="M12 8v4"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
             </div>
             <h2>尚未添加服务器节点</h2>
-            <p>请复制 <code>txwarp://</code>、<code>vless://</code>、<code>hysteria2://</code>、<code>tuic://</code>、<code>anytls://</code>、<code>socks5://</code> 或 <code>http(s)://</code> 链接，按 <kbd>Ctrl</kbd>+<kbd>V</kbd> 或点击下方按钮完成导入；导入 2 个以上节点后可点击上方「链式代理」一键组合。</p>
+            <p id="empty-paste-hint">请复制 <code>txwarp://</code>、<code>vless://</code>、<code>hysteria2://</code>、<code>tuic://</code>、<code>anytls://</code>、<code>socks5://</code> 或 <code>http(s)://</code> 链接，按 <kbd>Ctrl</kbd>+<kbd>V</kbd> 或点击下方按钮完成导入；导入 2 个以上节点后可点击上方「链式代理」一键组合。</p>
             <div class="empty-actions">
               <button type="button" id="empty-paste" class="btn btn-accent">从剪贴板导入</button>
               <button type="button" id="empty-manual" class="btn">手动输入链接</button>
@@ -323,7 +323,7 @@ try {
             </div>
           </article>
 
-          <article class="card">
+          <article class="card" id="card-direct-processes">
             <div class="card-head">
               <div>
                 <h2>指定进程直连（含全部子进程）</h2>
@@ -411,7 +411,7 @@ try {
             </div>
             <dl class="kv-list">
               <dt>本地代理</dt><dd class="mono" id="info-ports">—</dd>
-              <dt>TUN 权限</dt><dd id="info-tun">—</dd>
+              <dt id="info-tun-label">TUN 权限</dt><dd id="info-tun">—</dd>
               <dt>数据目录</dt><dd class="mono break-all" id="info-datadir">—</dd>
               <dt>客户端版本</dt><dd class="mono" id="info-version">—</dd>
             </dl>
@@ -491,7 +491,7 @@ try {
       <span>记住本次选择（可在「代理设置」中随时修改）</span>
     </label>
     <div class="dialog-actions">
-      <button type="submit" value="tray" class="btn" autofocus>最小化至托盘</button>
+      <button type="submit" value="tray" class="btn" id="close-tray-btn" autofocus>最小化至托盘</button>
       <button type="submit" value="quit" class="btn btn-danger">断开连接并退出</button>
     </div>
   </form>
