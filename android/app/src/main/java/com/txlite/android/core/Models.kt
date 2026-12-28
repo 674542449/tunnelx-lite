@@ -32,7 +32,7 @@ data class DirectPresetItem(
 )
 
 data class EngineStatus(
-    val version: String = "v0.9.5",
+    val version: String = "v0.9.6",
     val connected: Boolean = false,
     val connectionState: String = "disconnected",
     val connectionStage: String = "disconnected",

@@ -218,12 +218,12 @@ function renderTable(active) {
 
     const famTd = el('td', undefined, 'col-fam');
     const protoMeta = {
-      txwarp: { pill: 'TXWarp', chip: 'TXWARP', desc: 'TXWarp 多路复用加密传输协议（X25519 前向保密）' },
-      vless: { pill: 'REALITY', chip: 'REALITY', desc: 'VLESS + REALITY + Vision（xtls-rprx-vision）传输协议' },
+      txwarp: { pill: 'TXWarp', chip: 'TXWARP', desc: 'TXWarp 多路复用加密传输协议（X25519 前向保密，支持 TCP + UDP）' },
+      vless: { pill: 'REALITY', chip: 'REALITY', desc: 'VLESS + REALITY + Vision（xtls-rprx-vision，支持 TCP + UDP）' },
       hysteria2: { pill: 'Hysteria 2', chip: 'HY2', desc: 'Hysteria 2（QUIC / UDP，支持原生 UDP 中继与拥塞控制）' },
       tuic: { pill: 'TUIC v5', chip: 'TUIC', desc: 'TUIC v5（QUIC / UDP，支持原生 UDP 转发与 BBR）' },
-      anytls: { pill: 'AnyTLS', chip: 'ANYTLS', desc: 'AnyTLS（轻量抗特征 TLS 1.3 + 填充混淆）' },
-      socks5: { pill: 'SOCKS5', chip: 'SOCKS5', desc: '标准 SOCKS5 代理出站（支持做前置或链式落地）' },
+      anytls: { pill: 'AnyTLS', chip: 'ANYTLS', desc: 'AnyTLS（轻量抗特征 TLS 1.3 + 填充混淆，支持 TCP + UoT UDP）' },
+      socks5: { pill: 'SOCKS5', chip: 'SOCKS5', desc: '标准 SOCKS5 代理出站（支持 TCP + UDP，可做前置或链式落地）' },
       http: { pill: 'HTTP', chip: 'HTTP', desc: '标准 HTTP / HTTPS (CONNECT) 代理出站（支持做前置或链式落地）' },
     };
     const proto = protoMeta[s.protocol] ? s.protocol : 'txwarp';
@@ -282,7 +282,7 @@ function render() {
   const mode = pref.proxy_mode === 'global' ? 'global' : 'bypass_cn';
   const tun = status.tun || {};
 
-  $('brand-version').textContent = status.version || 'v0.9.5';
+  $('brand-version').textContent = status.version || 'v0.9.6';
   $('nav-node-count').textContent = String(servers.length);
   $('header-node-count').textContent = servers.length + ' 个节点';
 
@@ -364,12 +364,12 @@ function render() {
   // Transport chip
   const chip = $('transport-chip');
   const protoChipMeta = {
-    txwarp: { chip: 'TXWARP', desc: 'TXWarp 多路复用加密传输（X25519 前向保密）' },
-    vless: { chip: 'REALITY', desc: 'VLESS + REALITY + Vision（xtls-rprx-vision）传输' },
+    txwarp: { chip: 'TXWARP', desc: 'TXWarp 多路复用加密传输（X25519 前向保密，支持 TCP + UDP）' },
+    vless: { chip: 'REALITY', desc: 'VLESS + REALITY + Vision（xtls-rprx-vision，支持 TCP + UDP）' },
     hysteria2: { chip: 'HY2', desc: 'Hysteria 2（QUIC / UDP，支持原生 UDP 中继）' },
     tuic: { chip: 'TUIC', desc: 'TUIC v5（QUIC / UDP，支持原生 UDP 转发）' },
-    anytls: { chip: 'ANYTLS', desc: 'AnyTLS（轻量抗特征 TLS 1.3 + 填充混淆）' },
-    socks5: { chip: 'SOCKS5', desc: 'SOCKS5 代理出站' },
+    anytls: { chip: 'ANYTLS', desc: 'AnyTLS（轻量抗特征 TLS 1.3 + 填充混淆，支持 TCP + UoT UDP）' },
+    socks5: { chip: 'SOCKS5', desc: 'SOCKS5 代理出站（支持 TCP + UDP）' },
     http: { chip: 'HTTP', desc: 'HTTP / HTTPS CONNECT 代理出站' },
   };
   if (on) {

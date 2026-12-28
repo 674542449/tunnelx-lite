@@ -169,12 +169,17 @@ func (m *Mux) Mode() string {
 // ActiveTransport 返回供状态栏、日志与诊断报告使用的当前活跃传输协议名称。
 func (m *Mux) ActiveTransport() string { return m.Mode() }
 
-// SupportsUDP 报告当前节点协议是否支持原生全锥形 UDP 中继转发（非链式下的 Hysteria 2 与 TUIC v5）。
+// SupportsUDP 报告当前节点协议是否支持 UDP 中继转发：
+//   - TXWarp / VLESS / AnyTLS 通过各自 TCP 隧道承载 UDP，直连与链式模式均支持；
+//   - Hysteria 2 / TUIC v5 / SOCKS5 在非链式模式下支持原生 UDP 转发。
 func (m *Mux) SupportsUDP() bool {
+	if m.IsWarp() || m.IsVLESS() || m.IsAnyTLS() {
+		return true
+	}
 	if m.Upstream() != nil {
 		return false
 	}
-	return m.IsHy2() || m.IsTUIC()
+	return m.IsHy2() || m.IsTUIC() || m.IsSOCKS5()
 }
 
 // Prewarm 在后台预先建立 TXWarp 备用条带，降低首包建流延迟；链式场景先预热前置节点。
@@ -376,24 +381,32 @@ func (m *Mux) OpenUDP(ctx context.Context, target string) (PacketTransport, erro
 	if _, p, e := net.SplitHostPort(target); e != nil || p == "" {
 		return nil, errors.New("invalid udp target")
 	}
+	var (
+		us  PacketTransport
+		err error
+	)
 	switch {
+	case m.IsWarp():
+		us, err = m.openWarpUDP(ctx, target)
+	case m.IsVLESS():
+		us, err = m.openVLESSUDP(ctx, target)
 	case m.IsHy2():
-		us, err := m.openHy2UDP(ctx, target)
-		if err != nil {
-			m.recordOpenFailure(ctx, "open_udp", err)
-		}
-		return us, err
+		us, err = m.openHy2UDP(ctx, target)
 	case m.IsTUIC():
-		us, err := m.openTUICUDP(ctx, target)
-		if err != nil {
-			m.recordOpenFailure(ctx, "open_udp", err)
-		}
-		return us, err
+		us, err = m.openTUICUDP(ctx, target)
+	case m.IsAnyTLS():
+		us, err = m.openAnyTLSUDP(ctx, target)
+	case m.IsSOCKS5() && m.Upstream() == nil:
+		us, err = m.openSOCKS5UDP(ctx, target)
 	default:
 		m.Stats.UDPDropped.Add(1)
 		m.recordOpenFailure(ctx, "open_udp", errUDPDisabled)
 		return nil, errUDPDisabled
 	}
+	if err != nil {
+		m.recordOpenFailure(ctx, "open_udp", err)
+	}
+	return us, err
 }
 
 func (m *Mux) Close() error {

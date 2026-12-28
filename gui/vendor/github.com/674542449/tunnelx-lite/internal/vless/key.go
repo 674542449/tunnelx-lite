@@ -149,7 +149,6 @@ func ShareURL(uuid, host string, port int, sni, pbk, sid, name string) string {
 		q.Set("sid", sid)
 	}
 	q.Set("type", "tcp")
-	q.Set("udp", "0")
 	u := url.URL{
 		Scheme:   "vless",
 		User:     url.User(uuid),

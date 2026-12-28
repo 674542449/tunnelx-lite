@@ -98,6 +98,21 @@ func (m *Mux) openVLESSTCP(ctx context.Context, target string) (*Tunnel, error) 
 	return t, nil
 }
 
+func (m *Mux) openVLESSUDP(ctx context.Context, target string) (PacketTransport, error) {
+	vc, err := m.vlessClient()
+	if err != nil {
+		return nil, err
+	}
+	us, err := vc.OpenUDP(ctx, target)
+	if err != nil {
+		return nil, err
+	}
+	m.Stats.UDPStreams.Add(1)
+	m.Stats.VLESSDials.Store(vc.DialCount())
+	flowFrom(ctx).openedOn(&Tunnel{transport: "vless", carrierID: "vless"})
+	return us, nil
+}
+
 func (m *Mux) closeVLESS() {
 	m.vlessMu.Lock()
 	m.vless = nil

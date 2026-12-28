@@ -21,6 +21,7 @@ import (
 	"github.com/674542449/tunnelx-lite/internal/server"
 	"github.com/674542449/tunnelx-lite/internal/vless"
 	"github.com/674542449/tunnelx-lite/internal/warp"
+	"github.com/xtls/reality"
 )
 
 func freeTCPPort(t *testing.T) int {
@@ -221,6 +222,7 @@ func TestMultiPortEndToEndProtocolsTCPAndUDP(t *testing.T) {
 	pinHex := config.CertPinSHA256(leaf)
 
 	warpPort := freeTCPPort(t)
+	vlessPort := freeTCPPort(t)
 	hy2Port := freeUDPPort(t)
 	tuicPort := freeUDPPort(t)
 	anytlsPort := freeTCPPort(t)
@@ -228,23 +230,37 @@ func TestMultiPortEndToEndProtocolsTCPAndUDP(t *testing.T) {
 	warpPriv, warpPub, _ := warp.GenerateKeyPair()
 	warpTok := randToken(t)
 	tuicUUID := vless.GenerateUUID()
+	vlessUUID := vless.GenerateUUID()
+	rPriv, rPub, _ := vless.GenerateRealityKeyPair()
+	rSID := vless.GenerateShortID()
+	const realitySNI = "itunes.apple.com"
+	for _, alpn := range []string{"0", "1", "2"} {
+		reality.GlobalPostHandshakeRecordsLens.Store(realitySNI+":443 "+realitySNI+" "+alpn, []int{})
+	}
 
 	srv, err := server.New(config.Server{
-		WarpListen:     net.JoinHostPort("127.0.0.1", strconv.Itoa(warpPort)),
-		WarpPrivateKey: warpPriv,
-		Tokens:         []string{warpTok},
-		Hy2Listen:      net.JoinHostPort("127.0.0.1", strconv.Itoa(hy2Port)),
-		Hy2Password:    "hy2-e2e-pass",
-		TUICListen:     net.JoinHostPort("127.0.0.1", strconv.Itoa(tuicPort)),
-		TUICUUID:       tuicUUID,
-		TUICPassword:   "tuic-e2e-pass",
-		AnyTLSListen:   net.JoinHostPort("127.0.0.1", strconv.Itoa(anytlsPort)),
-		AnyTLSPassword: "anytls-e2e-pass",
-		CertFile:       certFile,
-		KeyFile:        keyFile,
+		WarpListen:        net.JoinHostPort("127.0.0.1", strconv.Itoa(warpPort)),
+		WarpPrivateKey:    warpPriv,
+		Tokens:            []string{warpTok},
+		VLESSListen:       net.JoinHostPort("127.0.0.1", strconv.Itoa(vlessPort)),
+		RealityUUID:       vlessUUID,
+		RealityPrivateKey: rPriv,
+		RealityShortID:    rSID,
+		RealityDest:       realitySNI + ":443",
+		RealityNames:      []string{realitySNI},
+		Hy2Listen:         net.JoinHostPort("127.0.0.1", strconv.Itoa(hy2Port)),
+		Hy2Password:       "hy2-e2e-pass",
+		TUICListen:        net.JoinHostPort("127.0.0.1", strconv.Itoa(tuicPort)),
+		TUICUUID:          tuicUUID,
+		TUICPassword:      "tuic-e2e-pass",
+		AnyTLSListen:      net.JoinHostPort("127.0.0.1", strconv.Itoa(anytlsPort)),
+		AnyTLSPassword:    "anytls-e2e-pass",
+		CertFile:          certFile,
+		KeyFile:           keyFile,
 		AllowedPrivateTargets: []string{
 			echoTCP,
 			echoUDP,
+			net.JoinHostPort("127.0.0.1", strconv.Itoa(anytlsPort)),
 		},
 		Network:    "tcp4",
 		OutboundIP: "ipv4",
@@ -256,9 +272,9 @@ func TestMultiPortEndToEndProtocolsTCPAndUDP(t *testing.T) {
 	t.Cleanup(cancel)
 	go func() { _ = srv.Serve(ctx) }()
 
-	// 等待 4 个端口就绪
+	// 等待 5 个端口就绪
 	for i := 0; i < 60; i++ {
-		if srv.WarpAddr() != nil && srv.Hy2Addr() != nil && srv.TUICAddr() != nil && srv.AnyTLSAddr() != nil {
+		if srv.WarpAddr() != nil && srv.VLESSAddr() != nil && srv.Hy2Addr() != nil && srv.TUICAddr() != nil && srv.AnyTLSAddr() != nil {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -266,6 +282,7 @@ func TestMultiPortEndToEndProtocolsTCPAndUDP(t *testing.T) {
 
 	links := []Link{
 		{Protocol: WarpScheme, Name: "E2E TXWarp", Host: "127.0.0.1", Port: warpPort, Token: warpTok, WarpPublicKey: warpPub},
+		{Protocol: VLESSScheme, Name: "E2E VLESS", Host: "127.0.0.1", Port: vlessPort, Token: vlessUUID, RealityPublicKey: rPub, RealityShortID: rSID, ServerName: realitySNI, RealityFingerprint: "chrome", VLESSFlow: vless.FlowVision},
 		{Protocol: Hy2Scheme, Name: "E2E Hy2", Host: "127.0.0.1", Port: hy2Port, Token: "hy2-e2e-pass", ServerName: "bing.com", CertPin: pinHex, Insecure: true},
 		{Protocol: TUICScheme, Name: "E2E TUIC", Host: "127.0.0.1", Port: tuicPort, UUID: tuicUUID, Token: "tuic-e2e-pass", ServerName: "bing.com", ALPN: "h3", UDPRelayMode: "native", CertPin: pinHex, Insecure: true},
 		{Protocol: AnyTLSScheme, Name: "E2E AnyTLS", Host: "127.0.0.1", Port: anytlsPort, Token: "anytls-e2e-pass", ServerName: "bing.com", CertPin: pinHex, Insecure: true},
@@ -278,11 +295,17 @@ func TestMultiPortEndToEndProtocolsTCPAndUDP(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Parse failed: %v", err)
 			}
+			if !parsed.SupportsUDP() {
+				t.Fatalf("expected %s to report SupportsUDP=true", l.Protocol)
+			}
 			m, err := client.New(parsed.Client("127.0.0.1"))
 			if err != nil {
 				t.Fatalf("client.New failed: %v", err)
 			}
 			defer m.Close()
+			if !m.SupportsUDP() {
+				t.Fatalf("expected Mux(%s).SupportsUDP=true", l.Protocol)
+			}
 
 			pctx, pcancel := context.WithTimeout(ctx, 8*time.Second)
 			defer pcancel()
@@ -311,27 +334,56 @@ func TestMultiPortEndToEndProtocolsTCPAndUDP(t *testing.T) {
 			}
 			_ = st.Close()
 
-			// UDP 能力区分校验
-			if l.SupportsUDP() {
-				us, err := m.OpenUDP(pctx, echoUDP)
-				if err != nil {
-					t.Fatalf("OpenUDP(%s) failed: %v", l.Protocol, err)
-				}
-				msg := []byte("native-udp-echo-" + l.Protocol)
-				if err := us.Send(msg); err != nil {
-					us.Close()
-					t.Fatalf("UDP Send failed: %v", err)
-				}
-				reply, err := us.Receive(pctx)
+			// 全部五协议均验证 UDP 端到端转发
+			us, err := m.OpenUDP(pctx, echoUDP)
+			if err != nil {
+				t.Fatalf("OpenUDP(%s) failed: %v", l.Protocol, err)
+			}
+			msg := []byte("full-udp-echo-" + l.Protocol)
+			if err := us.Send(msg); err != nil {
 				us.Close()
-				if err != nil || !bytes.Equal(reply, msg) {
-					t.Fatalf("UDP echo mismatch (%s): got=%q err=%v", l.Protocol, reply, err)
-				}
-			} else {
-				if _, err := m.OpenUDP(pctx, echoUDP); err == nil {
-					t.Fatalf("expected OpenUDP to fail on TCP-only %s", l.Protocol)
-				}
+				t.Fatalf("UDP Send failed: %v", err)
+			}
+			reply, err := us.Receive(pctx)
+			us.Close()
+			if err != nil || !bytes.Equal(reply, msg) {
+				t.Fatalf("UDP echo mismatch (%s): got=%q err=%v", l.Protocol, reply, err)
 			}
 		})
 	}
+
+	// 验证链式代理（TXWarp 前置 -> AnyTLS 落地）同样完整支持 UDP 转发
+	t.Run("chained_warp_to_anytls_udp", func(t *testing.T) {
+		frontMux, err := client.New(links[0].Client("127.0.0.1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		landingCfg := links[4].Client("127.0.0.1")
+		landingCfg.Chained = true
+		landingMux, err := client.New(landingCfg)
+		if err != nil {
+			frontMux.Close()
+			t.Fatal(err)
+		}
+		landingMux.SetUpstream(frontMux)
+		defer landingMux.Close()
+		if !landingMux.SupportsUDP() {
+			t.Fatal("expected chained AnyTLS landing mux to support UDP")
+		}
+		pctx, pcancel := context.WithTimeout(ctx, 8*time.Second)
+		defer pcancel()
+		us, err := landingMux.OpenUDP(pctx, echoUDP)
+		if err != nil {
+			t.Fatalf("chained OpenUDP failed: %v", err)
+		}
+		defer us.Close()
+		msg := []byte("chained-udp-ok")
+		if err := us.Send(msg); err != nil {
+			t.Fatalf("chained UDP Send failed: %v", err)
+		}
+		got, err := us.Receive(pctx)
+		if err != nil || !bytes.Equal(got, msg) {
+			t.Fatalf("chained UDP Receive mismatch: got=%q err=%v", got, err)
+		}
+	})
 }

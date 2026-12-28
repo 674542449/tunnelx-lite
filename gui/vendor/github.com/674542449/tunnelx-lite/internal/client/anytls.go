@@ -115,6 +115,21 @@ func (m *Mux) openAnyTLSTCP(ctx context.Context, target string) (*Tunnel, error)
 	return t, nil
 }
 
+func (m *Mux) openAnyTLSUDP(ctx context.Context, target string) (PacketTransport, error) {
+	ac, err := m.anytlsClient()
+	if err != nil {
+		return nil, err
+	}
+	us, err := ac.OpenUDP(ctx, target)
+	if err != nil {
+		return nil, err
+	}
+	m.Stats.UDPStreams.Add(1)
+	m.Stats.AnyTLSDials.Store(ac.DialCount())
+	flowFrom(ctx).openedOn(&Tunnel{transport: "anytls", carrierID: "anytls"})
+	return us, nil
+}
+
 func (m *Mux) resetAnyTLSCarriers() {
 	m.anytlsMu.Lock()
 	ac := m.anytls

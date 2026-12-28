@@ -617,12 +617,7 @@ func (a *tuicServerUDPAssoc) readLoop() {
 			return
 		}
 		a.lastSeen.Store(time.Now().UnixNano())
-		if n > 0 && a.sess.srv.cfg.Limiter != nil {
-			if werr := a.sess.srv.cfg.Limiter.Wait(a.sess.ctx, n); werr != nil {
-				return
-			}
-		}
-		if a.sess.srv.cfg.DownLimiter != nil {
+		if n > 0 && a.sess.srv.cfg.DownLimiter != nil {
 			if werr := a.sess.srv.cfg.DownLimiter.Wait(a.sess.ctx, n); werr != nil {
 				return
 			}

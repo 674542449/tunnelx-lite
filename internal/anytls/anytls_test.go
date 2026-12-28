@@ -9,16 +9,20 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/binary"
 	"errors"
 	"io"
 	"math/big"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/674542449/tunnelx-lite/internal/config"
+	"github.com/sagernet/sing/common/buf"
+	M "github.com/sagernet/sing/common/metadata"
 )
 
 type blockPort9Dialer struct{}
@@ -38,6 +42,14 @@ func (blockPort9Dialer) ResolveTarget(_ context.Context, host, target string) ([
 func (blockPort9Dialer) DialTargetTCP(ctx context.Context, ips []net.IP, port string) (net.Conn, error) {
 	var d net.Dialer
 	return d.DialContext(ctx, "tcp", net.JoinHostPort(ips[0].String(), port))
+}
+
+func (blockPort9Dialer) DialTargetUDP(ip net.IP, port int) (*net.UDPConn, error) {
+	return net.DialUDP("udp4", nil, &net.UDPAddr{IP: ip, Port: port})
+}
+
+func (blockPort9Dialer) ListenTargetUDP() (*net.UDPConn, error) {
+	return net.ListenUDP("udp4", nil)
 }
 
 func makeSelfSignedCert(t *testing.T, dnsName string) (tls.Certificate, string) {
@@ -275,5 +287,153 @@ func TestAnyTLSUpstreamEOFDoesNotStall30s(t *testing.T) {
 	}
 	if elapsed := time.Since(started); elapsed > 2*time.Second {
 		t.Fatalf("expected EOF without 30s stall, took %v", elapsed)
+	}
+}
+
+func TestAnyTLSUoTv1Andv2UDP(t *testing.T) {
+	startUDPEcho := func(prefix string) (*net.UDPConn, M.Socksaddr) {
+		t.Helper()
+		pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = pc.Close() })
+		go func() {
+			b := make([]byte, 65535)
+			for {
+				n, addr, err := pc.ReadFromUDP(b)
+				if err != nil {
+					return
+				}
+				_, _ = pc.WriteToUDP(append([]byte(prefix), b[:n]...), addr)
+			}
+		}()
+		ua := pc.LocalAddr().(*net.UDPAddr)
+		return pc, M.SocksaddrFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), uint16(ua.Port))
+	}
+
+	echo1, dst1 := startUDPEcho("U1:")
+	_, dst2 := startUDPEcho("U2:")
+
+	cert, pin := makeSelfSignedCert(t, "anytls.udp.invalid")
+	var uploaded, downloaded atomic.Int64
+	srv, err := NewServer(ServerConfig{
+		Listen:       "127.0.0.1:0",
+		Network:      "tcp4",
+		Password:     "udp-anytls-pass",
+		Certificates: []tls.Certificate{cert},
+		Dialer:       blockPort9Dialer{},
+		Uploaded:     &uploaded,
+		Downloaded:   &downloaded,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Serve(ctx) }()
+	defer srv.Close()
+
+	cli, err := NewClient(ClientConfig{
+		ServerIP:   "127.0.0.1",
+		Port:       srv.Addr().(*net.TCPAddr).Port,
+		Password:   "udp-anytls-pass",
+		ServerName: "anytls.udp.invalid",
+		PinSHA256:  pin,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	tctx, tcancel := context.WithTimeout(ctx, 5*time.Second)
+	defer tcancel()
+
+	// 1. UoT v2 connected via Client.OpenUDP
+	us, err := cli.OpenUDP(tctx, echo1.LocalAddr().String())
+	if err != nil {
+		t.Fatalf("OpenUDP failed: %v", err)
+	}
+	for _, msg := range [][]byte{[]byte("hello-anytls-uot-v2"), bytes.Repeat([]byte("BIG"), 1024)} {
+		if err := us.Send(msg); err != nil {
+			t.Fatalf("OpenUDP Send failed: %v", err)
+		}
+		got, err := us.Receive(tctx)
+		if err != nil || !bytes.Equal(got, append([]byte("U1:"), msg...)) {
+			t.Fatalf("OpenUDP Receive mismatch: got=%d err=%v", len(got), err)
+		}
+	}
+	_ = us.Close()
+
+	// 2. UoT v2 unconnected Full-Cone (multi-target) + UoT v1 legacy
+	ac, err := cli.ensureClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, isV2 := range []bool{true, false} {
+		magic := uotMagicAddressV1
+		if isV2 {
+			magic = uotMagicAddressV2
+		}
+		st, err := ac.CreateProxy(tctx, M.Socksaddr{Fqdn: magic})
+		if err != nil {
+			t.Fatalf("CreateProxy(%s) failed: %v", magic, err)
+		}
+		if isV2 {
+			hdr := buf.NewSize(1 + M.SocksaddrSerializer.AddrPortLen(M.SocksaddrFrom(netip.IPv4Unspecified(), 0)))
+			_ = hdr.WriteByte(0) // isConnect = false
+			_ = M.SocksaddrSerializer.WriteAddrPort(hdr, M.SocksaddrFrom(netip.IPv4Unspecified(), 0))
+			if _, err := st.Write(hdr.Bytes()); err != nil {
+				hdr.Release()
+				st.Close()
+				t.Fatal(err)
+			}
+			hdr.Release()
+		}
+		for _, tc := range []struct {
+			dst  M.Socksaddr
+			msg  string
+			want string
+		}{
+			{dst1, "pkt-one", "U1:pkt-one"},
+			{dst2, "pkt-two", "U2:pkt-two"},
+		} {
+			out := buf.NewSize(uotAddrParser.AddrPortLen(tc.dst) + 2 + len(tc.msg))
+			_ = uotAddrParser.WriteAddrPort(out, tc.dst)
+			binary.BigEndian.PutUint16(out.Extend(2), uint16(len(tc.msg)))
+			_, _ = out.WriteString(tc.msg)
+			if _, err := st.Write(out.Bytes()); err != nil {
+				out.Release()
+				st.Close()
+				t.Fatal(err)
+			}
+			out.Release()
+
+			_ = st.SetReadDeadline(time.Now().Add(3 * time.Second))
+			from, err := uotAddrParser.ReadAddrPort(st)
+			if err != nil {
+				st.Close()
+				t.Fatalf("read uot addr (v2=%v) failed: %v", isV2, err)
+			}
+			var plen uint16
+			if err := binary.Read(st, binary.BigEndian, &plen); err != nil {
+				st.Close()
+				t.Fatal(err)
+			}
+			resp := make([]byte, plen)
+			if _, err := io.ReadFull(st, resp); err != nil {
+				st.Close()
+				t.Fatal(err)
+			}
+			if from.Port != tc.dst.Port || string(resp) != tc.want {
+				st.Close()
+				t.Fatalf("uot (v2=%v) mismatch: from=%v got=%q want=%q", isV2, from, resp, tc.want)
+			}
+		}
+		_ = st.Close()
+	}
+
+	if uploaded.Load() == 0 || downloaded.Load() == 0 {
+		t.Fatalf("expected AnyTLS UDP traffic counters > 0, up=%d down=%d", uploaded.Load(), downloaded.Load())
 	}
 }

@@ -153,7 +153,7 @@ func ClashYAML(c Config, id Identity, v4, v6 string) (string, int, error) {
 			if id.CertPinHex != "" {
 				fmt.Fprintf(&pb, "    fingerprint: %s\n", strconv.Quote(id.CertPinHex))
 			}
-			pb.WriteString("    udp: false\n")
+			pb.WriteString("    udp: true\n")
 			pb.WriteString("    idle-session-check-interval: 30\n")
 			pb.WriteString("    idle-session-timeout: 30\n")
 			pb.WriteString("    min-idle-session: 0\n")

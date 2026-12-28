@@ -25,6 +25,28 @@ func (s *Server) DialTargetTCP(ctx context.Context, ips []net.IP, port string) (
 	return dialTarget(ctx, tcpNet, ips, port)
 }
 
+// DialTargetUDP 复用主服务端的出站 IPv4-only UDP 落地策略。
+func (s *Server) DialTargetUDP(ip net.IP, port int) (*net.UDPConn, error) {
+	udpNet := "udp"
+	if s.Config.OutboundIP == "ipv4" {
+		udpNet = "udp4"
+	} else if s.Config.OutboundIP == "ipv6" {
+		udpNet = "udp6"
+	}
+	return net.DialUDP(udpNet, nil, &net.UDPAddr{IP: ip, Port: port})
+}
+
+// ListenTargetUDP 创建未绑定远端地址的出站 UDP Socket（供 VLESS XUDP / AnyTLS UoT Full-Cone 多目标收发使用）。
+func (s *Server) ListenTargetUDP() (*net.UDPConn, error) {
+	udpNet := "udp"
+	if s.Config.OutboundIP == "ipv4" {
+		udpNet = "udp4"
+	} else if s.Config.OutboundIP == "ipv6" {
+		udpNet = "udp6"
+	}
+	return net.ListenUDP(udpNet, nil)
+}
+
 func (s *Server) warpConfigured() bool {
 	return s.Config.WarpPrivateKey != "" && len(s.Config.Tokens) > 0
 }

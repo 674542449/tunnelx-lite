@@ -500,7 +500,55 @@ func (p *Proxy) dialDirectUDPQuery(ctx context.Context, target string, query []b
 	if len(query) > 65535 {
 		return nil, errors.New("DNS packet too large")
 	}
-	// 全场景禁用出站 UDP：即便是本地/直连兜底 DNS 查询，也统一按 RFC 1035 Section 4.2.2 走纯 TCP 53 端口。
+	udpBudget := 1200 * time.Millisecond
+	if dl, ok := ctx.Deadline(); ok {
+		if rem := time.Until(dl); rem > 0 {
+			if split := rem * 3 / 5; split < udpBudget {
+				udpBudget = max(250*time.Millisecond, split)
+			}
+		}
+	}
+	udpCtx, cancelUDP := context.WithTimeout(ctx, udpBudget)
+	resp, err := p.dialDirectRawUDPQuery(udpCtx, target, query)
+	cancelUDP()
+	if err == nil {
+		// 若 UDP 应答设置了 TC (Truncated) 标志位，自动按 RFC 1035 回退至 TCP/53 读取完整应答。
+		if len(resp) >= 12 && (resp[2]&0x02) == 0 {
+			return resp, nil
+		}
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return p.dialDirectTCPQuery(ctx, target, query)
+}
+
+func (p *Proxy) dialDirectRawUDPQuery(ctx context.Context, target string, query []byte) ([]byte, error) {
+	c, err := p.directDialer(2*time.Second).DialContext(ctx, "udp", target)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+	if dl, ok := ctx.Deadline(); ok {
+		c.SetDeadline(dl)
+	} else {
+		c.SetDeadline(time.Now().Add(2 * time.Second))
+	}
+	if _, err = c.Write(query); err != nil {
+		return nil, err
+	}
+	buf := make([]byte, 4096)
+	n, err := c.Read(buf)
+	if err != nil {
+		return nil, err
+	}
+	if n < 12 {
+		return nil, errors.New("short DNS reply")
+	}
+	return buf[:n], nil
+}
+
+func (p *Proxy) dialDirectTCPQuery(ctx context.Context, target string, query []byte) ([]byte, error) {
 	c, err := p.directDialer(2*time.Second).DialContext(ctx, "tcp", target)
 	if err != nil {
 		return nil, err

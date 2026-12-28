@@ -139,6 +139,21 @@ func (m *Mux) openSOCKS5TCP(ctx context.Context, target string) (*Tunnel, error)
 	return t, nil
 }
 
+func (m *Mux) openSOCKS5UDP(ctx context.Context, target string) (PacketTransport, error) {
+	sc, err := m.socks5Client()
+	if err != nil {
+		return nil, err
+	}
+	us, err := sc.OpenUDP(ctx, target)
+	if err != nil {
+		return nil, err
+	}
+	m.Stats.UDPStreams.Add(1)
+	m.Stats.SOCKS5Dials.Store(sc.DialCount())
+	flowFrom(ctx).openedOn(&Tunnel{transport: "socks5", carrierID: "socks5"})
+	return us, nil
+}
+
 func (m *Mux) openHTTPTCP(ctx context.Context, target string) (*Tunnel, error) {
 	hc, err := m.httpClient()
 	if err != nil {

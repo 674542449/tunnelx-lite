@@ -216,11 +216,6 @@ func (p *Proxy) openUDP(ctx context.Context, target string) (PacketTransport, er
 			return p.dialDirectUDP(ctx, target)
 		}
 	}
-	if !p.Mux.SupportsUDP() {
-		flowFrom(ctx).failure("udp_disabled", errUDPDisabled)
-		return nil, errUDPDisabled
-	}
-
 	routeTarget := target
 	if p.TUN {
 		if ip, err := netip.ParseAddr(host); err == nil {
@@ -238,6 +233,11 @@ func (p *Proxy) openUDP(ctx context.Context, target string) (PacketTransport, er
 			}
 		}
 		return p.dialDirectUDP(ctx, dialAddr)
+	}
+
+	if !p.Mux.SupportsUDP() {
+		flowFrom(ctx).failure("udp_disabled", errUDPDisabled)
+		return nil, errUDPDisabled
 	}
 
 	proxyTarget := target
@@ -262,7 +262,14 @@ func (p *Proxy) dialDirectUDP(ctx context.Context, addr string) (PacketTransport
 			r := p.getRouter()
 			if !routing.IsLocalDomain(host) && (r == nil || !r.IsLocalOrPrivateDomain(host)) {
 				if ips, lerr := p.LookupDomesticIPs(ctx, host); lerr == nil && len(ips) > 0 {
-					dialAddr = net.JoinHostPort(ips[0].String(), port)
+					chosen := ips[0]
+					for _, cand := range ips {
+						if cand.Is4() {
+							chosen = cand
+							break
+						}
+					}
+					dialAddr = net.JoinHostPort(chosen.String(), port)
 				}
 			}
 		}
@@ -272,6 +279,7 @@ func (p *Proxy) dialDirectUDP(ctx context.Context, addr string) (PacketTransport
 		flowFrom(ctx).failure("direct_udp_dial", err)
 		return nil, err
 	}
+	flowFrom(ctx).openedOn(&Tunnel{transport: "direct"})
 	return &directUDPConn{Conn: c}, nil
 }
 
@@ -296,12 +304,14 @@ func (d *directUDPConn) Receive(ctx context.Context) ([]byte, error) {
 	for {
 		_ = d.Conn.SetReadDeadline(time.Now().Add(60 * time.Second))
 		n, err := d.Conn.Read(buf)
-		if n > 0 {
+		if err == nil {
 			return append([]byte(nil), buf[:n]...), nil
 		}
-		if err != nil {
-			return nil, err
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() && ctx.Err() == nil {
+			continue
 		}
+		return nil, err
 	}
 }
 

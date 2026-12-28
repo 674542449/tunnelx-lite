@@ -92,6 +92,9 @@ func TestClashYAMLAndSubURLs(t *testing.T) {
 			t.Fatalf("ClashYAML missing %q:\n%s", want, doc)
 		}
 	}
+	if strings.Contains(doc, "udp: false") {
+		t.Fatalf("expected all Clash proxies to enable UDP, got udp: false:\n%s", doc)
+	}
 
 	// 验证仅启用 TXWarp 时不会生成空 Clash 订阅
 	warpOnly := c

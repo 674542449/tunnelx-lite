@@ -14,6 +14,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net"
 	"strconv"
@@ -49,7 +50,7 @@ type RealityDialConfig struct {
 	TuneConn       func(net.Conn)
 }
 
-// ClientConfig 配置标准 VLESS + REALITY + xtls-rprx-vision 纯 TCP 客户端。
+// ClientConfig 配置标准 VLESS + REALITY + xtls-rprx-vision 客户端（支持 TCP 与 UDP 转发）。
 type ClientConfig struct {
 	ServerIP       string
 	TargetHost     string
@@ -386,7 +387,7 @@ func (c *Client) Probe(ctx context.Context) (time.Duration, error) {
 	return 0, errors.New("vless: UUID authentication failed or connection rejected")
 }
 
-// OpenTCP 通过 VLESS + REALITY 打开到 target 的纯 TCP 隧道，并按 Flow 配置启用 Vision 零拷贝流控。
+// OpenTCP 通过 VLESS + REALITY 打开到 target 的 TCP 隧道，并按 Flow 配置启用 Vision 零拷贝流控。
 func (c *Client) OpenTCP(ctx context.Context, target string) (net.Conn, bool, error) {
 	host, portStr, err := net.SplitHostPort(target)
 	if err != nil {
@@ -421,6 +422,154 @@ func (c *Client) OpenTCP(ctx context.Context, target string) (net.Conn, bool, er
 		return vc, true, nil
 	}
 	return sc, false, nil
+}
+
+type udpRecvItem struct {
+	data []byte
+	err  error
+}
+
+// UDPStream 实现基于 VLESS v0 CommandUDP (0x02) 的长度前缀 UDP 数据报通道。
+type UDPStream struct {
+	sc        *clientStreamConn
+	writeMu   sync.Mutex
+	recvCh    chan udpRecvItem
+	done      chan struct{}
+	closed    atomic.Bool
+	closeOnce sync.Once
+}
+
+// OpenUDP 通过 VLESS + REALITY (CommandUDP = 0x02, Flow = "") 打开到 target 的 UDP 转发通道。
+func (c *Client) OpenUDP(ctx context.Context, target string) (*UDPStream, error) {
+	host, portStr, err := net.SplitHostPort(target)
+	if err != nil {
+		return nil, errors.New("vless: invalid udp target")
+	}
+	portNum, err := strconv.Atoi(portStr)
+	if err != nil || portNum < 1 || portNum > 65535 {
+		return nil, errors.New("vless: invalid udp target port")
+	}
+	reqHdr, err := EncodeRequestHeader(Request{
+		UUID:    c.uuid,
+		Flow:    "",
+		Command: CommandUDP,
+		Host:    host,
+		Port:    uint16(portNum),
+	})
+	if err != nil {
+		return nil, err
+	}
+	uConn, err := c.DialReality(ctx)
+	if err != nil {
+		return nil, err
+	}
+	sc := newClientStreamConn(uConn, reqHdr)
+	u := &UDPStream{
+		sc:     sc,
+		recvCh: make(chan udpRecvItem, 64),
+		done:   make(chan struct{}),
+	}
+	go u.recvLoop()
+	return u, nil
+}
+
+func (u *UDPStream) recvLoop() {
+	defer func() {
+		u.closed.Store(true)
+		u.closeDone()
+	}()
+	var lenBuf [2]byte
+	for {
+		if _, err := io.ReadFull(u.sc, lenBuf[:]); err != nil {
+			select {
+			case u.recvCh <- udpRecvItem{err: err}:
+			case <-u.done:
+			}
+			return
+		}
+		plen := int(binary.BigEndian.Uint16(lenBuf[:]))
+		if plen == 0 {
+			continue
+		}
+		pkt := make([]byte, plen)
+		if _, err := io.ReadFull(u.sc, pkt); err != nil {
+			select {
+			case u.recvCh <- udpRecvItem{err: err}:
+			case <-u.done:
+			}
+			return
+		}
+		select {
+		case u.recvCh <- udpRecvItem{data: pkt}:
+		case <-u.done:
+			return
+		default:
+			// 队列满时丢弃最旧或当前包，保持非阻塞读取
+		}
+	}
+}
+
+func (u *UDPStream) closeDone() {
+	u.closeOnce.Do(func() {
+		close(u.done)
+	})
+}
+
+func (u *UDPStream) Send(b []byte) error {
+	if len(b) > 65535 {
+		return errors.New("vless: udp datagram too large")
+	}
+	if u.closed.Load() {
+		return net.ErrClosed
+	}
+	frame := make([]byte, 2+len(b))
+	binary.BigEndian.PutUint16(frame[0:2], uint16(len(b)))
+	copy(frame[2:], b)
+	u.writeMu.Lock()
+	defer u.writeMu.Unlock()
+	if u.closed.Load() {
+		return net.ErrClosed
+	}
+	_ = u.sc.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	_, err := u.sc.Write(frame)
+	_ = u.sc.SetWriteDeadline(time.Time{})
+	return err
+}
+
+func (u *UDPStream) Receive(ctx context.Context) ([]byte, error) {
+	select {
+	case item := <-u.recvCh:
+		if item.err != nil {
+			return nil, item.err
+		}
+		return item.data, nil
+	default:
+	}
+	select {
+	case item := <-u.recvCh:
+		if item.err != nil {
+			return nil, item.err
+		}
+		return item.data, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-u.done:
+		select {
+		case item := <-u.recvCh:
+			if item.err != nil {
+				return nil, item.err
+			}
+			return item.data, nil
+		default:
+			return nil, io.EOF
+		}
+	}
+}
+
+func (u *UDPStream) Close() error {
+	u.closed.Store(true)
+	u.closeDone()
+	return u.sc.Close()
 }
 
 // clientStreamConn 封装已握手的 *utls.UConn：

@@ -18,10 +18,11 @@ type PeekConn interface {
 	Peek(n int) ([]byte, error)
 }
 
-// TargetDialer 抽象主服务器的 DNS 解析、私网拦截、优选 IP 与纯 TCP 流量拨号。
+// TargetDialer 抽象主服务器的 DNS 解析、私网拦截、优选 IP 与 TCP / UDP 流量拨号。
 type TargetDialer interface {
 	ResolveTarget(ctx context.Context, host, target string) (ips []net.IP, httpStatus int)
 	DialTargetTCP(ctx context.Context, ips []net.IP, port string) (net.Conn, error)
+	DialTargetUDP(ip net.IP, port int) (*net.UDPConn, error)
 }
 
 // WaitLimiter 抽象服务端全局带宽限速器。
@@ -46,14 +47,15 @@ type ServerConfig struct {
 	DownLimiter   WaitLimiter
 }
 
-// Server 处理同端口分流识别出的 TXWarp 客户端连接并转发纯 TCP 流。
+// Server 处理同端口分流识别出的 TXWarp 客户端连接并转发 TCP / UDP 流。
 type Server struct {
-	cfg       ServerConfig
-	privKey   *ecdh.PrivateKey
-	tokHashes [][32]byte
-	replay    *replayGuard
-	hsSem     chan struct{}
-	streamSem chan struct{}
+	cfg        ServerConfig
+	privKey    *ecdh.PrivateKey
+	tokHashes  [][32]byte
+	replay     *replayGuard
+	hsSem      chan struct{}
+	streamSem  chan struct{}
+	udpDialSem chan struct{}
 }
 
 var srvBufPool = sync.Pool{New: func() any { b := make([]byte, 32<<10); return &b }}
@@ -91,12 +93,13 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 		cfg.DownLimiter = cfg.Limiter
 	}
 	return &Server{
-		cfg:       cfg,
-		privKey:   priv,
-		tokHashes: hashes,
-		replay:    newReplayGuard(),
-		hsSem:     make(chan struct{}, 256),
-		streamSem: make(chan struct{}, cfg.MaxStreams),
+		cfg:        cfg,
+		privKey:    priv,
+		tokHashes:  hashes,
+		replay:     newReplayGuard(),
+		hsSem:      make(chan struct{}, 256),
+		streamSem:  make(chan struct{}, cfg.MaxStreams),
+		udpDialSem: make(chan struct{}, 128),
 	}, nil
 }
 
@@ -124,6 +127,7 @@ func (s *Server) TryHandleConn(ctx context.Context, pc PeekConn) bool {
 	sessDone := make(chan struct{})
 	sess := newSession(pc, ciphers, false,
 		func(st *Stream, waitAck bool) { s.serveTCP(ctx, st, waitAck) },
+		func(us *UDPStream) { s.serveUDP(ctx, us) },
 		func() { close(sessDone) },
 	)
 	stopCtx := context.AfterFunc(ctx, func() { _ = sess.Close() })
@@ -154,6 +158,7 @@ func (s *Server) HandleRealityConn(ctx context.Context, rc net.Conn) {
 	sessDone := make(chan struct{})
 	sess := newSession(rc, nil, false,
 		func(st *Stream, waitAck bool) { s.serveTCP(ctx, st, waitAck) },
+		func(us *UDPStream) { s.serveUDP(ctx, us) },
 		func() { close(sessDone) },
 	)
 	stopCtx := context.AfterFunc(ctx, func() { _ = sess.Close() })
@@ -340,4 +345,118 @@ func (s *Server) serveTCP(ctx context.Context, st *Stream, waitAck bool) {
 	case <-time.After(30 * time.Second):
 	}
 	_ = st.Close()
+}
+
+func (s *Server) serveUDP(ctx context.Context, us *UDPStream) {
+	select {
+	case s.streamSem <- struct{}{}:
+		defer func() { <-s.streamSem }()
+	default:
+		_ = us.Close()
+		return
+	}
+	select {
+	case s.udpDialSem <- struct{}{}:
+	default:
+		_ = us.Close()
+		return
+	}
+	target := us.Target()
+	host, portStr, err := net.SplitHostPort(target)
+	pNum, perr := strconv.Atoi(portStr)
+	if err != nil || perr != nil || pNum < 1 || pNum > 65535 || host == "" {
+		<-s.udpDialSem
+		_ = us.Close()
+		return
+	}
+
+	dialCtx, cancel := context.WithTimeout(ctx, s.cfg.DialTimeout)
+	ips, status := s.cfg.Dialer.ResolveTarget(dialCtx, host, target)
+	cancel()
+	if status != 0 || len(ips) == 0 {
+		<-s.udpDialSem
+		_ = us.Close()
+		return
+	}
+	uconn, err := s.cfg.Dialer.DialTargetUDP(ips[0], pNum)
+	<-s.udpDialSem
+	if err != nil {
+		_ = us.Close()
+		return
+	}
+	defer uconn.Close()
+	defer us.Close()
+
+	if s.cfg.ActiveCounter != nil {
+		s.cfg.ActiveCounter.Add(1)
+		defer s.cfg.ActiveCounter.Add(-1)
+	}
+	if s.cfg.MaxLifetime > 0 {
+		lt := time.AfterFunc(s.cfg.MaxLifetime, func() {
+			_ = uconn.Close()
+			_ = us.Close()
+		})
+		defer lt.Stop()
+	}
+
+	flowCtx, cancelFlow := context.WithCancel(ctx)
+	defer cancelFlow()
+
+	idle := s.cfg.IdleTimeout
+	var lastActive atomic.Int64
+	lastActive.Store(time.Now().UnixNano())
+
+	upDone := make(chan struct{})
+	go func() {
+		defer close(upDone)
+		defer cancelFlow()
+		for {
+			pkt, rerr := us.Receive(flowCtx)
+			if rerr != nil {
+				_ = uconn.Close()
+				return
+			}
+			lastActive.Store(time.Now().UnixNano())
+			if s.cfg.UpLimiter != nil && s.cfg.UpLimiter.Wait(flowCtx, len(pkt)) != nil {
+				_ = uconn.Close()
+				return
+			}
+			_ = uconn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+			if _, werr := uconn.Write(pkt); werr != nil {
+				_ = uconn.Close()
+				return
+			}
+			if s.cfg.Uploaded != nil {
+				s.cfg.Uploaded.Add(int64(len(pkt)))
+			}
+		}
+	}()
+
+	buf := make([]byte, 65535)
+	for {
+		_ = uconn.SetReadDeadline(time.Now().Add(idle))
+		n, rerr := uconn.Read(buf)
+		if rerr != nil {
+			if ne, ok := rerr.(net.Error); ok && ne.Timeout() && flowCtx.Err() == nil {
+				if time.Since(time.Unix(0, lastActive.Load())) < idle {
+					continue
+				}
+			}
+			break
+		}
+		lastActive.Store(time.Now().UnixNano())
+		if s.cfg.DownLimiter != nil && s.cfg.DownLimiter.Wait(flowCtx, n) != nil {
+			break
+		}
+		if err := us.Send(buf[:n]); err != nil {
+			break
+		}
+		if s.cfg.Downloaded != nil {
+			s.cfg.Downloaded.Add(int64(n))
+		}
+	}
+	cancelFlow()
+	_ = uconn.Close()
+	_ = us.Close()
+	<-upDone
 }

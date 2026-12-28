@@ -69,15 +69,31 @@ func TestTUNDNSUsesH2TCPAndFiltersUnreachableIPv6(t *testing.T) {
 	p := NewProxy(m)
 	p.TUN = true
 	defer p.Close()
-	for _, typ := range []dnsmessage.Type{dnsmessage.TypeAAAA, 65, 64} {
-		response := p.exchangeDNS(context.Background(), testDNSQuery(t, typ))
-		var msg dnsmessage.Message
-		if e = msg.Unpack(response); e != nil || msg.ID != 4123 || !msg.Response || msg.RCode != 0 || len(msg.Answers) != 0 {
-			t.Fatal(msg, e)
-		}
+	// 非 IPv6 出口仍拦截 AAAA；支持 UDP 的节点放行 SVCB/HTTPS (Type 64/65) 以支持 HTTP/3。
+	response := p.exchangeDNS(context.Background(), testDNSQuery(t, dnsmessage.TypeAAAA))
+	var msg dnsmessage.Message
+	if e = msg.Unpack(response); e != nil || msg.ID != 4123 || !msg.Response || msg.RCode != 0 || len(msg.Answers) != 0 {
+		t.Fatal(msg, e)
 	}
 	if requests.Load() != 0 {
-		t.Fatal("filtered questions reached upstream")
+		t.Fatal("filtered AAAA question reached upstream")
+	}
+	// 不支持代理 UDP 的 HTTP CONNECT 节点仍拦截 SVCB/HTTPS。
+	httpCfg := cfg
+	httpCfg.Protocol = "http"
+	httpCfg.Transport = "http"
+	httpCfg.TargetHost = "127.0.0.1"
+	httpMux, _ := New(httpCfg)
+	defer httpMux.Close()
+	httpProxy := NewProxy(httpMux)
+	httpProxy.TUN = true
+	defer httpProxy.Close()
+	for _, typ := range []dnsmessage.Type{dnsmessage.TypeAAAA, 65, 64} {
+		r2 := httpProxy.exchangeDNS(context.Background(), testDNSQuery(t, typ))
+		var m2 dnsmessage.Message
+		if e = m2.Unpack(r2); e != nil || m2.ID != 4123 || !m2.Response || m2.RCode != 0 || len(m2.Answers) != 0 {
+			t.Fatal(m2, e)
+		}
 	}
 	for _, udp := range []bool{true, false} {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -126,7 +142,7 @@ func TestTUNDNSUsesH2TCPAndFiltersUnreachableIPv6(t *testing.T) {
 	if _, e = p.openTCP(context.Background(), "[2404:6800:400b:c015::bc]:443"); e != errTUNIPv6Unavailable || time.Since(before) > 100*time.Millisecond {
 		t.Fatal("IPv6 did not fail immediately", e)
 	}
-	if _, e = p.openUDP(context.Background(), "[2404:6800:400b:c015::bc]:443"); e != errUDPDisabled {
+	if _, e = p.openUDP(context.Background(), "[2404:6800:400b:c015::bc]:443"); e != errTUNIPv6Unavailable {
 		t.Fatal(e)
 	}
 }
@@ -532,5 +548,118 @@ func TestTUNDNSBurstQueueAndMalformedNeverKillsUDPFlow(t *testing.T) {
 		if err := msg.Unpack(ans); err != nil || msg.RCode != dnsmessage.RCodeSuccess {
 			t.Fatalf("burst reply #%d invalid: %+v %v", i, msg, err)
 		}
+	}
+}
+
+func TestDirectDNSUDPFallbackToTCPOnTruncation(t *testing.T) {
+	cfg := poolServer(t, func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() })
+	m, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := NewProxy(m)
+	defer p.Close()
+
+	// 1. 正常直连 UDP DNS 应直接走原生 UDP/53 返回
+	udpSrv, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpSrv.Close()
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, addr, err := udpSrv.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			h, q, err := dnsQuestion(buf[:n])
+			if err != nil {
+				continue
+			}
+			_, _ = udpSrv.WriteToUDP(makeAReply(h.ID, q.Name.String(), [4]byte{223, 5, 5, 5}), addr)
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	q := makeQuery(t, 7001, "direct-udp-dns.test.", dnsmessage.TypeA)
+	ans, err := p.dialDirectUDPQuery(ctx, udpSrv.LocalAddr().String(), q)
+	if err != nil {
+		t.Fatalf("direct UDP DNS failed: %v", err)
+	}
+	if ips := extractAnswerIPs(ans); len(ips) != 1 || ips[0].String() != "223.5.5.5" {
+		t.Fatalf("direct UDP DNS unexpected answer: %v", ips)
+	}
+
+	// 2. UDP 应答带 TC (Truncated) 标记时自动回退至同端口 TCP DNS 获取完整应答
+	tcpLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpLn.Close()
+	port := tcpLn.Addr().(*net.TCPAddr).Port
+	truncUDP, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
+	if err != nil {
+		t.Skipf("unable to bind matching UDP port %d for TC fallback test: %v", port, err)
+	}
+	defer truncUDP.Close()
+
+	var tcpHits atomic.Int32
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, addr, err := truncUDP.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			h, q, err := dnsQuestion(buf[:n])
+			if err != nil {
+				continue
+			}
+			rep := makeAReply(h.ID, q.Name.String(), [4]byte{1, 2, 3, 4})
+			rep[2] |= 0x02 // 设置 TC (Truncated) 标志位
+			_, _ = truncUDP.WriteToUDP(rep, addr)
+		}
+	}()
+	go func() {
+		for {
+			c, err := tcpLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				tcpHits.Add(1)
+				var lh [2]byte
+				if _, err := io.ReadFull(conn, lh[:]); err != nil {
+					return
+				}
+				qb := make([]byte, binary.BigEndian.Uint16(lh[:]))
+				if _, err := io.ReadFull(conn, qb); err != nil {
+					return
+				}
+				h, q, err := dnsQuestion(qb)
+				if err != nil {
+					return
+				}
+				rep := makeAReply(h.ID, q.Name.String(), [4]byte{119, 29, 29, 29})
+				frame := binary.BigEndian.AppendUint16(nil, uint16(len(rep)))
+				frame = append(frame, rep...)
+				_, _ = conn.Write(frame)
+			}(c)
+		}
+	}()
+
+	q2 := makeQuery(t, 7002, "truncated-udp-dns.test.", dnsmessage.TypeA)
+	ans2, err := p.dialDirectUDPQuery(ctx, tcpLn.Addr().String(), q2)
+	if err != nil {
+		t.Fatalf("TC fallback to TCP DNS failed: %v", err)
+	}
+	if tcpHits.Load() != 1 {
+		t.Fatalf("expected TC bit to trigger TCP DNS fallback, tcpHits=%d", tcpHits.Load())
+	}
+	if ips := extractAnswerIPs(ans2); len(ips) != 1 || ips[0].String() != "119.29.29.29" {
+		t.Fatalf("TCP fallback DNS unexpected answer: %v", ips)
 	}
 }

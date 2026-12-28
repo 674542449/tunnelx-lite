@@ -499,11 +499,15 @@ func (p *Proxy) socksConn(c net.Conn) {
 		socksReply(c, 0, "0.0.0.0:0")
 		p.relayFlow(c, c, t, flow)
 	case 3:
-		// 仅 TUN 模式拦截 :53 DNS、命中本地直连进程规则，或当前节点支持原生 UDP（Hysteria 2 / TUIC v5）时放行 SOCKS5 UDP Associate。
+		// 放行 SOCKS5 UDP Associate：支持 UDP 的代理节点、TUN 模式、绕过大陆直连或进程直连规则均可使用。
 		if !p.TUN && !p.Mux.SupportsUDP() {
-			if _, _, ok := p.matchDirectOwner(owner); !ok {
-				socksReply(c, 7, "0.0.0.0:0")
-				return
+			r := p.getRouter()
+			bypassActive := r != nil && !r.Global
+			if !bypassActive {
+				if _, _, ok := p.matchDirectOwner(owner); !ok {
+					socksReply(c, 7, "0.0.0.0:0")
+					return
+				}
 			}
 		}
 		p.udpAssociate(context.WithValue(p.ctx, ownerKey{}, owner), c, target)
@@ -948,12 +952,19 @@ func (p *Proxy) udpAssociate(parent context.Context, control net.Conn, requested
 		}
 		_, dstPort, perr := net.SplitHostPort(target)
 		directUDPAllowed := false
-		if perr == nil && p.hasDirectProcesses() {
-			if !p.TUN {
-				owner, _ := ctx.Value(ownerKey{}).(diagnostics.Owner)
-				_, _, directUDPAllowed = p.matchDirectOwner(owner)
-			} else if dstPort != "53" {
-				directUDPAllowed = p.isTUNDirectUDPPeer(target)
+		if perr == nil {
+			if p.hasDirectProcesses() {
+				if !p.TUN {
+					owner, _ := ctx.Value(ownerKey{}).(diagnostics.Owner)
+					_, _, directUDPAllowed = p.matchDirectOwner(owner)
+				} else if dstPort != "53" {
+					directUDPAllowed = p.isTUNDirectUDPPeer(target)
+				}
+			}
+			if !directUDPAllowed && !p.Mux.SupportsUDP() {
+				if r := p.getRouter(); (r != nil && !r.Global) || localTarget(target) {
+					directUDPAllowed = true
+				}
 			}
 		}
 		if perr != nil || (!(p.TUN && dstPort == "53") && !directUDPAllowed && !p.Mux.SupportsUDP()) {

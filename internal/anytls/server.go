@@ -22,6 +22,7 @@ import (
 type TargetDialer interface {
 	ResolveTarget(ctx context.Context, host, target string) ([]net.IP, int)
 	DialTargetTCP(ctx context.Context, ips []net.IP, port string) (net.Conn, error)
+	DialTargetUDP(ip net.IP, port int) (*net.UDPConn, error)
 }
 
 // WaitLimiter 抽象服务端全局共享带宽限速器。
@@ -291,6 +292,11 @@ func (h *anyHandler) NewConnectionEx(ctx context.Context, conn net.Conn, _ M.Soc
 		if r, ok := conn.(handshakeReporter); ok {
 			_ = r.HandshakeFailure(errors.New("server busy"))
 		}
+		return
+	}
+
+	if isUoT, isV2 := isUoTDestination(destination); isUoT {
+		h.serveUoT(ctx, conn, isV2)
 		return
 	}
 

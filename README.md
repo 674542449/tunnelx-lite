@@ -6,14 +6,14 @@
 
 | 协议 | 链接前缀 | 传输层 | 核心特性与适用场景 |
 | :--- | :--- | :--- | :--- |
-| **TXWarp** | `txwarp://` | 独立 TCP 端口 | 自研多路条带复用协议；1-RTT 双重 X25519 前向保密、可选外层 REALITY 伪装、防动态黑洞、0-RTT 建流与单条带平滑迁流 |
-| **VLESS + REALITY + Vision** | `vless://` | 独立 TCP 端口（默认优先 443） | 标准 `xtls-rprx-vision` 流控 + REALITY 目标站点伪装与无损透明回落 + Linux `splice(2)` 零拷贝转发 |
+| **TXWarp** | `txwarp://` | 独立 TCP 端口 | 自研多路条带复用协议；1-RTT 双重 X25519 前向保密、可选外层 REALITY 伪装、防动态黑洞、0-RTT 建流、单条带平滑迁流与 **UDP 数据报中继** |
+| **VLESS + REALITY + Vision** | `vless://` | 独立 TCP 端口（默认优先 443） | 标准 `xtls-rprx-vision` 流控 + REALITY 目标站点伪装与无损透明回落 + Linux `splice(2)` 零拷贝转发 + **UDP / Full-Cone XUDP 转发** |
 | **Hysteria 2** | `hysteria2://` / `hy2://` | 独立 UDP 端口（QUIC） | 基于 HTTP/3 + QUIC 拥塞控制，高丢包/晚高峰拥塞线路提速，支持 Salamander 混淆与**原生全锥形 UDP 中继** |
 | **TUIC v5** | `tuic://` | 独立 UDP 端口（QUIC） | 基于 QUIC + TLS 1.3 Exported Keying Material 认证，支持 Native（Datagram）/ QUIC（UniStream）双模式**原生 UDP 转发** |
-| **AnyTLS** | `anytls://` | 独立 TCP 端口 | 轻量 TLS 1.3 + 自适应填充混淆与连接复用，抗长度/包时序特征检测 |
+| **AnyTLS** | `anytls://` | 独立 TCP 端口 | 轻量 TLS 1.3 + 自适应填充混淆与连接复用，抗长度/包时序特征检测，支持 **UoT v1/v2（UDP-over-TCP）转发** |
 
 - **服务端**：支持 Ubuntu / Debian，**入站可选双栈、仅限 IPv4 或仅限 IPv6，出站固定仅限 IPv4 且过滤私有网络**（防止 IPv6 泄露与 SSRF）；内置 HTTPS 管理面板与 `txlite` 命令行管理菜单；安装与更新时自动配置 BBR + fq 拥塞控制与大缓冲区。
-- **客户端**：提供 Windows 桌面图形客户端与 Android 免 Root 客户端，支持绕过大陆、全局代理、TUN 虚拟网卡、内置服务直连规则、防污染 DNS 覆写、第三方 TUN 自动绕过及分流与出口 IP 检测；连接 `hysteria2://` / `tuic://` 时自动启用 SOCKS5 / TUN 原生 UDP 中继，纯 TCP 协议则阻断非 DNS UDP 流量。
+- **客户端**：提供 Windows 桌面图形客户端与 Android 免 Root 客户端，支持绕过大陆、全局代理、TUN 虚拟网卡、内置服务直连规则、防污染 DNS 覆写、第三方 TUN 自动绕过及分流与出口 IP 检测；五种协议与 SOCKS5 出站均默认启用 SOCKS5 / TUN UDP 中继转发。
 
 ## 服务端部署
 

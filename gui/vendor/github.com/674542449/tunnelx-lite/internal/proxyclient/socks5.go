@@ -9,6 +9,7 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -260,6 +261,307 @@ func (c *SOCKS5Client) OpenTCP(ctx context.Context, target string) (net.Conn, er
 	stopCancel()
 	_ = conn.SetDeadline(time.Time{})
 	return conn, nil
+}
+
+type socks5UDPRecvItem struct {
+	data []byte
+	err  error
+}
+
+// SOCKS5UDPStream 实现基于 RFC 1928 UDP ASSOCIATE 的出站 SOCKS5 UDP 转发通道。
+type SOCKS5UDPStream struct {
+	ctrl      net.Conn
+	udp       net.Conn
+	hdr       []byte // [0x00, 0x00, 0x00, ATYP, ADDR, PORT]
+	writeMu   sync.Mutex
+	recvCh    chan socks5UDPRecvItem
+	done      chan struct{}
+	closed    atomic.Bool
+	closeOnce sync.Once
+}
+
+func encodeSOCKS5Address(host string, port int) ([]byte, error) {
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if host == "" || port < 1 || port > 65535 {
+		return nil, errors.New("socks5: invalid udp target")
+	}
+	out := make([]byte, 0, 7+len(host))
+	if ip := net.ParseIP(host); ip != nil {
+		if ip4 := ip.To4(); ip4 != nil {
+			out = append(out, 0x01)
+			out = append(out, ip4...)
+		} else {
+			out = append(out, 0x04)
+			out = append(out, ip.To16()...)
+		}
+	} else {
+		if len(host) > 255 {
+			return nil, errors.New("socks5: target domain too long")
+		}
+		out = append(out, 0x03, byte(len(host)))
+		out = append(out, host...)
+	}
+	out = binary.BigEndian.AppendUint16(out, uint16(port))
+	return out, nil
+}
+
+func readSOCKS5ReplyAddress(r io.Reader, atyp byte) (string, uint16, error) {
+	var host string
+	switch atyp {
+	case 0x01:
+		var ip [4]byte
+		if _, err := io.ReadFull(r, ip[:]); err != nil {
+			return "", 0, err
+		}
+		host = net.IP(ip[:]).String()
+	case 0x04:
+		var ip [16]byte
+		if _, err := io.ReadFull(r, ip[:]); err != nil {
+			return "", 0, err
+		}
+		host = net.IP(ip[:]).String()
+	case 0x03:
+		var dlen [1]byte
+		if _, err := io.ReadFull(r, dlen[:]); err != nil {
+			return "", 0, err
+		}
+		d := make([]byte, dlen[0])
+		if _, err := io.ReadFull(r, d); err != nil {
+			return "", 0, err
+		}
+		host = string(d)
+	default:
+		return "", 0, fmt.Errorf("socks5: unsupported reply atyp 0x%02x", atyp)
+	}
+	var portBuf [2]byte
+	if _, err := io.ReadFull(r, portBuf[:]); err != nil {
+		return "", 0, err
+	}
+	return host, binary.BigEndian.Uint16(portBuf[:]), nil
+}
+
+// OpenUDP 通过 RFC 1928 SOCKS5 UDP ASSOCIATE 建立到 target 的 UDP 转发通道（不支持经 TCP 链式代理中转）。
+func (c *SOCKS5Client) OpenUDP(ctx context.Context, target string) (*SOCKS5UDPStream, error) {
+	if c.cfg.DialContext != nil {
+		return nil, errors.New("socks5: UDP ASSOCIATE is unavailable over chained TCP dialer")
+	}
+	host, portStr, err := net.SplitHostPort(target)
+	if err != nil || host == "" {
+		return nil, errors.New("socks5: invalid udp target")
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return nil, errors.New("socks5: invalid udp target port")
+	}
+	encAddr, err := encodeSOCKS5Address(host, port)
+	if err != nil {
+		return nil, err
+	}
+
+	dctx, cancel, dl := c.withDeadline(ctx)
+	defer cancel()
+
+	ctrl, err := c.dialRaw(dctx)
+	if err != nil {
+		return nil, err
+	}
+	_ = ctrl.SetDeadline(dl)
+	stopCancel := context.AfterFunc(dctx, func() { _ = ctrl.Close() })
+
+	fail := func(ferr error) (*SOCKS5UDPStream, error) {
+		stopCancel()
+		_ = ctrl.Close()
+		if dctx.Err() != nil && ferr != nil {
+			var authErr *AuthError
+			if !errors.As(ferr, &authErr) {
+				return nil, dctx.Err()
+			}
+		}
+		return nil, ferr
+	}
+
+	if err := c.authenticate(ctrl); err != nil {
+		return fail(err)
+	}
+	// 发送 UDP ASSOCIATE (cmd=0x03, addr=0.0.0.0:0)
+	if _, err := ctrl.Write([]byte{0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0}); err != nil {
+		return fail(err)
+	}
+	var hdr [4]byte
+	if _, err := io.ReadFull(ctrl, hdr[:]); err != nil {
+		return fail(err)
+	}
+	if hdr[0] != 0x05 {
+		return fail(fmt.Errorf("socks5: unexpected reply version %d", hdr[0]))
+	}
+	bndHost, bndPort, err := readSOCKS5ReplyAddress(ctrl, hdr[3])
+	if err != nil {
+		return fail(err)
+	}
+	if hdr[1] != 0x00 {
+		return fail(fmt.Errorf("socks5: udp associate failed (%s)", socks5ReplyText(hdr[1])))
+	}
+	if bndPort == 0 {
+		return fail(errors.New("socks5: server returned zero UDP relay port"))
+	}
+
+	relayHost := strings.TrimSpace(bndHost)
+	if relayHost == "" {
+		if ta, ok := ctrl.RemoteAddr().(*net.TCPAddr); ok && ta.IP != nil {
+			relayHost = ta.IP.String()
+		} else if sh, _, serr := net.SplitHostPort(c.cfg.ServerAddr); serr == nil {
+			relayHost = sh
+		}
+	} else if ip := net.ParseIP(relayHost); ip != nil && ip.IsUnspecified() {
+		if ta, ok := ctrl.RemoteAddr().(*net.TCPAddr); ok && ta.IP != nil {
+			relayHost = ta.IP.String()
+		} else if sh, _, serr := net.SplitHostPort(c.cfg.ServerAddr); serr == nil {
+			relayHost = sh
+		}
+	}
+	udpNet := "udp"
+	if ip := net.ParseIP(relayHost); ip != nil {
+		if ip.To4() != nil {
+			udpNet = "udp4"
+		} else {
+			udpNet = "udp6"
+		}
+	}
+	nd := &net.Dialer{
+		Timeout: c.cfg.ConnectTimeout,
+		Control: c.cfg.Control,
+	}
+	udpConn, err := nd.DialContext(dctx, udpNet, net.JoinHostPort(relayHost, strconv.Itoa(int(bndPort))))
+	if err != nil {
+		return fail(err)
+	}
+
+	stopCancel()
+	_ = ctrl.SetDeadline(time.Time{})
+
+	pktHdr := make([]byte, 3+len(encAddr))
+	copy(pktHdr[3:], encAddr)
+	s := &SOCKS5UDPStream{
+		ctrl:   ctrl,
+		udp:    udpConn,
+		hdr:    pktHdr,
+		recvCh: make(chan socks5UDPRecvItem, 64),
+		done:   make(chan struct{}),
+	}
+	go func() {
+		_, _ = io.Copy(io.Discard, ctrl)
+		_ = s.Close()
+	}()
+	go s.recvLoop()
+	return s, nil
+}
+
+func (s *SOCKS5UDPStream) recvLoop() {
+	defer func() {
+		s.closed.Store(true)
+		s.closeDone()
+	}()
+	buf := make([]byte, 65535)
+	for {
+		n, err := s.udp.Read(buf)
+		if err != nil {
+			select {
+			case s.recvCh <- socks5UDPRecvItem{err: err}:
+			case <-s.done:
+			}
+			return
+		}
+		if n < 4 || buf[0] != 0 || buf[1] != 0 || buf[2] != 0 {
+			continue
+		}
+		var off int
+		switch buf[3] {
+		case 0x01:
+			off = 4 + 4 + 2
+		case 0x04:
+			off = 4 + 16 + 2
+		case 0x03:
+			if n < 5 {
+				continue
+			}
+			off = 5 + int(buf[4]) + 2
+		default:
+			continue
+		}
+		if n < off {
+			continue
+		}
+		cp := append([]byte(nil), buf[off:n]...)
+		select {
+		case s.recvCh <- socks5UDPRecvItem{data: cp}:
+		case <-s.done:
+			return
+		default:
+		}
+	}
+}
+
+func (s *SOCKS5UDPStream) closeDone() {
+	s.closeOnce.Do(func() {
+		close(s.done)
+	})
+}
+
+func (s *SOCKS5UDPStream) Send(b []byte) error {
+	if s.closed.Load() {
+		return net.ErrClosed
+	}
+	if len(s.hdr)+len(b) > 65535 {
+		return errors.New("socks5: udp datagram too large")
+	}
+	pkt := make([]byte, len(s.hdr)+len(b))
+	copy(pkt, s.hdr)
+	copy(pkt[len(s.hdr):], b)
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if s.closed.Load() {
+		return net.ErrClosed
+	}
+	_ = s.udp.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	_, err := s.udp.Write(pkt)
+	return err
+}
+
+func (s *SOCKS5UDPStream) Receive(ctx context.Context) ([]byte, error) {
+	select {
+	case item := <-s.recvCh:
+		if item.err != nil {
+			return nil, item.err
+		}
+		return item.data, nil
+	default:
+	}
+	select {
+	case item := <-s.recvCh:
+		if item.err != nil {
+			return nil, item.err
+		}
+		return item.data, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-s.done:
+		select {
+		case item := <-s.recvCh:
+			if item.err != nil {
+				return nil, item.err
+			}
+			return item.data, nil
+		default:
+			return nil, io.EOF
+		}
+	}
+}
+
+func (s *SOCKS5UDPStream) Close() error {
+	s.closed.Store(true)
+	s.closeDone()
+	_ = s.udp.Close()
+	return s.ctrl.Close()
 }
 
 func socks5ReplyText(rep byte) string {

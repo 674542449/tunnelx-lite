@@ -197,6 +197,10 @@ func (d *httpHandlerDialer) DialTargetTCP(ctx context.Context, ips []net.IP, por
 	return a, nil
 }
 
+func (d *httpHandlerDialer) DialTargetUDP(ip net.IP, port int) (*net.UDPConn, error) {
+	return net.DialUDP("udp4", nil, &net.UDPAddr{IP: ip, Port: port})
+}
+
 type pipeResponseWriter struct {
 	conn   net.Conn
 	hdr    http.Header

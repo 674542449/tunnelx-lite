@@ -26,7 +26,7 @@ func runClient(args []string) error {
 	mode := fs.String("mode", routing.Bypass, "分流模式：bypass_cn（绕过大陆）或 global（全局代理）")
 	directFlag := fs.String("direct", "", "额外直连域名或规则（逗号分隔）")
 	presetsFlag := fs.String("presets", "", "启用内置直连规则包（逗号分隔，如 netease,tencent,alibaba）")
-	dnsOverride := fs.Bool("dns-override", true, "启用加密防污染分流 DNS（仅 TCP / DoH）")
+	dnsOverride := fs.Bool("dns-override", true, "启用加密防污染分流 DNS（DoH / UDP / TCP）")
 	fs.SetOutput(os.Stderr)
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -171,9 +171,9 @@ func runClient(args []string) error {
 	defer p.Close()
 
 	m.Prewarm()
-	udpCap := "纯 TCP（不支持 UDP）"
+	udpCap := "纯 TCP（不支持代理 UDP）"
 	if m.SupportsUDP() {
-		udpCap = "支持 TCP + 原生 UDP 转发"
+		udpCap = "支持 TCP + UDP 转发"
 	}
 	nodeLine := link.Name
 	if rawVia != "" {

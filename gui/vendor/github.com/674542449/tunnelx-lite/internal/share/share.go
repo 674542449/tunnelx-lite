@@ -78,8 +78,10 @@ func (l Link) IsHTTP() bool {
 	return p == HTTPScheme || p == HTTPSScheme
 }
 
-// SupportsUDP 报告当前节点协议是否支持原生全锥形 UDP 转发（仅 Hysteria 2 与 TUIC v5）。
-func (l Link) SupportsUDP() bool { return l.IsHy2() || l.IsTUIC() }
+// SupportsUDP 报告当前节点协议是否支持 UDP 转发（五协议及 SOCKS5 均支持，仅 HTTP CONNECT 不支持）。
+func (l Link) SupportsUDP() bool {
+	return l.IsWarp() || l.IsVLESS() || l.IsHy2() || l.IsTUIC() || l.IsAnyTLS() || l.IsSOCKS5()
+}
 
 // NormalizedProtocol 返回规范化协议标识（"txwarp"、"vless"、"hysteria2"、"tuic"、"anytls"、"socks5" 或 "http"）。
 func (l Link) NormalizedProtocol() string {

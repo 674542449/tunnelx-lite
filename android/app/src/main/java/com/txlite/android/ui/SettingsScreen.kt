@@ -254,7 +254,7 @@ fun SettingsScreen(
                 desc = "采用与桌面端一致的核心引擎，无需 Root 权限即可接管系统网络流量",
             ) {
                 Text("版本：${status.version} (arm64-v8a)", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
-                Text("网络架构：入站支持 IPv4 与 IPv6，出站仅限 IPv4；支持 TXWarp、VLESS + REALITY + Vision、Hysteria 2（QUIC/UDP）、TUIC v5（QUIC/UDP）与 AnyTLS 五种独立端口协议，其中 Hysteria 2 与 TUIC v5 支持原生 UDP 中继。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("网络架构：入站支持 IPv4 与 IPv6，出站仅限 IPv4；支持 TXWarp、VLESS + REALITY + Vision、Hysteria 2（QUIC/UDP）、TUIC v5（QUIC/UDP）与 AnyTLS 五种独立端口协议，全部协议均已启用 TCP 与 UDP 中继转发。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
     }

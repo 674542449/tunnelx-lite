@@ -104,9 +104,9 @@ func TestBypassHTTPAndSOCKSReachOriginWithoutTunnel(t *testing.T) {
 		t.Fatal("global mode bypassed tunnel")
 	}
 }
-func TestUDPDisabledUnderAllModes(t *testing.T) {
+func TestBypassUDPAndSOCKS5Associate(t *testing.T) {
 	cfg := poolServer(t, func(w http.ResponseWriter, r *http.Request) {
-		t.Error("disabled UDP reached upstream server")
+		t.Error("direct UDP reached upstream TCP handler")
 		w.WriteHeader(502)
 	})
 	m, e := New(cfg)
@@ -123,49 +123,112 @@ func TestUDPDisabledUnderAllModes(t *testing.T) {
 	}
 	defer p.Close()
 
+	origin, e := net.ListenPacket("udp4", "127.0.0.1:0")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer origin.Close()
+	go func() {
+		b := make([]byte, 2048)
+		for {
+			n, a, err := origin.ReadFrom(b)
+			if err != nil {
+				return
+			}
+			_, _ = origin.WriteTo(b[:n], a)
+		}
+	}()
+
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
-	// 1. 绕过大陆直连目标：UDP 必须被拒绝
-	if _, err := p.openUDP(ctx, "223.5.5.5:443"); err != errUDPDisabled {
-		t.Fatalf("expected bypass non-DNS UDP to fail with errUDPDisabled, got %v", err)
+	// 1. 绕过大陆 / 本地直连目标：UDP 直接可达
+	stream, err := p.openUDP(ctx, origin.LocalAddr().String())
+	if err != nil {
+		t.Fatalf("expected direct UDP to succeed, got %v", err)
 	}
-	// 2. 海外代理目标：UDP 必须被拒绝
-	if _, err := p.openUDP(ctx, "1.1.1.1:443"); err != errUDPDisabled {
-		t.Fatalf("expected proxy non-DNS UDP to fail with errUDPDisabled, got %v", err)
+	if err := stream.Send([]byte("direct-udp-payload")); err != nil {
+		stream.Close()
+		t.Fatal(err)
 	}
-	// 3. Mux.OpenUDP：直接调用也必须被拒绝
-	if _, err := m.OpenUDP(ctx, "8.8.8.8:443"); err != errUDPDisabled {
-		t.Fatalf("expected Mux.OpenUDP to fail with errUDPDisabled, got %v", err)
+	got, err := stream.Receive(ctx)
+	stream.Close()
+	if err != nil || string(got) != "direct-udp-payload" {
+		t.Fatalf("direct UDP mismatch: got=%q err=%v", got, err)
 	}
-	// 4. 非 TUN 模式下 SOCKS5 UDP ASSOCIATE (cmd=3) 必须直接返回 0x07 (Command not supported)
+
+	// 2. 非 TUN 模式下 SOCKS5 UDP ASSOCIATE (cmd=3) 成功返回 0x00 并中继回环 UDP
 	sc, err := net.DialTimeout("tcp", p.socks.Addr().String(), 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer sc.Close()
-	sc.SetDeadline(time.Now().Add(2 * time.Second))
-	sc.Write([]byte{5, 1, 0})
+	sc.SetDeadline(time.Now().Add(3 * time.Second))
+	_, _ = sc.Write([]byte{5, 1, 0})
 	authReply := make([]byte, 2)
-	if _, err = io.ReadFull(sc, authReply); err != nil {
+	if _, err = io.ReadFull(sc, authReply); err != nil || authReply[1] != 0 {
+		t.Fatal(authReply, err)
+	}
+	_, _ = sc.Write([]byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0})
+	var hdr [3]byte
+	if _, err = io.ReadFull(sc, hdr[:]); err != nil || hdr[1] != 0 {
+		t.Fatalf("expected SOCKS5 UDP ASSOCIATE reply=0, got %v err=%v", hdr, err)
+	}
+	relayAddr, _, err := readAddress(sc)
+	if err != nil {
 		t.Fatal(err)
 	}
-	sc.Write([]byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0})
-	assocReply := make([]byte, 10)
-	if _, err = io.ReadFull(sc, assocReply); err != nil {
+	uc, err := net.Dial("udp4", relayAddr)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if assocReply[1] != 7 {
-		t.Fatalf("expected SOCKS5 UDP ASSOCIATE reply=7 (Command not supported), got %d", assocReply[1])
+	defer uc.Close()
+	uc.SetDeadline(time.Now().Add(3 * time.Second))
+	encTarget, _ := encodeAddress(origin.LocalAddr().String())
+	pkt := append([]byte{0, 0, 0}, encTarget...)
+	pkt = append(pkt, []byte("socks5-txwarp-udp")...)
+	if _, err := uc.Write(pkt); err != nil {
+		t.Fatal(err)
 	}
-	// 5. TUN 模式下非 53 端口同样拒绝，仅虚拟网卡本地 :53 DNS 拦截保留（上游走 TCP/DoH）
+	resp := make([]byte, 2048)
+	n, err := uc.Read(resp)
+	if err != nil || n <= 3+len(encTarget) || !bytes.Equal(resp[3+len(encTarget):n], []byte("socks5-txwarp-udp")) {
+		t.Fatalf("SOCKS5 UDP echo mismatch: n=%d err=%v", n, err)
+	}
+
+	// 3. TUN 模式下 :53 DNS 拦截仍正常工作
 	p.TUN = true
-	if _, err := p.openUDP(ctx, "1.1.1.1:443"); err != errUDPDisabled {
-		t.Fatalf("expected TUN QUIC UDP:443 to fail with errUDPDisabled, got %v", err)
-	}
 	dnsStream, err := p.openUDP(ctx, "1.1.1.1:53")
 	if err != nil {
 		t.Fatalf("expected TUN local :53 DNS interceptor to remain available, got %v", err)
 	}
 	dnsStream.Close()
+
+	// 4. 仅 HTTP CONNECT 出站代理不支持代理 UDP，但绕过大陆直连 UDP 仍正常放行
+	httpCfg := cfg
+	httpCfg.Protocol = "http"
+	httpCfg.Transport = "http"
+	httpCfg.TargetHost = "127.0.0.1"
+	httpMux, err := New(httpCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer httpMux.Close()
+	if httpMux.SupportsUDP() {
+		t.Fatal("expected HTTP CONNECT proxy to report SupportsUDP=false")
+	}
+	if _, err := httpMux.OpenUDP(ctx, "8.8.8.8:443"); err != errUDPDisabled {
+		t.Fatalf("expected HTTP Mux.OpenUDP to return errUDPDisabled, got %v", err)
+	}
+	hp := NewProxy(httpMux)
+	hp.Router = p.Router
+	defer hp.Close()
+	ds, err := hp.openUDP(ctx, origin.LocalAddr().String())
+	if err != nil {
+		t.Fatalf("expected direct UDP on Bypass CN to work even on HTTP proxy, got %v", err)
+	}
+	ds.Close()
+	if _, err := hp.openUDP(ctx, "1.1.1.1:443"); err != errUDPDisabled {
+		t.Fatalf("expected proxied UDP on HTTP proxy to return errUDPDisabled, got %v", err)
+	}
 }

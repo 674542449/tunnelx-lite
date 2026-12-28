@@ -175,7 +175,7 @@ func TestMultiPortIsolationAndServing(t *testing.T) {
 		}
 	}
 
-	// 3. 验证 TXWarp 直连模式可正常在 wPort 服务
+	// 3. 验证 TXWarp 直连模式 TCP + UDP 在 wPort 正常服务
 	wc, err := warp.NewClient(warp.ClientConfig{
 		ServerIP:       "127.0.0.1",
 		Port:           wPort,
@@ -190,6 +190,16 @@ func TestMultiPortIsolationAndServing(t *testing.T) {
 	defer wc.Close()
 	if _, err := wc.Probe(ctx); err != nil {
 		t.Fatalf("TXWarp probe failed: %v", err)
+	}
+	wus, err := wc.OpenUDP(ctx, udpPC.LocalAddr().String())
+	if err != nil {
+		t.Fatalf("TXWarp OpenUDP failed: %v", err)
+	}
+	_ = wus.Send([]byte("warp-udp"))
+	gotWarp, err := wus.Receive(ctx)
+	_ = wus.Close()
+	if err != nil || !bytes.Equal(gotWarp, []byte("warp-udp")) {
+		t.Fatalf("TXWarp UDP mismatch: got=%q err=%v", gotWarp, err)
 	}
 
 	// 4. 验证 Hysteria 2 TCP + UDP
@@ -241,7 +251,7 @@ func TestMultiPortIsolationAndServing(t *testing.T) {
 		t.Fatalf("TUIC UDP mismatch: got=%q err=%v", gotTUIC, err)
 	}
 
-	// 6. 验证 AnyTLS TCP
+	// 6. 验证 AnyTLS TCP + UoT UDP
 	ac, err := anytls.NewClient(anytls.ClientConfig{
 		ServerIP:   "127.0.0.1",
 		Port:       aPort,
@@ -263,5 +273,15 @@ func TestMultiPortIsolationAndServing(t *testing.T) {
 	_ = ast.Close()
 	if err != nil || string(gotAny) != "anytls-tcp" {
 		t.Fatalf("AnyTLS TCP mismatch: got=%q err=%v", gotAny, err)
+	}
+	aus, err := ac.OpenUDP(ctx, udpPC.LocalAddr().String())
+	if err != nil {
+		t.Fatalf("AnyTLS OpenUDP failed: %v", err)
+	}
+	_ = aus.Send([]byte("anytls-udp"))
+	gotAnyUDP, err := aus.Receive(ctx)
+	_ = aus.Close()
+	if err != nil || !bytes.Equal(gotAnyUDP, []byte("anytls-udp")) {
+		t.Fatalf("AnyTLS UDP mismatch: got=%q err=%v", gotAnyUDP, err)
 	}
 }

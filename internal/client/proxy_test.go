@@ -46,6 +46,10 @@ func (d *warpTestDialer) DialTargetTCP(ctx context.Context, ips []net.IP, port s
 	return nd.DialContext(ctx, "tcp", net.JoinHostPort(ips[0].String(), port))
 }
 
+func (d *warpTestDialer) DialTargetUDP(ip net.IP, port int) (*net.UDPConn, error) {
+	return net.DialUDP("udp4", nil, &net.UDPAddr{IP: ip, Port: port})
+}
+
 type funcTargetDialer func(ctx context.Context, target string) (net.Conn, error)
 
 func (f funcTargetDialer) ResolveTarget(_ context.Context, _, target string) ([]net.IP, int) {
@@ -65,6 +69,10 @@ func (d *connDialer) DialTargetTCP(_ context.Context, _ []net.IP, port string) (
 	a, b := net.Pipe()
 	go d.onTCP(net.JoinHostPort("127.0.0.1", port), b)
 	return a, nil
+}
+
+func (d *connDialer) DialTargetUDP(ip net.IP, port int) (*net.UDPConn, error) {
+	return net.DialUDP("udp4", nil, &net.UDPAddr{IP: ip, Port: port})
 }
 
 // startMockWarpConfig 启动一个内存级别 TXWarp 测试服务端（支持按 target 注入 TCP 请求处理逻辑，供 Proxy/TUN DNS 单测使用）。
@@ -139,6 +147,10 @@ func (d *warpPortDialer) DialTargetTCP(_ context.Context, _ []net.IP, port strin
 		d.onTCP(port, b)
 	}()
 	return a, nil
+}
+
+func (d *warpPortDialer) DialTargetUDP(ip net.IP, port int) (*net.UDPConn, error) {
+	return net.DialUDP("udp4", nil, &net.UDPAddr{IP: ip, Port: port})
 }
 
 func TestHTTPForwardKeepsWriteSideOpenUntilResponse(t *testing.T) {

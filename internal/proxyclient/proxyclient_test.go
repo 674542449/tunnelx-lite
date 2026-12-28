@@ -113,7 +113,7 @@ func startMockSOCKS5(t *testing.T, wantUser, wantPass string) (string, *atomic.I
 				}
 
 				var req [4]byte
-				if _, err := io.ReadFull(conn, req[:]); err != nil || req[0] != 0x05 || req[1] != 0x01 {
+				if _, err := io.ReadFull(conn, req[:]); err != nil || req[0] != 0x05 || (req[1] != 0x01 && req[1] != 0x03) {
 					return
 				}
 				var host string
@@ -148,6 +148,50 @@ func startMockSOCKS5(t *testing.T, wantUser, wantPass string) (string, *atomic.I
 					return
 				}
 				port := binary.BigEndian.Uint16(portBuf[:])
+				if req[1] == 0x03 {
+					relay, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+					if err != nil {
+						_, _ = conn.Write([]byte{0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+						return
+					}
+					defer relay.Close()
+					rport := uint16(relay.LocalAddr().(*net.UDPAddr).Port)
+					rep := []byte{0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, byte(rport >> 8), byte(rport)}
+					if _, err := conn.Write(rep); err != nil {
+						return
+					}
+					go func() {
+						buf := make([]byte, 65535)
+						for {
+							n, clientAddr, err := relay.ReadFromUDP(buf)
+							if err != nil {
+								return
+							}
+							if n < 10 || buf[3] != 0x01 {
+								continue
+							}
+							dstIP := net.IP(append([]byte(nil), buf[4:8]...))
+							dstPort := int(binary.BigEndian.Uint16(buf[8:10]))
+							up, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: dstIP, Port: dstPort})
+							if err != nil {
+								continue
+							}
+							_ = up.SetDeadline(time.Now().Add(3 * time.Second))
+							if _, err := up.Write(buf[10:n]); err == nil {
+								rb := make([]byte, 65535)
+								if rn, err := up.Read(rb); err == nil {
+									out := make([]byte, 10+rn)
+									copy(out[:10], buf[:10])
+									copy(out[10:], rb[:rn])
+									_, _ = relay.WriteToUDP(out, clientAddr)
+								}
+							}
+							_ = up.Close()
+						}
+					}()
+					_, _ = io.Copy(io.Discard, conn)
+					return
+				}
 				target := net.JoinHostPort(host, net.JoinHostPort("", "")[:0]+func() string {
 					return strings.TrimPrefix(net.JoinHostPort("", string([]byte{})), ":")
 				}())
@@ -301,6 +345,37 @@ func TestSOCKS5AuthProbeAndRelay(t *testing.T) {
 	}
 	if connects.Load() != 1 {
 		t.Fatalf("expected 1 CONNECT via SOCKS5, got %d", connects.Load())
+	}
+
+	// 验证 SOCKS5 UDP ASSOCIATE (cmd=0x03)
+	udpEcho, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpEcho.Close()
+	go func() {
+		b := make([]byte, 4096)
+		for {
+			n, addr, err := udpEcho.ReadFromUDP(b)
+			if err != nil {
+				return
+			}
+			_, _ = udpEcho.WriteToUDP(append([]byte("S5UDP:"), b[:n]...), addr)
+		}
+	}()
+	uCtx, uCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer uCancel()
+	us, err := okClient.OpenUDP(uCtx, udpEcho.LocalAddr().String())
+	if err != nil {
+		t.Fatalf("OpenUDP failed: %v", err)
+	}
+	defer us.Close()
+	if err := us.Send([]byte("hello-socks5-udp")); err != nil {
+		t.Fatalf("SOCKS5 UDP Send failed: %v", err)
+	}
+	gotUDP, err := us.Receive(uCtx)
+	if err != nil || string(gotUDP) != "S5UDP:hello-socks5-udp" {
+		t.Fatalf("SOCKS5 UDP Receive mismatch: got=%q err=%v", gotUDP, err)
 	}
 }
 

@@ -201,6 +201,14 @@ func NewVisionConn(conn, tlsConn net.Conn, userUUID [16]byte) (*VisionConn, erro
 // IsReadDirect / IsWriteDirect 报告对应方向是否已切入裸 TCP 直通（用于测试断言与 splice 优化）。
 func (c *VisionConn) IsReadDirect() bool  { return c.readDirect.Load() }
 func (c *VisionConn) IsWriteDirect() bool { return c.writeDirect.Load() }
+
+// DisableDirect 禁用 XTLS 裸 TCP 直通（用于 VLESS UDP / XUDP，避免数据报载荷误触发裸直通破坏帧边界）。
+func (c *VisionConn) DisableDirect() {
+	c.stateMu.Lock()
+	c.enableXTLS = false
+	c.numberOfPacketToFilter = 0
+	c.stateMu.Unlock()
+}
 func (c *VisionConn) CanSpliceRead() bool { return c.readDirect.Load() && len(c.pendingRead) == 0 }
 func (c *VisionConn) RawConn() net.Conn   { return c.rawConn }
 
