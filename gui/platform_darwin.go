@@ -12,18 +12,37 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/wailsapp/wails/v2/pkg/options"
 	"github.com/wailsapp/wails/v2/pkg/options/mac"
 	rt "github.com/wailsapp/wails/v2/pkg/runtime"
+
+	"github.com/674542449/tunnelx-lite/internal/app"
 )
 
 //go:embed build/appicon.png
 var appIcon []byte
 
-func startTray(context.Context, func(), func(), func()) {}
+type trayCallbacks struct {
+	Snapshot func() app.TraySnapshot
+	OnShow   func()
+	OnToggle func()
+	OnMode   func(mode string)
+	OnQuit   func()
+}
 
-func onAppShutdownPlatform() {}
+type trayHandle struct{}
+
+func startTray(context.Context, trayCallbacks) *trayHandle { return nil }
+func (*trayHandle) Refresh()                               {}
+func (*trayHandle) Close()                                 {}
+
+func autoStartSupported() bool                           { return false }
+func setAutoStartRegistry(bool, string) error            { return errors.New("当前系统暂不支持开机自启开关") }
+func syncAutoStartRegistry(bool, string) bool            { return false }
+func relaunchElevated(string, []string) error            { return errors.New("当前系统不支持以管理员身份重启") }
+func waitForProcessExit(int, time.Duration)              {}
 
 func watchSessionEnd(onEnd func()) {
 	ch := make(chan os.Signal, 2)

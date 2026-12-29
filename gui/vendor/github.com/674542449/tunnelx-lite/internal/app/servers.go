@@ -331,6 +331,60 @@ func (e *Engine) Remove(id string) error {
 	return nil
 }
 
+// RemoveBatch 批量删除多个服务器节点；自动跳过正在连接或处于活跃链式路径中的节点。
+func (e *Engine) RemoveBatch(ids []string) (removed int, skipped int, err error) {
+	if len(ids) == 0 {
+		return 0, 0, nil
+	}
+	want := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id != "" {
+			want[id] = true
+		}
+	}
+	if len(want) == 0 {
+		return 0, 0, nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	removedSet := make(map[string]bool, len(want))
+	list := make([]Server, 0, len(e.servers))
+	for _, s := range e.servers {
+		if want[s.ID] {
+			if e.isInActiveChainLocked(s.ID) {
+				skipped++
+				list = append(list, s)
+				continue
+			}
+			removedSet[s.ID] = true
+			removed++
+			continue
+		}
+		list = append(list, s)
+	}
+	if removed == 0 {
+		return 0, skipped, nil
+	}
+	for i := range list {
+		if removedSet[list[i].DialerProxyID] {
+			list[i].DialerProxyID = ""
+		}
+	}
+	if err = e.saveServersLocked(list); err != nil {
+		return 0, skipped, err
+	}
+	if removedSet[e.preferences.SelectedID] {
+		p := e.preferences
+		p.SelectedID = ""
+		if len(list) > 0 {
+			p.SelectedID = list[0].ID
+		}
+		_ = e.savePreferencesLocked(p)
+	}
+	return removed, skipped, nil
+}
+
 // ShareLink returns the original link so it can be copied to another device.
 func (e *Engine) ShareLink(id string) (string, error) {
 	e.mu.Lock()

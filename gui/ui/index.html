@@ -15,287 +15,348 @@ try {
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<div class="shell">
-  <aside class="sidebar" aria-label="主导航与连接控制">
+<div class="app-shell">
+  <!-- Compact Modern Top Bar -->
+  <header class="topbar" aria-label="顶部状态与窗口控制">
     <div class="brand">
       <div class="brand-mark" aria-hidden="true">
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M12 2L4 6v6c0 5.25 3.4 9.74 8 11 4.6-1.26 8-5.75 8-11V6l-8-4z"/>
-          <path d="M9 12l2 2 4-4"/>
+        <svg viewBox="0 0 32 32" width="28" height="28" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <linearGradient id="txBg" x1="3" y1="2" x2="29" y2="30" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#3B82F6"/>
+              <stop offset="48%" stop-color="#2563EB"/>
+              <stop offset="100%" stop-color="#0E1837"/>
+            </linearGradient>
+            <radialGradient id="txCyanGlow" cx="78%" cy="22%" r="55%">
+              <stop offset="0%" stop-color="#06B6D4" stop-opacity="0.52"/>
+              <stop offset="100%" stop-color="#06B6D4" stop-opacity="0"/>
+            </radialGradient>
+            <linearGradient id="txBeam" x1="8" y1="24" x2="24" y2="8" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#10B981"/>
+              <stop offset="55%" stop-color="#22D3EE"/>
+              <stop offset="100%" stop-color="#67E8F9"/>
+            </linearGradient>
+            <linearGradient id="txPearl" x1="8" y1="8" x2="24" y2="24" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stop-color="#FFFFFF"/>
+              <stop offset="100%" stop-color="#D6EAFF"/>
+            </linearGradient>
+          </defs>
+          <rect x="1" y="1" width="30" height="30" rx="8.5" fill="url(#txBg)"/>
+          <rect x="1" y="1" width="30" height="30" rx="8.5" fill="url(#txCyanGlow)"/>
+          <rect x="1.5" y="1.5" width="29" height="29" rx="8" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="1"/>
+          <path d="M9.5 22.5L22.5 9.5" stroke="url(#txBeam)" stroke-width="4.2" stroke-linecap="round"/>
+          <path d="M9.5 10.3L22.5 23.3" stroke="#060E24" stroke-opacity="0.45" stroke-width="5.2" stroke-linecap="round"/>
+          <path d="M9.5 9.5L22.5 22.5" stroke="url(#txPearl)" stroke-width="4.2" stroke-linecap="round"/>
         </svg>
       </div>
-      <div class="brand-info">
-        <strong class="brand-name">txlite</strong>
-        <span class="brand-ver" id="brand-version">v0.9.6</span>
-      </div>
+      <strong class="brand-name">txlite</strong>
+      <span class="brand-ver" id="brand-version">v0.9.7</span>
     </div>
-
-    <nav class="nav" role="tablist" aria-label="功能视图">
-      <button type="button" class="nav-item active" role="tab" aria-selected="true" data-view="nodes">
-        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><line x1="6" y1="6.5" x2="6.01" y2="6.5"/><line x1="6" y1="17.5" x2="6.01" y2="17.5"/></svg>
-        <span>服务器节点</span>
-        <span class="nav-badge" id="nav-node-count">0</span>
+    <div class="topbar-actions">
+      <span class="mini-status-pill" id="hdr-status-pill" title="当前连接状态">
+        <span class="dot" id="hdr-dot"></span>
+        <span id="hdr-state-text">未连接</span>
+      </span>
+      <button type="button" id="btn-hide-tray" class="top-icon-btn" title="最小化至系统托盘（保持后台运行）" aria-label="最小化至托盘">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="7 13 12 18 17 13"/><line x1="12" y1="6" x2="12" y2="18"/></svg>
       </button>
-      <button type="button" class="nav-item" role="tab" aria-selected="false" data-view="check">
-        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
-        <span>分流检测</span>
+      <button type="button" id="btn-quit-app" class="top-icon-btn quit" title="断开连接并退出程序" aria-label="退出程序">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
       </button>
-      <button type="button" class="nav-item" role="tab" aria-selected="false" data-view="settings">
-        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-        <span>代理设置</span>
-      </button>
-      <button type="button" class="nav-item" role="tab" aria-selected="false" data-view="logs">
-        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
-        <span>运行日志</span>
-        <span class="nav-dot" id="nav-log-dot" hidden></span>
-      </button>
-    </nav>
+    </div>
+  </header>
 
-    <div class="sidebar-spacer"></div>
+  <!-- Global Warning Banner -->
+  <div id="banner" class="banner" role="status" hidden>
+    <div class="banner-body">
+      <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+      <span id="banner-text"></span>
+    </div>
+    <button type="button" id="banner-recover" class="btn btn-sm" hidden>恢复网络</button>
+  </div>
 
-    <section class="control-card" aria-label="连接与分流控制">
-      <div class="conn-header">
-        <span class="status-pill" id="status-pill">
-          <span class="dot" id="state-dot"></span>
-          <span id="state-text">未连接</span>
-        </span>
-        <span class="transport-chip" id="transport-chip" title="当前传输协议">TCP</span>
-      </div>
+  <!-- Main Stage -->
+  <main class="stage">
+    <!-- VIEW 1: HOME (Hero Modern VPN Control) -->
+    <section class="view active" id="view-home" role="tabpanel" aria-label="连接主页">
+      <div class="home-scroll">
+        <div class="home-inner">
+          <!-- Hero Orb Card -->
+          <section class="hero-card" id="hero-card" data-state="disconnected" aria-label="一键连接控制">
+            <div class="hero-glow" aria-hidden="true"></div>
+            <div class="hero-top-row">
+              <span class="status-pill" id="status-pill">
+                <span class="dot" id="state-dot"></span>
+                <span id="state-text">未连接</span>
+              </span>
+              <span class="transport-chip" id="transport-chip" title="当前传输协议">TXWARP</span>
+            </div>
 
-      <div class="active-node-name" id="active-node-name">未选择节点</div>
-      <div class="chain-quick-row" id="chain-quick-row" hidden>
-        <span class="chain-quick-text" id="chain-quick-text"></span>
-        <div class="chain-quick-actions" id="chain-quick-actions"></div>
-      </div>
+            <div class="orb-wrap">
+              <div class="orb-ring orb-ring-1" aria-hidden="true"></div>
+              <div class="orb-ring orb-ring-2" aria-hidden="true"></div>
+              <button id="connect-btn" type="button" class="power-orb" aria-label="连接或断开代理">
+                <svg class="orb-icon" viewBox="0 0 24 24" width="34" height="34" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M18.36 6.64a9 9 0 1 1-12.73 0"/>
+                  <line x1="12" y1="2" x2="12" y2="12"/>
+                </svg>
+                <span class="orb-label" id="connect-label">开始连接</span>
+              </button>
+            </div>
 
-      <div class="conn-actions">
-        <button id="connect-btn" type="button" class="btn-connect">
-          <svg class="ico-power" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>
-          <span id="connect-label">连接</span>
-        </button>
-        <button id="cancel-btn" type="button" class="btn-cancel" hidden>取消</button>
-      </div>
+            <div class="hero-sub-row">
+              <span class="hero-capture" id="metric-capture">未启用（绕过大陆）</span>
+              <button id="cancel-btn" type="button" class="btn btn-sm btn-cancel" hidden>取消连接</button>
+            </div>
 
-      <div class="mode-block">
-        <div class="mode-label">
-          <span>路由规则</span>
-          <span class="mode-hint" id="mode-live-hint">支持实时切换</span>
-        </div>
-        <div class="segmented" role="radiogroup" aria-label="路由规则">
-          <button type="button" class="seg-btn active" role="radio" aria-checked="true" data-mode="bypass_cn">绕过大陆</button>
-          <button type="button" class="seg-btn" role="radio" aria-checked="false" data-mode="global">全局代理</button>
-        </div>
-      </div>
+            <div class="telemetry-bar">
+              <div class="tele-item">
+                <span class="tele-label">上传速率</span>
+                <strong class="tele-val mono" id="speed-up">0 B/s</strong>
+              </div>
+              <div class="tele-div" aria-hidden="true"></div>
+              <div class="tele-item">
+                <span class="tele-label">下载速率</span>
+                <strong class="tele-val mono" id="speed-down">0 B/s</strong>
+              </div>
+              <div class="tele-div" aria-hidden="true"></div>
+              <div class="tele-item">
+                <span class="tele-label">活动连接</span>
+                <strong class="tele-val mono" id="metric-active">0</strong>
+              </div>
+            </div>
+          </section>
 
-      <div class="tun-row" id="tun-row">
-        <div class="tun-meta">
-          <span class="tun-title">TUN 虚拟网卡</span>
-          <span class="tun-sub" id="tun-sub">全局流量接管（支持 TCP / 原生 UDP）</span>
-        </div>
-        <label class="switch" title="启用后将接管系统全部应用流量；如需全部流量统一经由代理出口，请将路由规则切换为「全局代理」">
-          <input type="checkbox" id="tun-toggle" aria-label="开启 TUN 模式">
-          <span class="switch-track"><span class="switch-thumb"></span></span>
-        </label>
-      </div>
+          <!-- Active Node Quick Picker Card -->
+          <section class="panel-card node-picker-card" aria-label="当前服务器节点">
+            <button type="button" class="node-picker-main" id="home-node-pick" title="点击切换到服务器节点列表">
+              <div class="node-picker-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><line x1="6" y1="6.5" x2="6.01" y2="6.5"/><line x1="6" y1="17.5" x2="6.01" y2="17.5"/></svg>
+              </div>
+              <div class="node-picker-body">
+                <span class="node-picker-kicker">当前节点</span>
+                <strong class="active-node-name" id="active-node-name">尚未添加节点</strong>
+                <span class="node-picker-meta mono" id="active-node-meta">点击前往导入或选择节点</span>
+              </div>
+              <div class="node-picker-right">
+                <span class="ms-badge mono" id="active-node-ms" hidden></span>
+                <svg class="chevron" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
+              </div>
+            </button>
 
-      <div class="telemetry-mini">
-        <div class="tele-col">
-          <span class="tele-label">上传</span>
-          <span class="tele-val mono" id="speed-up">0 B/s</span>
-        </div>
-        <div class="tele-col">
-          <span class="tele-label">下载</span>
-          <span class="tele-val mono" id="speed-down">0 B/s</span>
+            <div class="chain-quick-row" id="chain-quick-row" hidden>
+              <span class="chain-quick-text" id="chain-quick-text"></span>
+              <div class="chain-quick-actions" id="chain-quick-actions"></div>
+            </div>
+
+            <div class="quick-pill-bar">
+              <button type="button" id="home-fast-btn" class="quick-pill fast" title="自动测速并连接延迟最低的可用节点">
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                <span>一键连最快</span>
+              </button>
+              <button type="button" id="home-chain-btn" class="quick-pill" title="设置前置 + 落地链式代理">
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+                <span>链式代理</span>
+              </button>
+              <button type="button" id="home-import-btn" class="quick-pill" title="从剪贴板一键导入分享链接 (Ctrl+V)">
+                <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1"/></svg>
+                <span>粘贴导入</span>
+              </button>
+            </div>
+          </section>
+
+          <!-- Routing Mode & TUN Card -->
+          <section class="panel-card controls-panel" aria-label="分流模式与虚拟网卡">
+            <div class="mode-block">
+              <div class="mode-label">
+                <span class="control-title">路由分流规则</span>
+                <span class="mode-hint" id="mode-live-hint">支持实时切换</span>
+              </div>
+              <div class="segmented" role="radiogroup" aria-label="路由规则">
+                <button type="button" class="seg-btn active" role="radio" aria-checked="true" data-mode="bypass_cn">绕过大陆</button>
+                <button type="button" class="seg-btn" role="radio" aria-checked="false" data-mode="global">全局代理</button>
+              </div>
+            </div>
+
+            <div class="tun-row" id="tun-row">
+              <div class="tun-meta">
+                <span class="tun-title">TUN 虚拟网卡</span>
+                <span class="tun-sub" id="tun-sub">全局流量接管（支持 TCP / 原生 UDP）</span>
+              </div>
+              <label class="switch" title="启用后将接管系统全部应用 TCP 与 UDP 流量">
+                <input type="checkbox" id="tun-toggle" aria-label="开启 TUN 模式">
+                <span class="switch-track"><span class="switch-thumb"></span></span>
+              </label>
+            </div>
+          </section>
+
+          <!-- Subtle Footnote Telemetry -->
+          <div class="home-footnote">
+            <span class="mono" id="metric-traffic">↑ 0 B · ↓ 0 B</span>
+            <span class="foot-dot" aria-hidden="true">·</span>
+            <span class="mono" id="metric-ports">SOCKS 1080 · HTTP 8088</span>
+          </div>
         </div>
       </div>
     </section>
 
-    <div class="sidebar-footer" aria-label="窗口与退出操作">
-      <button type="button" id="btn-hide-tray" class="sidebar-foot-btn" title="将主窗口最小化至系统托盘并保持后台运行">
-        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="7 13 12 18 17 13"/><line x1="12" y1="6" x2="12" y2="18"/></svg>
-        <span id="btn-hide-tray-label">最小化至托盘</span>
-      </button>
-      <button type="button" id="btn-quit-app" class="sidebar-foot-btn quit" title="断开代理连接、恢复系统网络设置并退出程序">
-        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
-        <span>退出程序</span>
-      </button>
-    </div>
-  </aside>
-
-  <main class="content">
-    <div id="banner" class="banner" role="status" hidden>
-      <div class="banner-body">
-        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
-        <span id="banner-text"></span>
-      </div>
-      <button type="button" id="banner-recover" class="btn btn-sm" hidden>恢复网络</button>
-    </div>
-
-    <!-- VIEW: NODES -->
-    <section class="view active" id="view-nodes" role="tabpanel" aria-label="服务器节点">
-      <header class="view-header">
-        <div class="view-title-group">
+    <!-- VIEW 2: NODES (Modern Vertical Node Cards) -->
+    <section class="view" id="view-nodes" role="tabpanel" aria-label="服务器节点" hidden>
+      <header class="sub-header">
+        <div class="sub-title-row">
           <h1>服务器节点</h1>
-          <span class="pill-count" id="header-node-count">0 个节点</span>
+          <span class="pill-count" id="header-node-count">0 个</span>
+          <div class="sub-title-actions">
+            <button id="import-manual" type="button" class="btn btn-sm" title="手动输入或粘贴分享链接">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+              <span>添加</span>
+            </button>
+            <button id="import-clipboard" type="button" class="btn btn-sm btn-accent" title="从剪贴板导入分享链接 (Ctrl+V)">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1"/></svg>
+              <span>剪贴板导入</span>
+            </button>
+          </div>
         </div>
-        <div class="header-actions">
+
+        <div class="search-row">
           <div class="search-box">
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-            <input id="filter" type="search" placeholder="搜索节点名称或地址…" aria-label="筛选服务器节点">
+            <input id="filter" type="search" placeholder="搜索节点名称、地址或协议…" aria-label="筛选服务器节点">
           </div>
-          <button id="probe-all" type="button" class="btn" title="测试全部服务器节点连接延迟">
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+          <button id="sort-cycle-btn" type="button" class="btn btn-sm sort-btn" title="切换节点排序方式（默认 / 延迟 / 名称 / 协议）">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h13"/><path d="M3 12h9"/><path d="M3 18h5"/><polyline points="16 15 19 18 22 15"/><line x1="19" y1="6" x2="19" y2="18"/></svg>
+            <span id="sort-cycle-label">默认排序</span>
+          </button>
+        </div>
+
+        <div class="node-ops-bar">
+          <button id="probe-all" type="button" class="chip-btn" title="并发测试全部服务器节点延迟">
+            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
             <span>延迟测试</span>
           </button>
-          <button id="open-chain-wizard" type="button" class="btn btn-chain" title="设置前置 + 落地链式代理（可视化向导，保存后可立即连接）">
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+          <button id="connect-fastest" type="button" class="chip-btn fast" title="自动选择延迟最低的可用节点并连接">
+            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+            <span>连最快</span>
+          </button>
+          <button id="open-chain-wizard" type="button" class="chip-btn btn-chain" title="设置前置 + 落地链式代理">
+            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
             <span>链式代理</span>
           </button>
-          <button id="import-manual" type="button" class="btn" title="手动输入或粘贴分享链接">
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-            <span>添加链接</span>
-          </button>
-          <button id="import-clipboard" type="button" class="btn btn-accent" title="从剪贴板导入 txwarp://、vless://、hysteria2://、tuic://、anytls://、socks5:// 或 http(s):// 分享链接 (Ctrl+V)">
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1"/></svg>
-            <span>剪贴板导入</span>
+          <button id="remove-failed" type="button" class="chip-btn danger" hidden title="批量删除延迟测试失败的节点">
+            <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>
+            <span id="remove-failed-label">清理失效</span>
           </button>
         </div>
       </header>
 
-      <div class="metrics-strip">
-        <div class="metric-card">
-          <span class="metric-label">流量接管</span>
-          <strong class="metric-value" id="metric-capture">未启用</strong>
-        </div>
-        <div class="metric-card">
-          <span class="metric-label">累计流量</span>
-          <strong class="metric-value mono" id="metric-traffic">↑ 0 B · ↓ 0 B</strong>
-        </div>
-        <div class="metric-card">
-          <span class="metric-label">活动连接</span>
-          <strong class="metric-value mono" id="metric-active">0</strong>
-        </div>
-        <div class="metric-card">
-          <span class="metric-label">本地端口</span>
-          <strong class="metric-value mono" id="metric-ports">SOCKS 1080 · HTTP 8088</strong>
-        </div>
-      </div>
-
-      <div class="table-card">
-        <div class="table-scroll" id="table-wrap">
-          <table id="servers" aria-label="服务器列表">
-            <thead>
-              <tr>
-                <th class="col-status" aria-label="状态"></th>
-                <th class="col-name">节点名称</th>
-                <th class="col-host">服务器地址</th>
-                <th class="col-fam">传输协议</th>
-                <th class="col-ms">连接延迟</th>
-                <th class="col-ops" aria-label="操作">操作</th>
-              </tr>
-            </thead>
-            <tbody id="rows"></tbody>
-          </table>
-          <div id="empty" class="empty-state" hidden>
-            <div class="empty-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2L4 6v6c0 5.25 3.4 9.74 8 11 4.6-1.26 8-5.75 8-11V6l-8-4z"/><path d="M12 8v4"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
-            </div>
-            <h2>尚未添加服务器节点</h2>
-            <p id="empty-paste-hint">请复制 <code>txwarp://</code>、<code>vless://</code>、<code>hysteria2://</code>、<code>tuic://</code>、<code>anytls://</code>、<code>socks5://</code> 或 <code>http(s)://</code> 链接，按 <kbd>Ctrl</kbd>+<kbd>V</kbd> 或点击下方按钮完成导入；导入 2 个以上节点后可点击上方「链式代理」一键组合。</p>
-            <div class="empty-actions">
-              <button type="button" id="empty-paste" class="btn btn-accent">从剪贴板导入</button>
-              <button type="button" id="empty-manual" class="btn">手动输入链接</button>
-            </div>
+      <div class="list-scroll" id="table-wrap">
+        <div id="rows" class="node-list" role="listbox" aria-label="服务器列表"></div>
+        <div id="empty" class="empty-state" hidden>
+          <div class="empty-icon" aria-hidden="true">
+            <svg viewBox="0 0 32 32" width="30" height="30" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <path d="M8.5 23.5L23.5 8.5" stroke="currentColor" stroke-opacity="0.45" stroke-width="3.6" stroke-linecap="round"/>
+              <path d="M8.5 8.5L23.5 23.5" stroke="currentColor" stroke-width="3.6" stroke-linecap="round"/>
+            </svg>
+          </div>
+          <h2>尚未添加服务器节点</h2>
+          <p id="empty-paste-hint">复制 <code>txwarp://</code>、<code>vless://</code>、<code>hysteria2://</code>、<code>tuic://</code>、<code>anytls://</code>、<code>socks5://</code> 或 <code>http(s)://</code> 链接，按 <kbd>Ctrl</kbd>+<kbd>V</kbd> 或点击下方按钮即可导入。</p>
+          <div class="empty-actions">
+            <button type="button" id="empty-paste" class="btn btn-accent">从剪贴板导入</button>
+            <button type="button" id="empty-manual" class="btn">手动输入链接</button>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- VIEW: SPLIT-ROUTING & IP CHECK -->
+    <!-- VIEW 3: SPLIT-ROUTING & IP CHECK -->
     <section class="view" id="view-check" role="tabpanel" aria-label="分流与出口检测" hidden>
-      <header class="view-header">
-        <div class="view-title-group">
-          <h1>分流与出口检测</h1>
-          <span class="muted-sub" id="check-subtitle">检测本地直连 IPv4、代理出口 IPv4 及常用网站实际分流路径</span>
+      <header class="sub-header">
+        <div class="sub-title-row">
+          <h1>分流检测</h1>
+          <div class="sub-title-actions">
+            <button id="btn-check-sites" type="button" class="btn btn-sm btn-accent">
+              <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+              <span id="btn-check-label">开始全面检测</span>
+            </button>
+          </div>
         </div>
-        <div class="header-actions">
-          <button id="btn-check-sites" type="button" class="btn btn-accent">
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
-            <span id="btn-check-label">开始全面检测</span>
-          </button>
-        </div>
-      </header>
 
-      <div class="metrics-strip">
-        <div class="metric-card">
-          <span class="metric-label">本地直连 IPv4</span>
-          <strong class="metric-value mono selectable" id="chk-direct-ip">未检测</strong>
+        <div class="check-metrics-grid">
+          <div class="mini-metric">
+            <span class="metric-label">本地直连 IPv4</span>
+            <strong class="metric-value mono selectable" id="chk-direct-ip">未检测</strong>
+          </div>
+          <div class="mini-metric">
+            <span class="metric-label">代理出口 IPv4</span>
+            <strong class="metric-value mono selectable" id="chk-proxy-ip">未检测</strong>
+          </div>
+          <div class="mini-metric">
+            <span class="metric-label">IPv6 策略</span>
+            <strong class="metric-value" id="chk-ipv6-guard">仅限 IPv4 出站</strong>
+          </div>
+          <div class="mini-metric">
+            <span class="metric-label">分流汇总</span>
+            <strong class="metric-value" id="chk-summary">点击右上角检测</strong>
+          </div>
         </div>
-        <div class="metric-card">
-          <span class="metric-label">代理出口 IPv4</span>
-          <strong class="metric-value mono selectable" id="chk-proxy-ip">未检测</strong>
-        </div>
-        <div class="metric-card">
-          <span class="metric-label">IPv6 出站策略</span>
-          <strong class="metric-value" id="chk-ipv6-guard">仅限 IPv4 出站</strong>
-        </div>
-        <div class="metric-card">
-          <span class="metric-label">分流结果汇总</span>
-          <strong class="metric-value" id="chk-summary">点击右上角开始检测</strong>
-        </div>
-      </div>
 
-      <div class="check-toolbar">
-        <div class="log-filters" role="group" aria-label="网站分类筛选">
-          <button type="button" class="chip active" data-check-cat="all">全部</button>
-          <button type="button" class="chip" data-check-cat="ip">IP 查询站点</button>
-          <button type="button" class="chip" data-check-cat="cn">国内常用网站</button>
-          <button type="button" class="chip" data-check-cat="global">海外常用网站</button>
-        </div>
         <form id="check-domain-form" class="custom-check-form">
           <label for="check-custom-input" class="visually-hidden">自定义域名或网址</label>
-          <input id="check-custom-input" type="text" placeholder="输入域名或网址检测分流规则，例如 cip.cc 或 netflix.com" autocomplete="off">
-          <button type="submit" id="btn-check-custom" class="btn">检测域名</button>
+          <input id="check-custom-input" type="text" placeholder="输入域名检测分流，如 netflix.com" autocomplete="off">
+          <button type="submit" id="btn-check-custom" class="btn btn-sm">检测</button>
         </form>
-      </div>
 
-      <progress id="check-progress" class="check-progress" aria-label="正在执行分流与出口 IP 检测" hidden></progress>
+        <div class="log-filters" role="group" aria-label="网站分类筛选">
+          <button type="button" class="chip active" data-check-cat="all">全部</button>
+          <button type="button" class="chip" data-check-cat="ip">IP 查询</button>
+          <button type="button" class="chip" data-check-cat="cn">国内网站</button>
+          <button type="button" class="chip" data-check-cat="global">海外网站</button>
+        </div>
+        <progress id="check-progress" class="check-progress" aria-label="正在执行分流与出口 IP 检测" hidden></progress>
+      </header>
 
-      <div class="table-card">
-        <div tabindex="0" role="region" aria-labelledby="check-table-caption" class="table-scroll check-table-wrap">
-          <table id="check-table">
-            <caption id="check-table-caption" class="visually-hidden">常用网站分流规则与实测出口 IP 检测结果</caption>
-            <thead>
-              <tr>
-                <th scope="col" class="chk-col-site">站点名称</th>
-                <th scope="col" class="chk-col-domain">目标域名</th>
-                <th scope="col" class="chk-col-route">分流方向与命中规则</th>
-                <th scope="col" class="chk-col-ip">出口 IP</th>
-                <th scope="col" class="chk-col-status">响应耗时</th>
-              </tr>
-            </thead>
-            <tbody id="check-rows"></tbody>
-          </table>
-          <div id="check-empty" class="empty-state">
-            <div class="empty-icon" aria-hidden="true">
-              <svg viewBox="0 0 24 24" width="32" height="32" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
-            </div>
-            <h2>分流规则与出口 IP 检测</h2>
-            <p>检测本地直连 IPv4、代理出口 IPv4、IPv6 出站阻断状态，并验证国内外常用网站与 IP 查询站点的实际分流路径。</p>
-            <div class="empty-actions">
-              <button type="button" id="empty-check-start" class="btn btn-accent">开始全面检测</button>
-            </div>
+      <div class="list-scroll" id="check-table">
+        <div id="check-rows" class="check-card-list"></div>
+        <div id="check-empty" class="empty-state">
+          <div class="empty-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+          </div>
+          <h2>分流与出口 IP 检测</h2>
+          <p>一键检测本地直连 IPv4、代理出口 IPv4 与国内外常用网站的实际分流路径。</p>
+          <div class="empty-actions">
+            <button type="button" id="empty-check-start" class="btn btn-accent">开始全面检测</button>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- VIEW: SETTINGS -->
+    <!-- VIEW 4: LOGS -->
+    <section class="view" id="view-logs" role="tabpanel" aria-label="运行日志" hidden>
+      <header class="sub-header">
+        <div class="sub-title-row">
+          <h1>运行日志</h1>
+          <div class="sub-title-actions">
+            <button type="button" id="logs-open-dir" class="btn btn-sm">打开目录</button>
+            <button type="button" id="clear-log" class="btn btn-sm">清空</button>
+          </div>
+        </div>
+        <div class="log-filters" role="group" aria-label="日志筛选">
+          <button type="button" class="chip active" data-log-filter="all">全部</button>
+          <button type="button" class="chip" data-log-filter="ok">成功</button>
+          <button type="button" class="chip" data-log-filter="err">异常</button>
+        </div>
+      </header>
+      <div class="log-card">
+        <div id="log" class="log-stream" aria-live="polite"></div>
+      </div>
+    </section>
+
+    <!-- VIEW 5: SETTINGS -->
     <section class="view" id="view-settings" role="tabpanel" aria-label="代理设置" hidden>
-      <header class="view-header">
-        <div class="view-title-group">
-          <h1>代理设置</h1>
-          <span class="muted-sub">配置直连例外规则、防污染 DNS 及窗口交互行为</span>
+      <header class="sub-header compact">
+        <div class="sub-title-row">
+          <h1>设置</h1>
+          <span class="muted-sub">所有开关均即时保存</span>
         </div>
       </header>
 
@@ -304,83 +365,48 @@ try {
           <article class="card">
             <div class="card-head">
               <div>
-                <h2>直连例外与分流规则</h2>
-                <p class="card-desc">内置服务直连规则与自定义域名在「绕过大陆」和「全局代理」模式下均采用直连连接，修改后立即生效。</p>
+                <h2>启动与后台行为</h2>
+                <p class="card-desc">隐藏到托盘后自动休眠轮询以降低后台占用。</p>
               </div>
-              <button type="button" id="save-exceptions" class="btn btn-accent">保存例外</button>
             </div>
-            <div class="preset-rules-block">
-              <span class="field-label">内置服务直连规则（按需启用，修改后立即生效）</span>
-              <div id="direct-presets-list" class="preset-rules-list"></div>
-            </div>
-            <label class="field">
-              <span class="field-label">自定义直连域名 / CIDR / IP（每行一条或使用逗号分隔）</span>
-              <textarea id="set-domains" rows="5" placeholder="例如：&#10;corp.example.com&#10;*.internal.cn&#10;10.20.0.0/16"></textarea>
-            </label>
-            <div class="rule-meta-row">
-              <div class="rule-meta-text" id="rule-info-text">正在加载分流规则…</div>
-              <button type="button" id="btn-update-rules" class="btn">更新分流规则</button>
-            </div>
-          </article>
-
-          <article class="card" id="card-direct-processes">
-            <div class="card-head">
-              <div>
-                <h2>指定进程直连（含全部子进程）</h2>
-                <p class="card-desc">匹配到的程序及其启动的所有子进程均自动走本地直连，同时支持系统代理与 TUN 虚拟网卡模式，保存后立即生效。</p>
-              </div>
-              <button type="button" id="save-processes" class="btn btn-accent">保存进程规则</button>
-            </div>
-            <div class="proc-toolbar">
-              <button type="button" id="btn-pick-process" class="btn">选择运行中的程序</button>
-              <button type="button" id="btn-browse-exe" class="btn">浏览选择 .exe</button>
-            </div>
-            <div id="direct-process-chips" class="proc-chips" aria-label="已添加的直连进程"></div>
-            <label class="field" for="set-processes">
-              <span class="field-label">直连进程列表（支持程序名、完整 .exe 路径或目录路径，每行一条）</span>
-              <textarea id="set-processes" rows="4" placeholder="例如：&#10;myapp.exe&#10;D:\Software\MyApp\client.exe&#10;D:\Software\MyApp\"></textarea>
-            </label>
-            <p class="field-note">填写程序名（如 <code>client.exe</code>）会自动直连它拉起的全部子进程；填写目录路径（以 <code>\</code> 结尾）会放行该目录下全部程序。</p>
-          </article>
-
-          <article class="card">
-            <div class="card-head">
-              <div>
-                <h2>防污染 DNS 覆写</h2>
-                <p class="card-desc">国内域名默认采用阿里云与腾讯云加密 DoH 解析，防止传统 DNS 劫持；海外及未知域名通过加密代理隧道进行远端解析，防止域名解析污染。</p>
-              </div>
-              <div class="card-head-actions">
-                <label class="switch" title="启用防污染分流 DNS 覆写">
-                  <input type="checkbox" id="set-dns-override" checked aria-label="启用防污染 DNS 覆写">
+            <div class="startup-toggle-list">
+              <div class="startup-toggle-row" id="row-auto-start">
+                <div class="startup-toggle-info">
+                  <span class="startup-toggle-name">开机自动启动</span>
+                  <span class="startup-toggle-desc">登录 Windows 后自动启动，移动目录会自动同步路径。</span>
+                </div>
+                <label class="switch" title="开启或关闭开机自动启动">
+                  <input type="checkbox" id="set-auto-start" aria-label="开机自动启动">
                   <span class="switch-track"><span class="switch-thumb"></span></span>
                 </label>
-                <button type="button" id="save-dns" class="btn btn-accent">保存设置</button>
+              </div>
+              <div class="startup-toggle-row">
+                <div class="startup-toggle-info">
+                  <span class="startup-toggle-name">启动后自动连接</span>
+                  <span class="startup-toggle-desc">自动连接上次使用的节点（TUN 模式需管理员权限）。</span>
+                </div>
+                <label class="switch" title="启动后自动连接上次使用的服务器节点">
+                  <input type="checkbox" id="set-auto-connect" aria-label="启动后自动连接上次节点">
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                </label>
+              </div>
+              <div class="startup-toggle-row">
+                <div class="startup-toggle-info">
+                  <span class="startup-toggle-name">启动后最小化至托盘</span>
+                  <span class="startup-toggle-desc">静默启动至右下角托盘，左键单击图标随时呼出。</span>
+                </div>
+                <label class="switch" title="启动后直接隐藏至系统托盘">
+                  <input type="checkbox" id="set-start-minimized" aria-label="启动后自动最小化至托盘">
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                </label>
               </div>
             </div>
-            <div class="preset-row">
-              <span class="field-label">常用预设：</span>
-              <button type="button" class="chip" data-dns-preset="ali-tencent">阿里云 + 腾讯云 DoH（默认）</button>
-              <button type="button" class="chip" data-dns-preset="ali">仅阿里云公共 DNS（DoH）</button>
-              <button type="button" class="chip" data-dns-preset="tencent">仅腾讯云 DNSPod（DoH）</button>
-            </div>
-            <div class="field-row">
-              <label class="field">
-                <span class="field-label">国内分流 DNS（留空则使用默认阿里云与腾讯云 DoH）</span>
-                <textarea id="set-domestic-dns" rows="3" placeholder="https://223.5.5.5/dns-query&#10;https://223.6.6.6/dns-query&#10;https://1.12.12.12/dns-query"></textarea>
-              </label>
-              <label class="field">
-                <span class="field-label">海外代理 DNS（经加密隧道解析，留空则使用 Cloudflare 与 Google DNS）</span>
-                <textarea id="set-remote-dns" rows="3" placeholder="1.1.1.1:53&#10;8.8.8.8:53&#10;https://1.1.1.1/dns-query&#10;https://8.8.8.8/dns-query"></textarea>
-              </label>
-            </div>
-            <p class="field-note">支持填写 <code>https://…/dns-query</code>（加密 DoH，推荐）或 <code>IP[:端口]</code>。局域网域名（<code>*.local</code>、<code>*.lan</code> 等）始终使用物理网卡默认 DNS 解析。</p>
           </article>
 
           <article class="card">
             <div class="card-head">
               <div>
-                <h2>外观与窗口行为</h2>
-                <p class="card-desc">配置界面色彩主题，以及代理连接运行期间点击窗口关闭按钮（✕）时的默认操作。</p>
+                <h2>外观与关闭行为</h2>
               </div>
             </div>
             <div class="field">
@@ -392,61 +418,142 @@ try {
               </div>
             </div>
             <div class="field">
-              <span class="field-label">连接状态下点击关闭按钮（✕）时</span>
+              <span class="field-label">连接中点击关闭（✕）时</span>
               <div class="theme-segmented" role="radiogroup" aria-label="连接中关闭窗口行为">
                 <button type="button" class="close-action-btn active" role="radio" aria-checked="true" data-close-action="ask">每次询问</button>
-                <button type="button" class="close-action-btn" role="radio" aria-checked="false" data-close-action="tray">最小化至托盘</button>
-                <button type="button" class="close-action-btn" role="radio" aria-checked="false" data-close-action="quit">断开并退出</button>
+                <button type="button" class="close-action-btn" role="radio" aria-checked="false" data-close-action="tray">进托盘</button>
+                <button type="button" class="close-action-btn" role="radio" aria-checked="false" data-close-action="quit">断开退出</button>
               </div>
-              <p class="field-note">未连接状态下点击关闭按钮将直接退出程序，不会驻留后台。</p>
+              <p class="field-note">未连接状态下点击关闭将直接退出，不会驻留后台。</p>
             </div>
           </article>
 
           <article class="card">
             <div class="card-head">
               <div>
+                <h2>直连例外与分流规则</h2>
+                <p class="card-desc">在绕过大陆和全局模式下均强制直连，修改后立即生效。</p>
+              </div>
+              <button type="button" id="save-exceptions" class="btn btn-sm btn-accent">保存</button>
+            </div>
+            <div class="preset-rules-block">
+              <span class="field-label">内置服务直连包</span>
+              <div id="direct-presets-list" class="preset-rules-list"></div>
+            </div>
+            <label class="field">
+              <span class="field-label">自定义直连域名 / CIDR / IP</span>
+              <textarea id="set-domains" rows="3" placeholder="每行一条或逗号分隔，例如：&#10;corp.example.com&#10;*.internal.cn"></textarea>
+            </label>
+            <div class="rule-meta-row">
+              <div class="rule-meta-text" id="rule-info-text">正在加载分流规则…</div>
+              <button type="button" id="btn-update-rules" class="btn btn-sm">更新规则</button>
+            </div>
+          </article>
+
+          <article class="card" id="card-direct-processes">
+            <div class="card-head">
+              <div>
+                <h2>指定进程直连</h2>
+                <p class="card-desc">放行指定程序及其全部子进程，支持系统代理与 TUN。</p>
+              </div>
+              <button type="button" id="save-processes" class="btn btn-sm btn-accent">保存</button>
+            </div>
+            <div class="proc-toolbar">
+              <button type="button" id="btn-pick-process" class="btn btn-sm">选择运行中的程序</button>
+              <button type="button" id="btn-browse-exe" class="btn btn-sm">浏览 .exe</button>
+            </div>
+            <div id="direct-process-chips" class="proc-chips" aria-label="已添加的直连进程"></div>
+            <label class="field" for="set-processes">
+              <span class="field-label">进程名 / 完整路径 / 目录（每行一条）</span>
+              <textarea id="set-processes" rows="3" placeholder="myapp.exe&#10;D:\Software\MyApp\"></textarea>
+            </label>
+          </article>
+
+          <article class="card">
+            <div class="card-head">
+              <div>
+                <h2>防污染 DNS 覆写</h2>
+                <p class="card-desc">国内域名用加密 DoH 解析，海外域名经代理隧道解析。</p>
+              </div>
+              <div class="card-head-actions">
+                <label class="switch" title="启用防污染分流 DNS 覆写">
+                  <input type="checkbox" id="set-dns-override" checked aria-label="启用防污染 DNS 覆写">
+                  <span class="switch-track"><span class="switch-thumb"></span></span>
+                </label>
+                <button type="button" id="save-dns" class="btn btn-sm btn-accent">保存</button>
+              </div>
+            </div>
+            <div class="preset-row">
+              <button type="button" class="chip" data-dns-preset="ali-tencent">阿里+腾讯（默认）</button>
+              <button type="button" class="chip" data-dns-preset="ali">仅阿里云</button>
+              <button type="button" class="chip" data-dns-preset="tencent">仅腾讯云</button>
+            </div>
+            <label class="field">
+              <span class="field-label">国内分流 DNS</span>
+              <textarea id="set-domestic-dns" rows="2" placeholder="https://223.5.5.5/dns-query&#10;https://1.12.12.12/dns-query"></textarea>
+            </label>
+            <label class="field">
+              <span class="field-label">海外代理 DNS</span>
+              <textarea id="set-remote-dns" rows="2" placeholder="1.1.1.1:53&#10;8.8.8.8:53"></textarea>
+            </label>
+          </article>
+
+          <article class="card">
+            <div class="card-head">
+              <div>
                 <h2>网络维护与诊断</h2>
-                <p class="card-desc">查看本地监听端口、数据存储目录，或执行系统网络设置恢复与诊断报告导出。</p>
               </div>
             </div>
             <dl class="kv-list">
               <dt>本地代理</dt><dd class="mono" id="info-ports">—</dd>
-              <dt id="info-tun-label">TUN 权限</dt><dd id="info-tun">—</dd>
+              <dt id="info-tun-label">TUN 权限</dt>
+              <dd id="info-tun-cell" class="info-tun-cell">
+                <span id="info-tun">—</span>
+                <button type="button" id="btn-relaunch-admin" class="btn btn-sm btn-accent" hidden>以管理员身份重启</button>
+              </dd>
               <dt>数据目录</dt><dd class="mono break-all" id="info-datadir">—</dd>
-              <dt>客户端版本</dt><dd class="mono" id="info-version">—</dd>
+              <dt>版本</dt><dd class="mono" id="info-version">—</dd>
             </dl>
             <div class="action-bar">
-              <button type="button" id="btn-recover-proxy" class="btn">恢复系统代理 / TUN</button>
-              <button type="button" id="btn-export-diag" class="btn">导出脱敏诊断报告</button>
-              <button type="button" id="btn-open-logs" class="btn">打开日志目录</button>
+              <button type="button" id="btn-recover-proxy" class="btn btn-sm">恢复系统代理 / TUN</button>
+              <button type="button" id="btn-export-diag" class="btn btn-sm">导出诊断报告</button>
+              <button type="button" id="btn-open-logs" class="btn btn-sm">打开日志目录</button>
             </div>
           </article>
         </div>
       </div>
     </section>
-
-    <!-- VIEW: LOGS -->
-    <section class="view" id="view-logs" role="tabpanel" aria-label="运行日志" hidden>
-      <header class="view-header">
-        <div class="view-title-group">
-          <h1>运行日志</h1>
-          <span class="muted-sub">客户端实时操作与连接事件记录</span>
-        </div>
-        <div class="header-actions">
-          <div class="log-filters" role="group" aria-label="日志筛选">
-            <button type="button" class="chip active" data-log-filter="all">全部</button>
-            <button type="button" class="chip" data-log-filter="ok">成功</button>
-            <button type="button" class="chip" data-log-filter="err">异常</button>
-          </div>
-          <button type="button" id="logs-open-dir" class="btn">打开日志目录</button>
-          <button type="button" id="clear-log" class="btn">清空</button>
-        </div>
-      </header>
-      <div class="log-card">
-        <div id="log" class="log-stream" aria-live="polite"></div>
-      </div>
-    </section>
   </main>
+
+  <!-- Modern Bottom Tab Navigation -->
+  <nav class="bottom-nav" role="tablist" aria-label="主导航">
+    <button type="button" class="nav-item active" role="tab" aria-selected="true" data-view="home">
+      <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2L4 6v6c0 5.25 3.4 9.74 8 11 4.6-1.26 8-5.75 8-11V6l-8-4z"/><path d="M9 12l2 2 4-4"/></svg>
+      <span>连接</span>
+    </button>
+    <button type="button" class="nav-item" role="tab" aria-selected="false" data-view="nodes">
+      <span class="nav-icon-wrap">
+        <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><line x1="6" y1="6.5" x2="6.01" y2="6.5"/><line x1="6" y1="17.5" x2="6.01" y2="17.5"/></svg>
+        <span class="nav-badge" id="nav-node-count">0</span>
+      </span>
+      <span>节点</span>
+    </button>
+    <button type="button" class="nav-item" role="tab" aria-selected="false" data-view="check">
+      <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+      <span>检测</span>
+    </button>
+    <button type="button" class="nav-item" role="tab" aria-selected="false" data-view="logs">
+      <span class="nav-icon-wrap">
+        <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+        <span class="nav-dot" id="nav-log-dot" hidden></span>
+      </span>
+      <span>日志</span>
+    </button>
+    <button type="button" class="nav-item" role="tab" aria-selected="false" data-view="settings">
+      <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      <span>设置</span>
+    </button>
+  </nav>
 </div>
 
 <div id="toast-host" class="toast-host" aria-live="polite"></div>
@@ -488,11 +595,11 @@ try {
     <p class="close-dialog-desc">当前代理连接正在运行，请选择关闭窗口时的操作：</p>
     <label class="close-remember-row">
       <input type="checkbox" id="close-remember">
-      <span>记住本次选择（可在「代理设置」中随时修改）</span>
+      <span>记住本次选择（可在设置中随时修改）</span>
     </label>
     <div class="dialog-actions">
       <button type="submit" value="tray" class="btn" id="close-tray-btn" autofocus>最小化至托盘</button>
-      <button type="submit" value="quit" class="btn btn-danger">断开连接并退出</button>
+      <button type="submit" value="quit" class="btn btn-danger">断开并退出</button>
     </div>
   </form>
 </dialog>

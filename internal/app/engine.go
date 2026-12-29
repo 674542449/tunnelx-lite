@@ -22,7 +22,7 @@ import (
 	"github.com/674542449/tunnelx-lite/internal/tunmode"
 )
 
-const Version = "v0.9.6"
+const Version = "v0.9.7"
 
 type Settings struct {
 	SOCKS string `json:"socks_listen"`
@@ -31,14 +31,17 @@ type Settings struct {
 }
 
 type Preferences struct {
-	SelectedID    string   `json:"selected_id"`
-	ProxyMode     string   `json:"proxy_mode"`
-	TUNEnabled    bool     `json:"tun_enabled,omitempty"`
+	SelectedID      string   `json:"selected_id"`
+	ProxyMode       string   `json:"proxy_mode"`
+	TUNEnabled      bool     `json:"tun_enabled,omitempty"`
 	DirectDomains   []string `json:"direct_domains"`
 	DirectPresets   []string `json:"direct_presets,omitempty"`   // 可选开启的内置直连规则包，如 ["netease", "tencent", "alibaba"]
 	DirectProcesses []string `json:"direct_processes,omitempty"` // 指定直连进程及子进程规则（进程名/完整路径/目录）
-	Transport     string   `json:"transport,omitempty"`      // "tcp" (direct TLS 1.3 + Vision)
-	CloseAction   string   `json:"close_action,omitempty"`   // 连接中点右上角关闭行为：""("ask")、"tray"(最小化到托盘) 或 "quit"(断开并退出)
+	Transport       string   `json:"transport,omitempty"`        // "tcp" (direct TLS 1.3 + Vision)
+	CloseAction     string   `json:"close_action,omitempty"`     // 连接中点右上角关闭行为：""("ask")、"tray"(最小化到托盘) 或 "quit"(断开并退出)
+	AutoStart       bool     `json:"auto_start,omitempty"`       // 开机自动启动（Windows）
+	AutoConnect     bool     `json:"auto_connect,omitempty"`     // 启动后自动连接上次节点
+	StartMinimized  bool     `json:"start_minimized,omitempty"`  // 启动后自动最小化到托盘
 	// DNSOverride enables encrypted split-horizon DNS (default true when nil):
 	// domestic CN domains use encrypted DoH (default AliDNS + DNSPod), while
 	// overseas/unknown domains resolve through the encrypted proxy tunnel.
@@ -239,7 +242,7 @@ func (e *Engine) Settings() Settings { e.mu.Lock(); defer e.mu.Unlock(); return 
 
 func (e *Engine) externalTUNConflict() string {
 	e.mu.Lock()
-	if !e.extTUNCheckedAt.IsZero() && time.Since(e.extTUNCheckedAt) < 3*time.Second {
+	if !e.extTUNCheckedAt.IsZero() && time.Since(e.extTUNCheckedAt) < 8*time.Second {
 		cached := e.extTUNConflict
 		e.mu.Unlock()
 		return cached
@@ -290,6 +293,9 @@ func (e *Engine) Status() map[string]any {
 	s["external_tun_conflict"] = extTunConflict
 	s["available_direct_presets"] = routing.BuiltinDirectPresets()
 	s["close_action"] = e.closeActionLocked()
+	s["auto_start"] = e.preferences.AutoStart
+	s["auto_connect"] = e.preferences.AutoConnect
+	s["start_minimized"] = e.preferences.StartMinimized
 	s["transport_preference"] = e.preferences.transport()
 	s["tun_enabled"] = e.preferences.TUNEnabled
 	s["tun_active"] = e.proxy != nil && e.proxy.TUN
@@ -386,6 +392,124 @@ func (e *Engine) SaveCloseAction(action string) error {
 	p := e.preferences
 	p.CloseAction = normalizeCloseAction(action)
 	return e.savePreferencesLocked(p)
+}
+
+// TraySnapshot 是托盘菜单与状态图标使用的轻量内存快照，不触发任何系统网卡遍历或 I/O。
+type TraySnapshot struct {
+	State        string
+	Stage        string
+	NodeID       string
+	NodeName     string
+	SelectedID   string
+	SelectedName string
+	ProxyMode    string
+	TUNActive    bool
+	ServerCount  int
+}
+
+// TraySnapshot 返回当前连接状态与分流模式的轻量快照，供系统托盘高频同步使用。
+func (e *Engine) TraySnapshot() TraySnapshot {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	state := "disconnected"
+	if e.connecting || e.recovering {
+		state = "connecting"
+	} else if e.mux != nil {
+		state = "connected"
+		if e.health.ConsecutiveFailures > 0 {
+			state = "degraded"
+		}
+	}
+	mode := e.preferences.ProxyMode
+	if mode != routing.Global {
+		mode = routing.Bypass
+	}
+	selID := e.preferences.SelectedID
+	selName := ""
+	if selID != "" {
+		if s := e.findLocked(selID); s != nil {
+			selName = s.Link.Name
+		}
+	}
+	if selName == "" && len(e.servers) > 0 {
+		selID = e.servers[0].ID
+		selName = e.servers[0].Link.Name
+	}
+	return TraySnapshot{
+		State:        state,
+		Stage:        e.stage,
+		NodeID:       e.nodeID,
+		NodeName:     e.nodeName,
+		SelectedID:   selID,
+		SelectedName: selName,
+		ProxyMode:    mode,
+		TUNActive:    e.proxy != nil && e.proxy.TUN,
+		ServerCount:  len(e.servers),
+	}
+}
+
+func (e *Engine) AutoStart() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.preferences.AutoStart
+}
+
+func (e *Engine) SaveAutoStart(enabled bool) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	p := e.preferences
+	p.AutoStart = enabled
+	return e.savePreferencesLocked(p)
+}
+
+func (e *Engine) AutoConnect() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.preferences.AutoConnect
+}
+
+func (e *Engine) SaveAutoConnect(enabled bool) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	p := e.preferences
+	p.AutoConnect = enabled
+	return e.savePreferencesLocked(p)
+}
+
+func (e *Engine) StartMinimized() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.preferences.StartMinimized
+}
+
+func (e *Engine) SaveStartMinimized(enabled bool) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	p := e.preferences
+	p.StartMinimized = enabled
+	return e.savePreferencesLocked(p)
+}
+
+func (e *Engine) SelectedID() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.preferences.SelectedID != "" && e.findLocked(e.preferences.SelectedID) != nil {
+		return e.preferences.SelectedID
+	}
+	return ""
+}
+
+func (e *Engine) TUNEnabled() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.preferences.TUNEnabled
+}
+
+// SetStartupWarning 设置或追加启动提示横幅文本（如普通权限自动连接跳过 TUN 时的说明）。
+func (e *Engine) SetStartupWarning(msg string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.startupWarning = msg
 }
 
 // Shutdown 在桌面进程退出时幂等、有界地断开代理并恢复系统代理与 TUN 路由，防止重复调用或卡留后台。

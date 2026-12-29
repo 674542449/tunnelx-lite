@@ -175,6 +175,54 @@ func (e *Engine) ListRunningProcesses() []processowner.ProcessInfo {
 	return processowner.ListRunningProcesses()
 }
 
+// SwitchProxyMode 仅切换分流模式（bypass_cn / global），完整保留当前自定义直连例外，
+// 适用于系统托盘快捷菜单或快速切换场景，连接中立即热生效。
+func (e *Engine) SwitchProxyMode(mode string) error {
+	if mode != routing.Bypass && mode != routing.Global {
+		return errors.New("代理模式无效")
+	}
+	e.mu.Lock()
+	if e.connecting || e.recovering || e.stopping > 0 {
+		e.mu.Unlock()
+		return errors.New("正在切换连接状态，请稍后再试")
+	}
+	if e.preferences.ProxyMode == mode {
+		e.mu.Unlock()
+		return nil
+	}
+	p := e.preferences
+	p.ProxyMode = mode
+	var (
+		liveRouter *routing.Router
+		err        error
+	)
+	if e.proxy != nil {
+		liveRouter, err = buildRouter(p.ProxyMode, e.rules, joinLines(p.DirectDomains), p.DirectPresets, e.proxy, p.dnsConfig().Enabled)
+		if err != nil {
+			e.mu.Unlock()
+			return err
+		}
+	}
+	if err = e.savePreferencesLocked(p); err != nil {
+		e.mu.Unlock()
+		return err
+	}
+	liveProxy := e.proxy
+	e.mu.Unlock()
+	if liveProxy != nil && liveRouter != nil {
+		liveProxy.SetRouter(liveRouter)
+		liveProxy.ResetConnections()
+		if liveProxy.TUN {
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_ = tunmode.FlushDNS(ctx)
+			}()
+		}
+	}
+	return nil
+}
+
 // SaveTUN enables or disables TUN mode (orthogonal to bypass_cn / global).
 func (e *Engine) SaveTUN(enabled bool) error {
 	e.mu.Lock()
@@ -185,6 +233,45 @@ func (e *Engine) SaveTUN(enabled bool) error {
 	p := e.preferences
 	p.TUNEnabled = enabled
 	return e.savePreferencesLocked(p)
+}
+
+// SwitchTUN 支持在未连接或已连接状态下无缝切换 TUN 模式：
+// 若当前已连接，先校验权限与组件就绪，再自动执行「断开 → 切换 TUN → 重连原节点」。
+func (e *Engine) SwitchTUN(enabled bool) error {
+	e.mu.Lock()
+	if e.connecting || e.recovering || e.stopping > 0 {
+		e.mu.Unlock()
+		return errors.New("正在切换连接状态，请稍后再试")
+	}
+	connectedNow := e.mux != nil
+	nodeID := e.nodeID
+	curTUN := e.preferences.TUNEnabled
+	e.mu.Unlock()
+
+	if !connectedNow {
+		return e.SaveTUN(enabled)
+	}
+	if curTUN == enabled {
+		return nil
+	}
+	if enabled {
+		if !tunmode.Elevated() {
+			return errors.New("TUN 模式需要管理员权限，请点击「以管理员身份重启」后启用")
+		}
+		if err := tunmode.CheckAssets(tunmode.RuntimeDir()); err != nil {
+			return err
+		}
+	}
+	if err := e.Disconnect(); err != nil {
+		return err
+	}
+	if err := e.SaveTUN(enabled); err != nil {
+		return err
+	}
+	if nodeID == "" {
+		return nil
+	}
+	return e.Connect(nodeID, true)
 }
 
 func splitDNSLines(text string) []string {
